@@ -446,7 +446,7 @@ dependencies = [
  "memchr",
  "rustc-hash",
  "smallvec",
- "zlib-rs",
+ "zlib-rs 0.6.8 (git+https://github.com/codeandsolder/zlib-rs-fast?rev=1f746b2e90019666a0afadfb49740a5d13908296)",
 ]
 
 [[package]]
@@ -601,7 +601,7 @@ dependencies = [
  "thiserror",
  "wasm-bindgen",
  "write-fonts",
- "zlib-rs",
+ "zlib-rs 0.6.8 (git+https://github.com/codeandsolder/zlib-rs-fast?rev=3f9607abdd0c90dc12e349cef8fcfe54ece5552e)",
 ]
 
 [[package]]
@@ -1051,6 +1051,11 @@ dependencies = [
 name = "zlib-rs"
 version = "0.6.8"
 source = "git+https://github.com/codeandsolder/zlib-rs-fast?rev=1f746b2e90019666a0afadfb49740a5d13908296#1f746b2e90019666a0afadfb49740a5d13908296"
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.8"
+source = "git+https://github.com/codeandsolder/zlib-rs-fast?rev=3f9607abdd0c90dc12e349cef8fcfe54ece5552e#3f9607abdd0c90dc12e349cef8fcfe54ece5552e"
 dependencies = [
  "rayon-core",
 ]
