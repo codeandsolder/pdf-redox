@@ -601,7 +601,7 @@ dependencies = [
  "thiserror",
  "wasm-bindgen",
  "write-fonts",
- "zlib-rs 0.6.8 (git+https://github.com/codeandsolder/zlib-rs-fast?rev=3f9607abdd0c90dc12e349cef8fcfe54ece5552e)",
+ "zlib-rs 0.6.8 (git+https://github.com/codeandsolder/zlib-rs-fast?rev=29e1ca6f81750d95143b3d897c99b84abbb94c3a)",
 ]
 
 [[package]]
@@ -1055,7 +1055,7 @@ source = "git+https://github.com/codeandsolder/zlib-rs-fast?rev=1f746b2e90019666
 [[package]]
 name = "zlib-rs"
 version = "0.6.8"
-source = "git+https://github.com/codeandsolder/zlib-rs-fast?rev=3f9607abdd0c90dc12e349cef8fcfe54ece5552e#3f9607abdd0c90dc12e349cef8fcfe54ece5552e"
+source = "git+https://github.com/codeandsolder/zlib-rs-fast?rev=29e1ca6f81750d95143b3d897c99b84abbb94c3a#29e1ca6f81750d95143b3d897c99b84abbb94c3a"
 dependencies = [
  "rayon-core",
 ]
