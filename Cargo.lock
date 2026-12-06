@@ -442,7 +442,7 @@ dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
  "hayro-jpeg2000",
- "libjpeg-turbo-rs",
+ "libjpeg-turbo-rs 0.9.0",
  "memchr",
  "rustc-hash",
  "smallvec",
@@ -534,6 +534,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libjpeg-turbo-rs"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28db3fb0ca18ac61f71c79b36bfc598cc8806bff605e0dbef768f97b1fc0c5bc"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "litrs"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -591,7 +600,7 @@ dependencies = [
  "fax",
  "hayro-interpret",
  "hayro-syntax",
- "libjpeg-turbo-rs",
+ "libjpeg-turbo-rs 0.10.0",
  "num-traits",
  "serde",
  "serde_json",
