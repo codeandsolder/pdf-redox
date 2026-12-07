@@ -347,8 +347,11 @@ impl State {
                     self.active
                 };
                 if let Some(pane) = self.pane(side) {
-                    self.camera
-                        .zoom_at((delta.y / 240.0).clamp(-4.0, 4.0).exp(), position, pane);
+                    self.camera.zoom_at(
+                        1.2_f64.powf((delta.y / 240.0).clamp(-8.0, 8.0)),
+                        position,
+                        pane,
+                    );
                     self.schedule();
                 }
             }

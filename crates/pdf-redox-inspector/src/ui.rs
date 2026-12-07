@@ -276,7 +276,7 @@ fn field_view(field: Field) -> View {
 }
 
 fn config_panel(s: &State) -> impl WidgetView<State> + use<> {
-    let presets = [
+    let mut presets = [
         ("Size", Preset::Size),
         ("Processing", Preset::Processing),
         ("Perceptual", Preset::Perceptual),
@@ -292,6 +292,7 @@ fn config_panel(s: &State) -> impl WidgetView<State> + use<> {
         .boxed()
     })
     .collect::<Vec<_>>();
+    let second_presets = presets.split_off(2);
     let fields = s
         .config
         .fields()
@@ -301,6 +302,7 @@ fn config_panel(s: &State) -> impl WidgetView<State> + use<> {
     flex_col((
         label("OPTIMIZER CONFIGURATION"),
         flex_row(presets),
+        flex_row(second_presets),
         portal(flex_col(fields).gap(5.px()).width(Dim::Stretch)).flex(1.0),
     ))
     .padding(6.px())
