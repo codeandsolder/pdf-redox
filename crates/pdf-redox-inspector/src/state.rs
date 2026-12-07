@@ -192,6 +192,9 @@ impl State {
             page: self.page,
             tiles: std::array::from_fn(|i| {
                 let side = if i == 0 { Side::Before } else { Side::After };
+                if !self.split && side != self.active {
+                    return Vec::new();
+                }
                 let Some(extent) = self.docs[i].as_ref().and_then(|d| d.pages.get(self.page))
                 else {
                     return Vec::new();
@@ -227,6 +230,7 @@ impl State {
             self.active = side;
             self.clear_selection();
             self.refresh();
+            self.schedule();
         }
     }
 
@@ -600,12 +604,22 @@ impl State {
             Reply::Rendered(key, pages, errors) => {
                 self.rendering = None;
                 if key.page == self.page {
+                    let active = self.active.index();
+                    let changed = match (&self.pages[active], &pages[active]) {
+                        (Some(old), Some(new)) => {
+                            !std::sync::Arc::ptr_eq(&old.inspection, &new.inspection)
+                        }
+                        (None, None) => false,
+                        _ => true,
+                    };
                     self.pages = *pages;
                     self.rendered = Some(key);
                     if !errors.is_empty() {
                         self.status = errors.join(" · ");
                     }
-                    self.refresh();
+                    if changed {
+                        self.refresh();
+                    }
                     self.apply_hidden_reveal();
                 }
             }

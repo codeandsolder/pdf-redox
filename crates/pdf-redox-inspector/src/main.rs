@@ -12,6 +12,11 @@ use worker::Side;
 use yarugc_app::{EventLoop, NativeApp, WindowOptions, dpi::LogicalSize};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--benchmark") {
+        args.next();
+        return worker::benchmark(args).map_err(Into::into);
+    }
     let runtime = tokio::runtime::Runtime::new()?;
     let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
     let (tx, replies) = tokio::sync::mpsc::unbounded_channel();
@@ -19,7 +24,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .name("pdf-inspector".to_owned())
         .spawn(move || worker::run(rx, &tx))?;
     let mut state = State::new(runtime.handle().clone(), requests, replies);
-    let mut args = std::env::args_os().skip(1);
     if let Some(path) = args.next() {
         state.initial_after = args.next().map(PathBuf::from);
         state.open(Side::Before, PathBuf::from(path));

@@ -55,8 +55,20 @@ fn draw_overlays(
     transform: Affine,
     rendered: &RenderedPage,
     side: Side,
+    viewport: Rect,
 ) {
+    if !(state.colors
+        || state.geometry_only
+        || state.bounds
+        || side == state.active && (state.selection.is_some() || state.object.is_some()))
+    {
+        return;
+    }
+    let visible = transform.inverse().transform_rect_bbox(viewport);
     for (id, node) in rendered.inspection.nodes.iter().enumerate() {
+        if node.bounds.is_some_and(|bounds| !bounds.overlaps(visible)) {
+            continue;
+        }
         let selected = side == state.active
             && (matches!(state.tab, Tab::Paint | Tab::Content) && state.selection == Some(id)
                 || state.tab == Tab::Objects
@@ -171,7 +183,14 @@ fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
                         });
                     }
                 }
-                draw_overlays(state, painter, viewport.transform, page, side);
+                draw_overlays(
+                    state,
+                    painter,
+                    viewport.transform,
+                    page,
+                    side,
+                    viewport.rect,
+                );
             });
         });
     }

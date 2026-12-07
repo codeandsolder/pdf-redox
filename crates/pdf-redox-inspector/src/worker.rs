@@ -133,26 +133,54 @@ fn render(
         .1
         .clone();
     let cache = hayro::RenderCache::new();
-    let mut tiles = Vec::with_capacity(keys.len());
-    for &key in keys {
-        document.clock = document.clock.wrapping_add(1);
-        let stamp = document.clock;
-        let image = if let Some((last_used, image)) = document.tiles.get_mut(&key) {
-            *last_used = stamp;
-            image.clone()
-        } else {
-            let pixmap = render_tile(page, &cache, key, None);
+    let mut missing = keys
+        .iter()
+        .copied()
+        .filter(|key| !document.tiles.contains_key(key))
+        .collect::<Vec<_>>();
+    missing.sort_unstable_by_key(|key| (key.level, key.y, key.x));
+    // Rasterize contiguous missing tiles as a bounded strip. All tiles share
+    // the same pixel grid; retain the gutters when slicing the rendered strip.
+    while let Some(&first) = missing.first() {
+        let count = missing
+            .iter()
+            .take(4)
+            .enumerate()
+            .take_while(|(i, key)| {
+                key.level == first.level
+                    && key.y == first.y
+                    && first.x.checked_add(i64::try_from(*i).unwrap_or_default()) == Some(key.x)
+            })
+            .count();
+        let count_u16 = u16::try_from(count).map_err(|error| error.to_string())?;
+        let width = EDGE * count_u16 + 2 * GUTTER;
+        let height = EDGE + 2 * GUTTER;
+        let pixmap = render_region(page, &cache, first.page_to_tile(), width, height, None);
+        for (i, key) in missing.drain(..count).enumerate() {
+            let dimension = usize::from(height);
+            let start = i * usize::from(EDGE) * 4;
+            let row_bytes = dimension * 4;
+            let bytes = pixmap
+                .data_as_u8_slice()
+                .chunks_exact(usize::from(width) * 4)
+                .flat_map(|row| row[start..start + row_bytes].iter().copied())
+                .collect::<Vec<_>>();
             let image = ImageBrush::new(ImageData {
-                data: pixmap.data_as_u8_slice().to_vec().into(),
+                data: bytes.into(),
                 format: ImageFormat::Rgba8,
                 alpha_type: ImageAlphaType::AlphaPremultiplied,
-                width: u32::from(pixmap.width()),
-                height: u32::from(pixmap.height()),
+                width: u32::from(height),
+                height: u32::from(height),
             });
-            document.tiles.insert(key, (stamp, image.clone()));
-            image
-        };
-        tiles.push((key, image));
+            document.tiles.insert(key, (0, image));
+        }
+    }
+    let mut tiles = Vec::with_capacity(keys.len());
+    for key in keys {
+        document.clock = document.clock.wrapping_add(1);
+        let (last_used, image) = document.tiles.get_mut(key).ok_or("Missing rendered tile")?;
+        *last_used = document.clock;
+        tiles.push((*key, image.clone()));
     }
     // Retain a bounded working set independent of document size and zoom.
     // The returned visible tiles remain alive even if the cache evicts them.
@@ -177,19 +205,29 @@ fn render_tile<'a>(
     omit: Option<&PaintAddress>,
 ) -> Pixmap {
     let dimension = EDGE + 2 * GUTTER;
-    let mut context = RenderContext::new(dimension, dimension);
+    render_region(page, cache, key.page_to_tile(), dimension, dimension, omit)
+}
+
+fn render_region<'a>(
+    page: &'a hayro::hayro_syntax::page::Page<'a>,
+    cache: &hayro::RenderCache<'a>,
+    transform: yarugc_app::kurbo::Affine,
+    width: u16,
+    height: u16,
+    omit: Option<&PaintAddress>,
+) -> Pixmap {
+    let mut context = RenderContext::new(width, height);
     hayro::render_into_filtered(
         page,
         cache,
         &hayro::hayro_interpret::InterpreterSettings::default(),
         &hayro::RenderSettings::default(),
         &mut context,
-        key.page_to_tile()
-            * hayro::hayro_interpret::TransformExt::to_kurbo(&page.initial_transform(true)),
+        transform * hayro::hayro_interpret::TransformExt::to_kurbo(&page.initial_transform(true)),
         omit,
     );
     context.flush();
-    let mut pixmap = Pixmap::new(dimension, dimension);
+    let mut pixmap = Pixmap::new(width, height);
     context.render_with(
         &mut pixmap,
         &mut Resources::default(),
@@ -487,4 +525,117 @@ mod tests {
         assert!(covered > opaque && opaque > transparent);
         Ok(())
     }
+}
+
+/// Reproducible, renderer-only interactive workload. Arguments are PDF paths,
+/// optionally followed by a colon and one-based page number.
+pub fn benchmark(arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
+    use std::time::Instant;
+    use yarugc_app::kurbo::Rect;
+    for argument in arguments {
+        let argument = argument.to_string_lossy();
+        let (path, number) = argument
+            .rsplit_once(':')
+            .and_then(|(path, index)| index.parse::<usize>().ok().map(|n| (path, n)))
+            .unwrap_or((&argument, 1));
+        let index = number.checked_sub(1).ok_or("Pages are one-based")?;
+        let start = Instant::now();
+        let mut document = open(PathBuf::from(path))?;
+        let info = DocumentInfo::new(&document.source);
+        let open_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let extent =
+            Rect::from_origin_size((0.0, 0.0), *info.pages.get(index).ok_or("Invalid page")?);
+        let start = Instant::now();
+        let inspection = Arc::new(
+            document
+                .source
+                .inspect_page(index)
+                .map_err(|error| error.to_string())?,
+        );
+        let inspect_ms = start.elapsed().as_secs_f64() * 1000.0;
+        document.inspection = Some((index, inspection.clone()));
+        let density = 1.0;
+        let viewport = Rect::from_center_size(extent.center(), (1536.0, 1024.0));
+        let mut samples = Vec::new();
+        for scale in [density, 4.0, 16.0] {
+            let viewport = Rect::from_center_size(extent.center(), viewport.size() / scale);
+            let keys = crate::tiles::visible(index, scale, viewport, extent);
+            if keys.is_empty() {
+                continue;
+            }
+            let mut reference_ms = Vec::new();
+            let mut batch_ms = Vec::new();
+            let mut warm_ms = Vec::new();
+            let mut differences = 0usize;
+            let mut compared = 0usize;
+            for _ in 0..3 {
+                let start = Instant::now();
+                let reference = {
+                    let page = &document.source.syntax().pages()[index];
+                    let cache = hayro::RenderCache::new();
+                    keys.iter()
+                        .map(|&key| render_tile(page, &cache, key, None))
+                        .collect::<Vec<_>>()
+                };
+                reference_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                document.tiles.clear();
+                let start = Instant::now();
+                let actual = render(&mut document, index, &keys)?.ok_or("No page")?;
+                batch_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                // Compare tile interiors byte for byte, excluding unused gutters.
+                let side = usize::from(EDGE + 2 * GUTTER);
+                let gutter = usize::from(GUTTER);
+                let edge = usize::from(EDGE);
+                for (expected, (_, actual)) in reference.iter().zip(&actual.tiles) {
+                    let expected = expected.data_as_u8_slice();
+                    let actual = actual.image.data.data();
+                    for y in gutter..gutter + edge {
+                        let start = (y * side + gutter) * 4;
+                        let end = start + edge * 4;
+                        for (a, b) in expected[start..end]
+                            .chunks_exact(4)
+                            .zip(actual[start..end].chunks_exact(4))
+                        {
+                            differences += usize::from(a != b);
+                            compared += 1;
+                        }
+                    }
+                }
+                let start = Instant::now();
+                std::hint::black_box(render(&mut document, index, &keys)?);
+                warm_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            let pan = viewport + yarugc_app::kurbo::Vec2::new(512.0 / scale, 0.0);
+            let pan_keys = crate::tiles::visible(index, scale, pan, extent);
+            let start = Instant::now();
+            std::hint::black_box(render(&mut document, index, &pan_keys)?);
+            let pan_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let mut pick_ms = Vec::new();
+            for point in [
+                extent.center(),
+                extent.center() + yarugc_app::kurbo::Vec2::new(15.0, 10.0),
+                extent.center() + yarugc_app::kurbo::Vec2::new(-15.0, -10.0),
+            ] {
+                let tile = TileKey::at(index, scale, point);
+                let start = Instant::now();
+                let result = pick(
+                    &document,
+                    &PickRequest {
+                        ticket: 0,
+                        side: Side::Before,
+                        tile,
+                        point,
+                        previous: None,
+                    },
+                )?;
+                pick_ms.push((start.elapsed().as_secs_f64() * 1000.0, result));
+            }
+            samples.push(serde_json::json!({"density":scale,"tiles":keys.len(),"standalone_ms":reference_ms,"strip_ms":batch_ms,"cached_ms":warm_ms,"pan_ms":pan_ms,"pick_ms":pick_ms,"different_pixels":differences,"compared_pixels":compared}));
+        }
+        println!(
+            "{}",
+            serde_json::json!({"path":path,"page":number,"bytes":info.bytes,"objects":info.objects.len(),"paints":inspection.nodes.len(),"open_ms":open_ms,"inspection_ms":inspect_ms,"samples":samples})
+        );
+    }
+    Ok(())
 }
