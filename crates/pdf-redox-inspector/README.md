@@ -32,8 +32,10 @@ The inspector never overwrites an existing file.
   decisions. Core validation runs before optimization.
 
 The viewport is rendered in 512-pixel tiles with gutters, at the physical
-pixel density requested by zoom and display scaling. Tiles are cached and
-allocated only for the visible region, independent of page dimensions.
+pixel density requested by zoom and display scaling. Tiles are rendered in fixed, page-aligned groups of up to 2 × 2 tiles.
+Adjacent tiles in each group are prefetched and cached, independent of page
+dimensions and viewport history. Visible-contribution picking renders just the
+queried pixel with the same group extent as the displayed tile.
 Inspection overlays remain vector geometry. Paint provenance tracks nested
 content invocations and decoded operator byte ranges, including split page
 Contents streams. Select a stream location to browse operators or raw hex;
@@ -41,3 +43,15 @@ resource links navigate to their COS objects.
 
 The native app uses the same parser revision and optimizer as the core library.
 It is an optional workspace member, not a dependency of the CLI or WASM UI.
+
+## Performance benchmark
+
+```sh
+cargo run --profile validation -p pdf-redox-inspector -- --benchmark input.pdf:22
+```
+
+Specify one or more PDF paths, optionally suffixed with a one-based page number.
+The benchmark emits JSON lines with open and inspection times, viewport rendering
+at 1, 4 and 16 pixels per PDF point, cached retrieval, panning, full-raster versus
+single-pixel picking and raster comparisons against individually rendered tiles.
+Timings exclude native presentation and UI layout.
