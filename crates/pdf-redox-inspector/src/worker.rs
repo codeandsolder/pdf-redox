@@ -103,8 +103,29 @@ struct Document {
     source: SourcePdf,
     path: Option<PathBuf>,
     inspection: Option<(usize, Arc<PageInspection>)>,
-    tiles: HashMap<TileKey, (u64, ImageBrush)>,
+    tiles: HashMap<TileKey, CachedTile>,
     clock: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RasterRegion {
+    first: TileKey,
+    count: u16,
+}
+
+impl RasterRegion {
+    fn width(self) -> u16 {
+        self.count * EDGE + 2 * GUTTER
+    }
+    fn height(self) -> u16 {
+        EDGE + 2 * GUTTER
+    }
+}
+
+struct CachedTile {
+    used: u64,
+    image: ImageBrush,
+    region: RasterRegion,
 }
 
 fn render(
@@ -153,8 +174,12 @@ fn render(
             })
             .count();
         let count_u16 = u16::try_from(count).map_err(|error| error.to_string())?;
-        let width = EDGE * count_u16 + 2 * GUTTER;
-        let height = EDGE + 2 * GUTTER;
+        let region = RasterRegion {
+            first,
+            count: count_u16,
+        };
+        let width = region.width();
+        let height = region.height();
         let pixmap = render_region(page, &cache, first.page_to_tile(), width, height, None);
         for (i, key) in missing.drain(..count).enumerate() {
             let dimension = usize::from(height);
@@ -172,15 +197,22 @@ fn render(
                 width: u32::from(height),
                 height: u32::from(height),
             });
-            document.tiles.insert(key, (0, image));
+            document.tiles.insert(
+                key,
+                CachedTile {
+                    used: 0,
+                    image,
+                    region,
+                },
+            );
         }
     }
     let mut tiles = Vec::with_capacity(keys.len());
     for key in keys {
         document.clock = document.clock.wrapping_add(1);
-        let (last_used, image) = document.tiles.get_mut(key).ok_or("Missing rendered tile")?;
-        *last_used = document.clock;
-        tiles.push((*key, image.clone()));
+        let cached = document.tiles.get_mut(key).ok_or("Missing rendered tile")?;
+        cached.used = document.clock;
+        tiles.push((*key, cached.image.clone()));
     }
     // Retain a bounded working set independent of document size and zoom.
     // The returned visible tiles remain alive even if the cache evicts them.
@@ -188,7 +220,7 @@ fn render(
         let Some(oldest) = document
             .tiles
             .iter()
-            .min_by_key(|(_, (stamp, _))| *stamp)
+            .min_by_key(|(_, tile)| tile.used)
             .map(|(key, _)| *key)
         else {
             break;
@@ -216,6 +248,18 @@ fn render_region<'a>(
     height: u16,
     omit: Option<&PaintAddress>,
 ) -> Pixmap {
+    let context = prepare_region(page, cache, transform, width, height, omit);
+    rasterize_region(&context, width, height, (0, 0))
+}
+
+fn prepare_region<'a>(
+    page: &'a hayro::hayro_syntax::page::Page<'a>,
+    cache: &hayro::RenderCache<'a>,
+    transform: yarugc_app::kurbo::Affine,
+    width: u16,
+    height: u16,
+    omit: Option<&PaintAddress>,
+) -> RenderContext {
     let mut context = RenderContext::new(width, height);
     hayro::render_into_filtered(
         page,
@@ -227,12 +271,22 @@ fn render_region<'a>(
         omit,
     );
     context.flush();
+    context
+}
+
+fn rasterize_region(
+    context: &RenderContext,
+    width: u16,
+    height: u16,
+    offset: (i32, i32),
+) -> Pixmap {
     let mut pixmap = Pixmap::new(width, height);
     context.render_with(
         &mut pixmap,
         &mut Resources::default(),
         RasterizerSettings {
             target_init: TargetInit::Clear(hayro::vello_cpu::color::palette::css::WHITE),
+            offset,
             ..RasterizerSettings::default()
         },
     );
@@ -255,6 +309,14 @@ fn sample_offset(point: Point, dimension: u16) -> Option<usize> {
 }
 
 fn pick(document: &Document, request: &PickRequest) -> Result<Option<usize>, String> {
+    pick_with(document, request, true)
+}
+
+fn pick_with(
+    document: &Document,
+    request: &PickRequest,
+    cutout: bool,
+) -> Result<Option<usize>, String> {
     let page = document
         .source
         .syntax()
@@ -275,11 +337,55 @@ fn pick(document: &Document, request: &PickRequest) -> Result<Option<usize>, Str
         return Ok(None);
     };
     let cache = hayro::RenderCache::new();
-    let base_pixel = if let Some((_, image)) = document.tiles.get(&request.tile) {
-        image.image.data.data()[offset..offset + 4].to_vec()
+    let region = document.tiles.get(&request.tile).map_or(
+        RasterRegion {
+            first: request.tile,
+            count: 1,
+        },
+        |tile| tile.region,
+    );
+    let stride = usize::from(EDGE + 2 * GUTTER);
+    let x = offset / 4 % stride
+        + usize::try_from(request.tile.x - region.first.x).map_err(|error| error.to_string())?
+            * usize::from(EDGE);
+    let y = offset / 4 / stride;
+    let sample = |omit: Option<&PaintAddress>| -> Result<[u8; 4], String> {
+        let context = prepare_region(
+            page,
+            &cache,
+            region.first.page_to_tile(),
+            region.width(),
+            region.height(),
+            omit,
+        );
+        let (width, height, shift, position) = if cutout {
+            (
+                1,
+                1,
+                (
+                    -i32::try_from(x).map_err(|error| error.to_string())?,
+                    -i32::try_from(y).map_err(|error| error.to_string())?,
+                ),
+                0,
+            )
+        } else {
+            (
+                region.width(),
+                region.height(),
+                (0, 0),
+                4 * (y * usize::from(region.width()) + x),
+            )
+        };
+        let raster = rasterize_region(&context, width, height, shift);
+        raster.data_as_u8_slice()[position..position + 4]
+            .try_into()
+            .map_err(|error: std::array::TryFromSliceError| error.to_string())
+    };
+    let base_pixel = if let Some(tile) = document.tiles.get(&request.tile) {
+        <[u8; 4]>::try_from(&tile.image.image.data.data()[offset..offset + 4])
+            .map_err(|error| error.to_string())?
     } else {
-        render_tile(page, &cache, request.tile, None).data_as_u8_slice()[offset..offset + 4]
-            .to_vec()
+        sample(None)?
     };
     // Broadphase only: do not discard antialiased edge pixels or transparent
     // image pixels based on outline winding. The renderer is the final arbiter.
@@ -291,6 +397,7 @@ fn pick(document: &Document, request: &PickRequest) -> Result<Option<usize>, Str
         .rev()
         .filter(|(_, node)| {
             node.address.is_some()
+                && node.kind != pdf_redox::inspection::PaintKind::InvisibleText
                 && node
                     .bounds
                     .is_none_or(|bounds| bounds.inflate(radius, radius).contains(request.point))
@@ -308,8 +415,7 @@ fn pick(document: &Document, request: &PickRequest) -> Result<Option<usize>, Str
         let Some(address) = &node.address else {
             continue;
         };
-        let without = render_tile(page, &cache, request.tile, Some(address));
-        if without.data_as_u8_slice()[offset..offset + 4] != base_pixel {
+        if sample(Some(address))? != base_pixel {
             return Ok(Some(id));
         }
     }
@@ -611,6 +717,7 @@ pub fn benchmark(arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<
             std::hint::black_box(render(&mut document, index, &pan_keys)?);
             let pan_ms = start.elapsed().as_secs_f64() * 1000.0;
             let mut pick_ms = Vec::new();
+            let mut full_pick_ms = Vec::new();
             for point in [
                 extent.center(),
                 extent.center() + yarugc_app::kurbo::Vec2::new(15.0, 10.0),
@@ -618,19 +725,25 @@ pub fn benchmark(arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<
             ] {
                 let tile = TileKey::at(index, scale, point);
                 let start = Instant::now();
-                let result = pick(
-                    &document,
-                    &PickRequest {
-                        ticket: 0,
-                        side: Side::Before,
-                        tile,
-                        point,
-                        previous: None,
-                    },
-                )?;
+                let request = PickRequest {
+                    ticket: 0,
+                    side: Side::Before,
+                    tile,
+                    point,
+                    previous: None,
+                };
+                let result = pick(&document, &request)?;
                 pick_ms.push((start.elapsed().as_secs_f64() * 1000.0, result));
+                let start = Instant::now();
+                let full = pick_with(&document, &request, false)?;
+                full_pick_ms.push((start.elapsed().as_secs_f64() * 1000.0, full));
+                if result != full {
+                    return Err(format!(
+                        "Pick cutout mismatch at {point:?}: {result:?} != {full:?}"
+                    ));
+                }
             }
-            samples.push(serde_json::json!({"density":scale,"tiles":keys.len(),"standalone_ms":reference_ms,"strip_ms":batch_ms,"cached_ms":warm_ms,"pan_ms":pan_ms,"pick_ms":pick_ms,"different_pixels":differences,"compared_pixels":compared}));
+            samples.push(serde_json::json!({"density":scale,"tiles":keys.len(),"standalone_ms":reference_ms,"strip_ms":batch_ms,"cached_ms":warm_ms,"pan_ms":pan_ms,"pick_ms":pick_ms,"full_pick_ms":full_pick_ms,"different_pixels":differences,"compared_pixels":compared}));
         }
         println!(
             "{}",
