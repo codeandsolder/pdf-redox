@@ -4,6 +4,7 @@ members = [
   "crates/pdf-redox",
   "crates/pdf-redox-cli",
   "crates/pdf-redox-wasm",
+  "crates/pdf-redox-inspector",
   "fuzz",
 ]
 default-members = [
@@ -76,3 +77,15 @@ codegen-units = 16
 incremental = false
 lto = false
 strip = "none"
+
+# Keep the native inspector on the same renderer/dependency families as YARUGC.
+[patch.crates-io]
+glifo = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/imaging-glyph-atlas" }
+vello_gpu = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/imaging-glyph-atlas" }
+ui-events-winit = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/wayland-modernization" }
+winit = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/wayland-modernization" }
+wayland-backend = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/wayland-modernization" }
+smithay-clipboard = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/wayland-modernization" }
+gpu-allocator = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/hashbrown-017" }
+png = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/ksp-image-codecs" }
+zlib-rs = { git = "https://github.com/codeandsolder/zlib-rs-fast.git", rev = "97a98eebc1c3fb21f34921d0cceed3a2d7c1d12c" }

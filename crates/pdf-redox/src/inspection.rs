@@ -3,6 +3,7 @@
 //! Coordinates are rotated/cropped page points, with the origin at the top
 //! left. Node indices are local to one interpreted page and one PDF revision.
 use crate::{Error, ObjectId, Result, SourcePdf};
+pub use hayro_interpret::FillRule as PaintFillRule;
 use hayro_interpret::{
     BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image, ImageDrawProps,
     InterpreterCache, InterpreterSettings, Paint, SoftMask, StrokeProps, TransformExt,
@@ -83,6 +84,14 @@ pub struct PaintNode {
     /// Page-space bounding rectangle, conservatively intersected with clips.
     pub bounds: Option<Rect>,
     clips: Vec<usize>,
+}
+
+impl PaintNode {
+    /// Indices of active clipping scopes in the same page.
+    #[must_use]
+    pub fn clip_indices(&self) -> &[usize] {
+        &self.clips
+    }
 }
 
 /// Interpreted paint tree of one page.
@@ -188,7 +197,7 @@ impl Inspector {
             .filter(|shape| !shape.path.is_empty())
             .map(|shape| shape.path.bounding_box())
             .filter(|bounds| bounds.is_finite())
-            .reduce(Rect::union)
+            .reduce(|left, right| left.union(right))
             .map(|bounds| bounds.intersect(self.page.extent));
         for clip in &clips {
             bounds = bounds

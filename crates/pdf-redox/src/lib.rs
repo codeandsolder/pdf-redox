@@ -10,6 +10,7 @@ mod config;
 mod content;
 pub(crate) mod content_stream;
 mod cos_fingerprint;
+pub mod cos_inspection;
 mod dead_paint;
 mod dedup;
 mod digest;
