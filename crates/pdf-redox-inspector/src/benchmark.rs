@@ -36,8 +36,10 @@ impl PixelDifference {
             let start = (y * side + gutter) * 4;
             let end = start + edge * 4;
             for (a, b) in expected[start..end]
-                .chunks_exact(4)
-                .zip(actual[start..end].chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(actual[start..end].as_chunks::<4>().0.iter())
             {
                 self.pixels += usize::from(a != b);
                 self.compared += 1;
