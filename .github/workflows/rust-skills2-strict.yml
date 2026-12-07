@@ -21,7 +21,7 @@ jobs:
     name: Strict Rust merge gate
     if: ${{ always() }}
     needs: [strict-rust]
-    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@fd8a9544b5b75ba7c3a39a44f702e9bf4737c562 # main
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@807811ba61e8f35d1368e16b0f0ee8dc11a1c0a9 # main
     with:
       needs-json: ${{ toJSON(needs) }}
       expected-results: '[["strict-rust","success"]]'
