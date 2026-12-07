@@ -7,7 +7,7 @@ pub const GUTTER: u16 = 2;
 
 // Quantize only after rounding; the signed grid supports translated pages.
 #[expect(clippy::cast_possible_truncation, reason = "rounded tile index")]
-fn grid_index(value: f64) -> i64 {
+const fn grid_index(value: f64) -> i64 {
     value as i64
 }
 
@@ -23,7 +23,7 @@ fn lod(density: f64) -> i32 {
     clippy::cast_precision_loss,
     reason = "tile coordinates share the f64 page coordinate system"
 )]
-fn coordinate(index: i64) -> f64 {
+const fn coordinate(index: i64) -> f64 {
     index as f64
 }
 
