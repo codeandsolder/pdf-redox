@@ -377,7 +377,7 @@ impl State {
                     && node.positions.iter().any(|position| {
                         position.stream == content.stream
                             && position.operator.as_ref().is_some_and(|op| {
-                                op.span.start < span.end && span.start < op.span.end
+                                op.span.start.max(span.start) < op.span.end.min(span.end)
                             })
                     })
             })

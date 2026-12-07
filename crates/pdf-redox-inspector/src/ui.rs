@@ -132,7 +132,7 @@ fn draw_overlays(
 }
 
 fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
-    if state.canvas_size != size || state.device_scale != device_scale {
+    if state.canvas_size != size || state.device_scale.to_bits() != device_scale.to_bits() {
         state.canvas_size = size;
         state.device_scale = device_scale;
         state.schedule();
@@ -277,14 +277,14 @@ fn field_view(field: Field) -> View {
     let boolean = matches!(value, FieldValue::Bool(_));
     let control: View = match value {
         FieldValue::Bool(value) => checkbox(name.clone(), value, move |s: &mut State, v| {
-            s.config.boolean(key, v)
+            s.config.boolean(key, v);
         })
         .boxed(),
         FieldValue::Integer { value, min, max } if max <= 255 => flex_row((
             slider(
-                min as f64,
-                max as f64,
-                value as f64,
+                f64::from(u8::try_from(min).unwrap_or(u8::MAX)),
+                f64::from(u8::try_from(max).unwrap_or(u8::MAX)),
+                f64::from(u8::try_from(value).unwrap_or(u8::MAX)),
                 move |s: &mut State, v| {
                     s.config.number(key, format!("{v:.0}"));
                 },
@@ -408,7 +408,7 @@ fn config_panel(s: &State) -> impl WidgetView<State> + use<> {
     flex_col((
         label("OPTIMIZER CONFIGURATION"),
         text_input(s.config_query.clone(), |s: &mut State, query| {
-            s.config_query = query
+            s.config_query = query;
         }),
         flex_row(presets),
         flex_row(second_presets),
@@ -545,7 +545,7 @@ fn detail(s: &State) -> View {
         );
         items.push(
             text_button(title, move |s: &mut State| {
-                s.show_content(stream, span.clone())
+                s.show_content(stream, span.clone());
             })
             .boxed(),
         );
@@ -596,22 +596,53 @@ fn hidden_row(s: &mut State, index: usize) -> View {
         )),
         flex_row((
             text_button("Default", move |s: &mut State| {
-                s.config.override_action(&id, None)
+                s.config.override_action(&id, None);
             })
             .disabled(decision.is_none()),
             text_button("Keep", move |s: &mut State| {
                 s.config
-                    .override_action(&keep, Some(HiddenTextAction::Keep))
+                    .override_action(&keep, Some(HiddenTextAction::Keep));
             })
             .disabled(decision == Some(HiddenTextAction::Keep)),
             text_button("Remove", move |s: &mut State| {
                 s.config
-                    .override_action(&remove, Some(HiddenTextAction::Remove))
+                    .override_action(&remove, Some(HiddenTextAction::Remove));
             })
             .disabled(decision == Some(HiddenTextAction::Remove)),
         )),
     ))
     .gap(3.px())
+    .boxed()
+}
+
+fn content_panel(s: &State) -> View {
+    let rows = s
+        .content
+        .as_ref()
+        .map_or(0, crate::content_view::ContentView::len);
+    let hex = s.content.as_ref().is_some_and(|content| content.hex);
+    flex_col((
+        checkbox("Hex bytes", hex, State::content_hex),
+        text_button("Reveal selected paint", |s: &mut State| {
+            if let Some(id) = s.selection {
+                s.select_paint(id, true);
+            }
+        })
+        .disabled(s.selection.is_none()),
+        virtual_scroll(rows, |s: &mut State, row| {
+            text_button(
+                s.content
+                    .as_ref()
+                    .and_then(|content| content.row(row))
+                    .unwrap_or_default(),
+                move |s: &mut State| s.select_content_row(row),
+            )
+        })
+        .jump_to(s.jump)
+        .jump_revision(s.jump_revision)
+        .extent_revision(s.revision)
+        .flex(1.0),
+    ))
     .boxed()
 }
 
@@ -627,36 +658,7 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
             .jump_revision(s.jump_revision)
             .extent_revision(s.revision)
             .boxed(),
-        Tab::Content => {
-            let rows = s
-                .content
-                .as_ref()
-                .map_or(0, crate::content_view::ContentView::len);
-            let hex = s.content.as_ref().is_some_and(|content| content.hex);
-            flex_col((
-                checkbox("Hex bytes", hex, State::content_hex),
-                text_button("Reveal selected paint", |s: &mut State| {
-                    if let Some(id) = s.selection {
-                        s.select_paint(id, true);
-                    }
-                })
-                .disabled(s.selection.is_none()),
-                virtual_scroll(rows, |s: &mut State, row| {
-                    text_button(
-                        s.content
-                            .as_ref()
-                            .and_then(|content| content.row(row))
-                            .unwrap_or_default(),
-                        move |s: &mut State| s.select_content_row(row),
-                    )
-                })
-                .jump_to(s.jump)
-                .jump_revision(s.jump_revision)
-                .extent_revision(s.revision)
-                .flex(1.0),
-            ))
-            .boxed()
-        }
+        Tab::Content => content_panel(s),
         Tab::Hidden => virtual_scroll(s.hidden.len(), hidden_row)
             .extent_revision(s.revision)
             .boxed(),

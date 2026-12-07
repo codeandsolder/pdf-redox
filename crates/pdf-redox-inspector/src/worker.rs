@@ -201,6 +201,21 @@ fn render_tile<'a>(
     pixmap
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "finite pixel coordinates are checked against the u16 tile extent before flooring"
+)]
+fn sample_offset(point: Point, dimension: u16) -> Option<usize> {
+    let range = 0.0..f64::from(dimension);
+    if !range.contains(&point.x) || !range.contains(&point.y) {
+        return None;
+    }
+    let x = usize::from(point.x.floor() as u16);
+    let y = usize::from(point.y.floor() as u16);
+    Some(4 * (y * usize::from(dimension) + x))
+}
+
 fn pick(document: &Document, request: &PickRequest) -> Result<Option<usize>, String> {
     let page = document
         .source
@@ -218,13 +233,9 @@ fn pick(document: &Document, request: &PickRequest) -> Result<Option<usize>, Str
         return Ok(None);
     }
     let tile_point = request.tile.page_to_tile() * request.point;
-    let dimension = usize::from(EDGE + 2 * GUTTER);
-    let x = tile_point.x.floor() as usize;
-    let y = tile_point.y.floor() as usize;
-    if x >= dimension || y >= dimension {
+    let Some(offset) = sample_offset(tile_point, EDGE + 2 * GUTTER) else {
         return Ok(None);
-    }
-    let offset = 4 * (y * dimension + x);
+    };
     let cache = hayro::RenderCache::new();
     let base_pixel = if let Some((_, image)) = document.tiles.get(&request.tile) {
         image.image.data.data()[offset..offset + 4].to_vec()

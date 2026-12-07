@@ -49,7 +49,7 @@ impl ContentView {
         } else {
             self.operators
                 .iter()
-                .position(|range| range.start <= selected.start && selected.start < range.end)
+                .position(|range| range.contains(&selected.start))
         }
     }
 
@@ -59,7 +59,7 @@ impl ContentView {
         let marked = self
             .selected
             .as_ref()
-            .is_some_and(|s| s.start < range.end && range.start < s.end);
+            .is_some_and(|s| s.start.max(range.start) < s.end.min(range.end));
         let value = if self.hex {
             bytes
                 .iter()

@@ -5,6 +5,28 @@ use yarugc_app::kurbo::{Affine, Point, Rect, Vec2};
 pub const EDGE: u16 = 512;
 pub const GUTTER: u16 = 2;
 
+// Quantize only after rounding; the signed grid supports translated pages.
+#[expect(clippy::cast_possible_truncation, reason = "rounded tile index")]
+fn grid_index(value: f64) -> i64 {
+    value as i64
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "rounded half-octave exponent"
+)]
+fn lod(density: f64) -> i32 {
+    (2.0 * density.log2()).ceil() as i32
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "tile coordinates share the f64 page coordinate system"
+)]
+fn coordinate(index: i64) -> f64 {
+    index as f64
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileKey {
     pub page: usize,
@@ -15,34 +37,34 @@ pub struct TileKey {
 
 impl TileKey {
     pub fn at(page: usize, pixels_per_point: f64, point: Point) -> Self {
-        let level = (2.0 * pixels_per_point.log2()).ceil() as i32;
-        let span = f64::from(EDGE) / 2.0_f64.powf(f64::from(level) / 2.0);
+        let level = lod(pixels_per_point);
+        let span = f64::from(EDGE) / (f64::from(level) / 2.0).exp2();
         Self {
             page,
             level,
-            x: (point.x / span).floor() as i64,
-            y: (point.y / span).floor() as i64,
+            x: grid_index((point.x / span).floor()),
+            y: grid_index((point.y / span).floor()),
         }
     }
 
     pub fn density(self) -> f64 {
-        2.0_f64.powf(f64::from(self.level) / 2.0)
+        (f64::from(self.level) / 2.0).exp2()
     }
 
     pub fn rect(self) -> Rect {
         let span = f64::from(EDGE) / self.density();
         Rect::new(
-            self.x as f64 * span,
-            self.y as f64 * span,
-            (self.x + 1) as f64 * span,
-            (self.y + 1) as f64 * span,
+            coordinate(self.x) * span,
+            coordinate(self.y) * span,
+            (coordinate(self.x) + 1.0) * span,
+            (coordinate(self.y) + 1.0) * span,
         )
     }
 
     pub fn page_to_tile(self) -> Affine {
         let offset = Vec2::new(
-            f64::from(GUTTER) - self.x as f64 * f64::from(EDGE),
-            f64::from(GUTTER) - self.y as f64 * f64::from(EDGE),
+            (-coordinate(self.x)).mul_add(f64::from(EDGE), f64::from(GUTTER)),
+            (-coordinate(self.y)).mul_add(f64::from(EDGE), f64::from(GUTTER)),
         );
         Affine::translate(offset) * Affine::scale(self.density())
     }
@@ -60,12 +82,12 @@ pub fn visible(page: usize, pixels_per_point: f64, viewport: Rect, extent: Rect)
     {
         return Vec::new();
     }
-    let level = (2.0 * pixels_per_point.log2()).ceil() as i32;
-    let span = f64::from(EDGE) / 2.0_f64.powf(f64::from(level) / 2.0);
-    let x0 = (area.x0 / span).floor() as i64;
-    let y0 = (area.y0 / span).floor() as i64;
-    let x1 = (area.x1 / span).ceil() as i64;
-    let y1 = (area.y1 / span).ceil() as i64;
+    let level = lod(pixels_per_point);
+    let span = f64::from(EDGE) / (f64::from(level) / 2.0).exp2();
+    let x0 = grid_index((area.x0 / span).floor());
+    let y0 = grid_index((area.y0 / span).floor());
+    let x1 = grid_index((area.x1 / span).ceil());
+    let y1 = grid_index((area.y1 / span).ceil());
     (y0..y1)
         .flat_map(|y| (x0..x1).map(move |x| TileKey { page, level, x, y }))
         .collect()
@@ -89,6 +111,9 @@ mod tests {
                 Point::new(f64::from(GUTTER), f64::from(GUTTER))
             );
         }
-        assert!(visible(3, 512.0, Rect::new(-100.0, -100.0, -1.0, -1.0), extent).is_empty());
+        assert_eq!(
+            visible(3, 512.0, Rect::new(-100.0, -100.0, -1.0, -1.0), extent),
+            []
+        );
     }
 }
