@@ -1,0 +1,186 @@
+//! Reproducible renderer-side benchmark of the interactive workload.
+use super::{
+    Document, DocumentInfo, EDGE, GUTTER, PickRequest, Side, TileKey, open, pick, pick_with,
+    render, render_tile, tile_image,
+};
+use crate::tiles;
+use pdf_redox::inspection::PageInspection;
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Arc, time::Instant};
+use yarugc_app::{
+    kurbo::{Rect, Vec2},
+    peniko::ImageBrush,
+};
+
+fn timed<T>(operation: impl FnOnce() -> T) -> (T, f64) {
+    let start = Instant::now();
+    let result = operation();
+    (result, start.elapsed().as_secs_f64() * 1000.0)
+}
+
+#[derive(Default)]
+struct PixelDifference {
+    pixels: usize,
+    compared: usize,
+    max_channel: u8,
+}
+
+impl PixelDifference {
+    fn compare(&mut self, expected: &ImageBrush, actual: &ImageBrush) {
+        let expected = expected.image.data.data();
+        let actual = actual.image.data.data();
+        let side = usize::from(EDGE + 2 * GUTTER);
+        let gutter = usize::from(GUTTER);
+        let edge = usize::from(EDGE);
+        for y in gutter..gutter + edge {
+            let start = (y * side + gutter) * 4;
+            let end = start + edge * 4;
+            for (a, b) in expected[start..end]
+                .chunks_exact(4)
+                .zip(actual[start..end].chunks_exact(4))
+            {
+                self.pixels += usize::from(a != b);
+                self.compared += 1;
+                for (&a, &b) in a.iter().zip(b) {
+                    self.max_channel = self.max_channel.max(a.abs_diff(b));
+                }
+            }
+        }
+    }
+}
+
+fn standalone(document: &Document, index: usize, keys: &[TileKey]) -> Vec<ImageBrush> {
+    let page = &document.source.syntax().pages()[index];
+    let cache = hayro::RenderCache::new();
+    keys.iter()
+        .map(|&key| {
+            tile_image(
+                render_tile(page, &cache, key, None)
+                    .data_as_u8_slice()
+                    .to_vec(),
+            )
+        })
+        .collect()
+}
+
+fn pick_samples(
+    document: &Document,
+    index: usize,
+    extent: Rect,
+    scale: f64,
+) -> Result<Value, String> {
+    let mut cutout = Vec::new();
+    let mut full = Vec::new();
+    for point in [
+        extent.center(),
+        extent.center() + Vec2::new(15.0, 10.0),
+        extent.center() + Vec2::new(-15.0, -10.0),
+    ] {
+        let request = PickRequest {
+            ticket: 0,
+            side: Side::Before,
+            tile: TileKey::at(index, scale, point),
+            point,
+            previous: None,
+        };
+        let (selected, ms) = timed(|| pick(document, &request));
+        let selected = selected?;
+        cutout.push((ms, selected));
+        let (reference, ms) = timed(|| pick_with(document, &request, false));
+        let reference = reference?;
+        full.push((ms, reference));
+        if selected != reference {
+            return Err(format!(
+                "Pick cutout mismatch at {point:?}: {selected:?} != {reference:?}"
+            ));
+        }
+    }
+    Ok(json!({"cutout_ms":cutout,"full_ms":full}))
+}
+
+fn sample(
+    document: &mut Document,
+    index: usize,
+    extent: Rect,
+    scale: f64,
+) -> Result<Value, String> {
+    let viewport = Rect::from_center_size(extent.center(), (1536.0 / scale, 1024.0 / scale));
+    let keys = tiles::visible(index, scale, viewport, extent);
+    let mut baseline = Vec::new();
+    let mut grouped = Vec::new();
+    let mut cached = Vec::new();
+    let mut differences = PixelDifference::default();
+    for _ in 0..3 {
+        let (reference, ms) = timed(|| standalone(document, index, &keys));
+        baseline.push(ms);
+        document.tiles.clear();
+        let (actual, ms) = timed(|| render(document, index, &keys));
+        let actual = actual?.ok_or("No page")?;
+        grouped.push(ms);
+        for (reference, (_, actual)) in reference.iter().zip(&actual.tiles) {
+            differences.compare(reference, actual);
+        }
+        let (warm, ms) = timed(|| render(document, index, &keys));
+        std::hint::black_box(warm?);
+        cached.push(ms);
+    }
+    let pan = viewport + Vec2::new(512.0 / scale, 0.0);
+    let pan_keys = tiles::visible(index, scale, pan, extent);
+    let pan_new: Vec<_> = pan_keys
+        .iter()
+        .copied()
+        .filter(|key| !keys.contains(key))
+        .collect();
+    let (reference, baseline_pan_ms) = timed(|| standalone(document, index, &pan_new));
+    std::hint::black_box(reference);
+    let (panned, pan_ms) = timed(|| render(document, index, &pan_keys));
+    std::hint::black_box(panned?);
+    Ok(
+        json!({"density":scale,"tiles":keys.len(),"standalone_ms":baseline,"group_ms":grouped,"cached_ms":cached,
+        "baseline_pan_ms":baseline_pan_ms,"pan_ms":pan_ms,"pan_new_tiles":pan_new.len(),
+        "picks":pick_samples(document,index,extent,scale)?,"different_pixels":differences.pixels,
+        "compared_pixels":differences.compared,"max_channel_delta":differences.max_channel}),
+    )
+}
+
+fn inspect(document: &mut Document, index: usize) -> Result<Arc<PageInspection>, String> {
+    let inspection = Arc::new(
+        document
+            .source
+            .inspect_page(index)
+            .map_err(|error| error.to_string())?,
+    );
+    document.inspection = Some((index, inspection.clone()));
+    Ok(inspection)
+}
+
+pub fn run(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
+    let first = arguments
+        .next()
+        .ok_or("Supply at least one PDF path[:page]")?;
+    for argument in std::iter::once(first).chain(arguments) {
+        let argument = argument.to_string_lossy();
+        let (path, number) = argument
+            .rsplit_once(':')
+            .and_then(|(path, index)| index.parse::<usize>().ok().map(|n| (path, n)))
+            .unwrap_or((&argument, 1));
+        let index = number.checked_sub(1).ok_or("Pages are one-based")?;
+        let (opened, open_ms) = timed(|| {
+            let document = open(PathBuf::from(path))?;
+            let info = DocumentInfo::new(&document.source);
+            Ok::<_, String>((document, info))
+        });
+        let (mut document, info) = opened?;
+        let (inspection, inspection_ms) = timed(|| inspect(&mut document, index));
+        let inspection = inspection?;
+        let mut samples = Vec::new();
+        for scale in [1.0, 4.0, 16.0] {
+            samples.push(sample(&mut document, index, inspection.extent, scale)?);
+        }
+        println!(
+            "{}",
+            json!({"path":path,"page":number,"bytes":info.bytes,"objects":info.objects.len(),"paints":inspection.nodes.len(),"open_ms":open_ms,"inspection_ms":inspection_ms,"samples":samples})
+        );
+    }
+    Ok(())
+}
