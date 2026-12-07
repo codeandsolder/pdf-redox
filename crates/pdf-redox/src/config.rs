@@ -23,7 +23,7 @@ crate::config_schema::config_struct! {
     group "Preservation";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[expect(
+#[allow(
     clippy::struct_excessive_bools,
     reason = "public preservation switches are independent serialized policy fields"
 )]
@@ -179,7 +179,7 @@ crate::config_schema::config_struct! {
 /// Structural raster-layout normalization independent of codec/downsampling policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-#[expect(
+#[allow(
     clippy::struct_excessive_bools,
     reason = "public raster-layout switches are independent serialized policy fields"
 )]
@@ -209,7 +209,7 @@ pub struct RasterLayoutConfig {
     pub exact_raster_rendering: bool => Bool,
     /// Maximum exact-sample distance from the detected border color when considering a pixel
     /// background. Zero is byte-exact and is the lossless default.
-    pub background_tolerance: u8 => Integer(0, u8::MAX as u64),
+    pub background_tolerance: u8 => Integer(0, u64::from(u8::MAX)),
     /// Reconstruct clusters of tiny images that are being used as scalar raster pixels/sprites.
     pub reconstruct_pixel_clusters: bool => Bool,
     /// Maximum finite, nonnegative page-space gap between tiny-image paint rectangles in one connected component.
@@ -217,15 +217,15 @@ pub struct RasterLayoutConfig {
     /// while still keeping unrelated figures apart in ordinary datasheet layouts.
     pub pixel_cluster_max_gap_mm: f32 => Nonnegative,
     /// Maximum source-image width or height treated as a pixel/sprite primitive.
-    pub pixel_cluster_max_source_dimension: u8 => Integer(0, u8::MAX as u64),
+    pub pixel_cluster_max_source_dimension: u8 => Integer(0, u64::from(u8::MAX)),
     /// Minimum number of tiny-image paints required before a component is reconstructed.
     pub pixel_cluster_min_paints: usize => Integer(0, usize::MAX as u64),
     /// Maximum long-axis source dimension admitted as a thin native-resolution fragment.
     /// These larger fragments are reconstructed only when a compatible continuous raster
     /// anchor establishes the native pixel pitch for their spatial component.
-    pub native_fragment_max_long_dimension: u16 => Integer(0, u16::MAX as u64),
+    pub native_fragment_max_long_dimension: u16 => Integer(0, u64::from(u16::MAX)),
     /// Minimum long-axis source dimension considered a continuous native-resolution anchor.
-    pub native_anchor_min_long_dimension: u16 => Integer(0, u16::MAX as u64),
+    pub native_anchor_min_long_dimension: u16 => Integer(0, u64::from(u16::MAX)),
     /// Merge source rasters that were needlessly split into adjacent strips.
     pub merge_stripes: bool => Bool,
     /// Minimum number of compatible strips required before replacing them with one image.
@@ -236,7 +236,7 @@ pub struct RasterLayoutConfig {
     /// not gain thousands of transient `XObjects` merely to discover there is nothing to merge.
     pub fragmented_paint_threshold: usize => Integer(0, usize::MAX as u64),
     /// Hard memory/size guard for a reconstructed raster.
-    pub max_reconstructed_pixels: u64 => Integer(0, u64::MAX as u64),
+    pub max_reconstructed_pixels: u64 => Integer(0, u64::MAX),
 }
 }
 
@@ -281,7 +281,7 @@ pub enum PrivacyLevel {
 crate::config_schema::config_struct! {
     group "Privacy";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[expect(
+#[allow(
     clippy::struct_excessive_bools,
     reason = "public privacy switches are independent serialized policy fields"
 )]
@@ -402,7 +402,7 @@ crate::config_schema::config_struct! {
     group "General";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(
+#[allow(
     clippy::struct_excessive_bools,
     reason = "top-level configuration exposes independent user-selectable feature switches"
 )]

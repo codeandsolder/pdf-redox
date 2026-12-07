@@ -36,7 +36,7 @@ macro_rules! integers {
         impl IntegerField for $ty {
             fn get(&self) -> u64 { (*self).into() }
             fn set(&mut self, value: u64) -> bool {
-                if let Ok(value) = Self::try_from(value) { *self = value; true } else { false }
+                Self::try_from(value).is_ok_and(|value| { *self = value; true })
             }
         }
     )*};
@@ -47,12 +47,10 @@ impl IntegerField for usize {
         *self as u64
     }
     fn set(&mut self, value: u64) -> bool {
-        if let Ok(value) = Self::try_from(value) {
+        Self::try_from(value).is_ok_and(|value| {
             *self = value;
             true
-        } else {
-            false
-        }
+        })
     }
 }
 impl IntegerField for u64 {
@@ -69,12 +67,13 @@ impl IntegerField for NonZeroUsize {
         (*self).get() as u64
     }
     fn set(&mut self, value: u64) -> bool {
-        if let Some(value) = usize::try_from(value).ok().and_then(Self::new) {
-            *self = value;
-            true
-        } else {
-            false
-        }
+        usize::try_from(value)
+            .ok()
+            .and_then(Self::new)
+            .is_some_and(|value| {
+                *self = value;
+                true
+            })
     }
 }
 
