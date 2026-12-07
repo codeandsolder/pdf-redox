@@ -107,18 +107,71 @@ struct Document {
     clock: u64,
 }
 
-#[derive(Clone, Copy)]
+// Fixed grid-aligned groups are independent of viewport history: the same
+// tile key always comes from the same scene extent, including during panning.
+const GROUP_EDGE: u16 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct RasterRegion {
     first: TileKey,
-    count: u16,
+    cols: u16,
+    rows: u16,
 }
 
 impl RasterRegion {
-    fn width(self) -> u16 {
-        self.count * EDGE + 2 * GUTTER
+    fn containing(key: TileKey, extent: yarugc_app::kurbo::Rect) -> Self {
+        let group = i64::from(GROUP_EDGE);
+        let first = TileKey {
+            x: key.x.div_euclid(group) * group,
+            y: key.y.div_euclid(group) * group,
+            ..key
+        };
+        let mut cols = GROUP_EDGE;
+        let mut rows = GROUP_EDGE;
+        while cols > 1
+            && (TileKey {
+                x: first.x + i64::from(cols - 1),
+                ..first
+            })
+            .rect()
+            .x0 >= extent.x1
+        {
+            cols -= 1;
+        }
+        while rows > 1
+            && (TileKey {
+                y: first.y + i64::from(rows - 1),
+                ..first
+            })
+            .rect()
+            .y0 >= extent.y1
+        {
+            rows -= 1;
+        }
+        Self { first, cols, rows }
     }
-    fn height(self) -> u16 {
-        EDGE + 2 * GUTTER
+
+    const fn width(self) -> u16 {
+        self.cols * EDGE + 2 * GUTTER
+    }
+    const fn height(self) -> u16 {
+        self.rows * EDGE + 2 * GUTTER
+    }
+
+    fn tiles(self) -> impl Iterator<Item = (TileKey, usize, usize)> {
+        (0..self.rows).flat_map(move |y| {
+            (0..self.cols).map(move |x| {
+                (
+                    TileKey {
+                        x: self.first.x + i64::from(x),
+                        y: self.first.y + i64::from(y),
+                        ..self.first
+                    },
+                    usize::from(x) * usize::from(EDGE),
+                    usize::from(y) * usize::from(EDGE),
+                )
+            })
+        })
     }
 }
 
@@ -153,58 +206,59 @@ fn render(
         .ok_or("Missing inspection")?
         .1
         .clone();
-    let cache = hayro::RenderCache::new();
     let mut missing = keys
         .iter()
         .copied()
         .filter(|key| !document.tiles.contains_key(key))
+        .map(|key| RasterRegion::containing(key, inspection.extent))
         .collect::<Vec<_>>();
-    missing.sort_unstable_by_key(|key| (key.level, key.y, key.x));
-    // Rasterize contiguous missing tiles as a bounded strip. All tiles share
-    // the same pixel grid; retain the gutters when slicing the rendered strip.
-    while let Some(&first) = missing.first() {
-        let count = missing
-            .iter()
-            .take(4)
-            .enumerate()
-            .take_while(|(i, key)| {
-                key.level == first.level
-                    && key.y == first.y
-                    && first.x.checked_add(i64::try_from(*i).unwrap_or_default()) == Some(key.x)
-            })
-            .count();
-        let count_u16 = u16::try_from(count).map_err(|error| error.to_string())?;
-        let region = RasterRegion {
-            first,
-            count: count_u16,
-        };
-        let width = region.width();
-        let height = region.height();
-        let pixmap = render_region(page, &cache, first.page_to_tile(), width, height, None);
-        for (i, key) in missing.drain(..count).enumerate() {
-            let dimension = usize::from(height);
-            let start = i * usize::from(EDGE) * 4;
-            let row_bytes = dimension * 4;
-            let bytes = pixmap
-                .data_as_u8_slice()
-                .chunks_exact(usize::from(width) * 4)
-                .flat_map(|row| row[start..start + row_bytes].iter().copied())
-                .collect::<Vec<_>>();
-            let image = ImageBrush::new(ImageData {
-                data: bytes.into(),
-                format: ImageFormat::Rgba8,
-                alpha_type: ImageAlphaType::AlphaPremultiplied,
-                width: u32::from(height),
-                height: u32::from(height),
-            });
-            document.tiles.insert(
-                key,
-                CachedTile {
-                    used: 0,
-                    image,
-                    region,
-                },
+    missing.sort_unstable_by_key(|region| (region.first.level, region.first.y, region.first.x));
+    missing.dedup();
+    if !missing.is_empty() {
+        let cache = hayro::RenderCache::new();
+        for region in missing {
+            let width = region.width();
+            let pixmap = render_region(
+                page,
+                &cache,
+                region.first.page_to_tile(),
+                width,
+                region.height(),
+                None,
             );
+            for (key, x, y) in region.tiles() {
+                if document.tiles.contains_key(&key) {
+                    continue;
+                }
+                let dimension = EDGE + 2 * GUTTER;
+                let stride = usize::from(width) * 4;
+                let row_bytes = usize::from(dimension) * 4;
+                let start = x * 4;
+                let mut bytes = Vec::with_capacity(row_bytes * usize::from(dimension));
+                for row in pixmap
+                    .data_as_u8_slice()
+                    .chunks_exact(stride)
+                    .skip(y)
+                    .take(usize::from(dimension))
+                {
+                    bytes.extend_from_slice(&row[start..start + row_bytes]);
+                }
+                let image = ImageBrush::new(ImageData {
+                    data: bytes.into(),
+                    format: ImageFormat::Rgba8,
+                    alpha_type: ImageAlphaType::AlphaPremultiplied,
+                    width: u32::from(dimension),
+                    height: u32::from(dimension),
+                });
+                document.tiles.insert(
+                    key,
+                    CachedTile {
+                        used: document.clock,
+                        image,
+                        region,
+                    },
+                );
+            }
         }
     }
     let mut tiles = Vec::with_capacity(keys.len());
@@ -337,18 +391,17 @@ fn pick_with(
         return Ok(None);
     };
     let cache = hayro::RenderCache::new();
-    let region = document.tiles.get(&request.tile).map_or(
-        RasterRegion {
-            first: request.tile,
-            count: 1,
-        },
+    let region = document.tiles.get(&request.tile).map_or_else(
+        || RasterRegion::containing(request.tile, inspection.extent),
         |tile| tile.region,
     );
     let stride = usize::from(EDGE + 2 * GUTTER);
     let x = offset / 4 % stride
         + usize::try_from(request.tile.x - region.first.x).map_err(|error| error.to_string())?
             * usize::from(EDGE);
-    let y = offset / 4 / stride;
+    let y = offset / 4 / stride
+        + usize::try_from(request.tile.y - region.first.y).map_err(|error| error.to_string())?
+            * usize::from(EDGE);
     let sample = |omit: Option<&PaintAddress>| -> Result<[u8; 4], String> {
         let context = prepare_region(
             page,
@@ -743,7 +796,7 @@ pub fn benchmark(arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<
                     ));
                 }
             }
-            samples.push(serde_json::json!({"density":scale,"tiles":keys.len(),"standalone_ms":reference_ms,"strip_ms":batch_ms,"cached_ms":warm_ms,"pan_ms":pan_ms,"pick_ms":pick_ms,"full_pick_ms":full_pick_ms,"different_pixels":differences,"compared_pixels":compared}));
+            samples.push(serde_json::json!({"density":scale,"tiles":keys.len(),"standalone_ms":reference_ms,"group_ms":batch_ms,"cached_ms":warm_ms,"pan_ms":pan_ms,"pick_ms":pick_ms,"full_pick_ms":full_pick_ms,"different_pixels":differences,"compared_pixels":compared}));
         }
         println!(
             "{}",
