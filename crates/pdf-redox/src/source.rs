@@ -90,7 +90,7 @@ impl SourcePdf {
     }
 
     /// Object identifiers indexed by the source cross-reference graph.
-    pub(crate) fn object_ids(&self) -> Vec<ObjectId> {
+    pub fn object_ids(&self) -> Vec<ObjectId> {
         self.pdf
             .xref()
             .object_ids()

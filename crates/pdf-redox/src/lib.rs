@@ -27,6 +27,8 @@ pub(crate) mod hidden_text;
 mod icc_alternate;
 pub(crate) mod images;
 mod inline_images;
+#[cfg(feature = "interpret")]
+pub mod inspection;
 mod jpeg;
 mod jpeg_optimize;
 mod microstroke;
