@@ -405,7 +405,7 @@ mod tests {
     use pdf_redox::inspection::PaintKind;
     use std::io::Write;
 
-    fn fixture() -> Vec<u8> {
+    fn fixture() -> std::io::Result<Vec<u8>> {
         fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
             let mut out = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
             out.extend_from_slice(data);
@@ -424,27 +424,26 @@ mod tests {
         let mut offsets = Vec::new();
         for (i, body) in objects.iter().enumerate() {
             offsets.push(pdf.len());
-            writeln!(pdf, "{} 0 obj", i + 1).unwrap();
+            writeln!(pdf, "{} 0 obj", i + 1)?;
             pdf.extend_from_slice(body);
             pdf.extend_from_slice(b"\nendobj\n");
         }
         let xref = pdf.len();
-        write!(pdf, "xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).unwrap();
+        write!(pdf, "xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1)?;
         for offset in &offsets {
-            writeln!(pdf, "{offset:010} 00000 n ").unwrap();
+            writeln!(pdf, "{offset:010} 00000 n ")?;
         }
         write!(
             pdf,
             "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
             offsets.len() + 1
-        )
-        .unwrap();
-        pdf
+        )?;
+        Ok(pdf)
     }
 
     #[test]
-    fn visible_pick_respects_image_alpha_and_occlusion() {
-        let source = SourcePdf::from_bytes(fixture()).unwrap();
+    fn visible_pick_respects_image_alpha_and_occlusion() -> Result<(), Box<dyn std::error::Error>> {
+        let source = SourcePdf::from_bytes(fixture()?)?;
         let mut document = Document {
             source,
             path: None,
@@ -453,7 +452,7 @@ mod tests {
             clock: 0,
         };
         let tile = TileKey::at(0, 1.0, Point::new(25.0, 25.0));
-        let rendered = render(&mut document, 0, &[tile]).unwrap().unwrap();
+        let rendered = render(&mut document, 0, &[tile])?.ok_or("missing rendered page")?;
         let nodes = &rendered.inspection.nodes;
         let pick_at = |point| {
             pick(
@@ -465,16 +464,16 @@ mod tests {
                     point,
                     previous: None,
                 },
-            )
-            .unwrap()
-            .unwrap()
+            )?
+            .ok_or_else(|| "no contributing paint".to_owned())
         };
-        let transparent = pick_at(Point::new(25.0, 25.0));
-        let opaque = pick_at(Point::new(75.0, 25.0));
-        let covered = pick_at(Point::new(25.0, 75.0));
+        let transparent = pick_at(Point::new(25.0, 25.0))?;
+        let opaque = pick_at(Point::new(75.0, 25.0))?;
+        let covered = pick_at(Point::new(25.0, 75.0))?;
         assert_eq!(nodes[transparent].kind, PaintKind::Vector);
         assert_eq!(nodes[opaque].kind, PaintKind::Image);
         assert_eq!(nodes[covered].kind, PaintKind::Vector);
         assert!(covered > opaque && opaque > transparent);
+        Ok(())
     }
 }

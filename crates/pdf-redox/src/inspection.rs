@@ -591,7 +591,7 @@ mod tests {
             .nodes
             .iter()
             .find(|node| node.kind == PaintKind::Text)
-            .expect("glyph run");
+            .ok_or_else(|| Error::Invalid("missing glyph run".to_owned()))?;
         assert_eq!(text.source, Some(ObjectId::new(7, 0)));
         assert_eq!(text.origins.len(), 2);
         assert_eq!(text.origins[0].object, Some(ObjectId::new(4, 0)));
@@ -606,25 +606,32 @@ mod tests {
         assert_eq!(vectors.len(), 2);
         assert_ne!(vectors[0].address, vectors[1].address);
         for vector in &vectors {
-            let position = vector.positions.last().expect("form position");
+            let position = vector
+                .positions
+                .last()
+                .ok_or_else(|| Error::Invalid("missing form position".to_owned()))?;
             assert_eq!(page.contents[position.stream].bytes.as_ref(), form);
             assert_eq!(
-                vector.origins.last().expect("form origin").object,
+                vector
+                    .origins
+                    .last()
+                    .ok_or_else(|| Error::Invalid("missing form origin".to_owned()))?
+                    .object,
                 Some(ObjectId::new(6, 0))
             );
             assert_eq!(
                 &form[position
                     .operator
                     .as_ref()
-                    .expect("paint operator")
+                    .ok_or_else(|| Error::Invalid("missing paint operator".to_owned()))?
                     .span
                     .clone()],
                 b"f"
             );
         }
         assert_eq!(
-            vectors[0].positions.last().unwrap().stream,
-            vectors[1].positions.last().unwrap().stream
+            vectors[0].positions.last().map(|pos| pos.stream),
+            vectors[1].positions.last().map(|pos| pos.stream)
         );
         Ok(())
     }
