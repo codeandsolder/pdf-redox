@@ -415,22 +415,52 @@ impl State {
         let Some(page) = &self.pages[0] else {
             return;
         };
+        // The optimizer counts untyped operators, excluding inline images.
+        // Match the source span rather than the interpreter's typed ordinal.
+        let location = page
+            .inspection
+            .contents
+            .iter()
+            .enumerate()
+            .find_map(|(stream, content)| {
+                if content.source.kind != hayro::hayro_interpret::ContentKind::Page {
+                    return None;
+                }
+                let mut instructions =
+                    pdf_redox::hayro_syntax::content::UntypedIter::new(&content.bytes);
+                let mut index = 0;
+                while let Some(instruction) = instructions.next() {
+                    if &instruction.operator[..] == b"BI" {
+                        continue;
+                    }
+                    if index == finding.operator_index {
+                        return Some((stream, instruction.span()));
+                    }
+                    index += 1;
+                }
+                None
+            });
+        self.pending_hidden = None;
+        let Some((stream, span)) = location else {
+            "The hidden-text source location could not be resolved".clone_into(&mut self.status);
+            return;
+        };
         let found = page.inspection.nodes.iter().position(|node| {
             matches!(
                 node.kind,
                 pdf_redox::inspection::PaintKind::Text
                     | pdf_redox::inspection::PaintKind::InvisibleText
-            ) && node
-                .invocation
-                .first()
-                .and_then(|frame| frame.operator.as_ref())
-                .is_some_and(|op| op.index == finding.operator_index)
+            ) && node.positions.iter().any(|position| {
+                position.stream == stream
+                    && position.operator.as_ref().is_some_and(|op| op.span == span)
+            })
         });
-        self.pending_hidden = None;
         if let Some(id) = found {
             self.select_paint(id, true);
         } else {
-            "No interpreted glyph run for this hidden-text finding".clone_into(&mut self.status);
+            self.show_content(stream, Some(span));
+            "Source text is not emitted as a visible interpreter paint"
+                .clone_into(&mut self.status);
         }
     }
 
