@@ -21,8 +21,8 @@ repository = "https://github.com/codeandsolder/pdf-redox"
 version = "0.1.0"
 
 [workspace.dependencies]
-hayro-syntax = { git = "https://github.com/codeandsolder/hayro", rev = "1c07b8dbd01c192b0c4e12e580e68e852377ecc6", default-features = false, features = ["std", "images"] }
-hayro-interpret = { git = "https://github.com/codeandsolder/hayro", rev = "1c07b8dbd01c192b0c4e12e580e68e852377ecc6" }
+hayro-syntax = { git = "https://github.com/codeandsolder/hayro", rev = "226019a585eaac56bf9ace8d4733c9228be8b58c", default-features = false, features = ["std", "images"] }
+hayro-interpret = { git = "https://github.com/codeandsolder/hayro", rev = "226019a585eaac56bf9ace8d4733c9228be8b58c" }
 # Use our zlib-rs line directly so independent PDF streams can use its exact batch API.
 # Processing remains level 7; Size remains level 9.
 zlib-rs = { git = "https://github.com/codeandsolder/zlib-rs-fast", rev = "97a98eebc1c3fb21f34921d0cceed3a2d7c1d12c", default-features = false, features = ["std"] }
