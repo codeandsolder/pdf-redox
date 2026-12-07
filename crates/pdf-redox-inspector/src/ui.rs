@@ -2,7 +2,7 @@ use crate::{
     camera::Camera,
     config_editor::{Field, Preset},
     state::{State, Tab, object_name},
-    worker::Side,
+    worker::{RenderedPage, Side},
 };
 use pdf_redox::inspection::PaintKind;
 use serde_json::Value;
@@ -25,7 +25,7 @@ use yarugc_app::{
 
 type View = Box<AnyWidgetView<State>>;
 
-fn tint(kind: PaintKind) -> Color {
+const fn tint(kind: PaintKind) -> Color {
     let rgb = match kind {
         PaintKind::Vector => (40, 145, 245),
         PaintKind::Pattern => (150, 70, 220),
@@ -41,10 +41,81 @@ fn tint(kind: PaintKind) -> Color {
     Color::from_rgb8(rgb.0, rgb.1, rgb.2)
 }
 
-fn fill_rule(rule: pdf_redox::inspection::PaintFillRule) -> Fill {
+const fn fill_rule(rule: pdf_redox::inspection::PaintFillRule) -> Fill {
     match rule {
         pdf_redox::inspection::PaintFillRule::NonZero => Fill::NonZero,
         pdf_redox::inspection::PaintFillRule::EvenOdd => Fill::EvenOdd,
+    }
+}
+
+fn draw_overlays(
+    state: &State,
+    painter: &mut Painter<'_, Scene>,
+    transform: Affine,
+    rendered: &RenderedPage,
+    side: Side,
+) {
+    for (id, node) in rendered.inspection.nodes.iter().enumerate() {
+        let selected = side == state.active
+            && (state.tab == Tab::Paint && state.selection == Some(id)
+                || state.tab == Tab::Objects
+                    && state.object.is_some()
+                    && state.object == node.source);
+        if node.kind == PaintKind::InvisibleText && !state.invisible && !selected {
+            continue;
+        }
+        if (state.colors || state.geometry_only || selected) && (!node.kind.is_scope() || selected)
+        {
+            let color = if selected {
+                Color::from_rgb8(255, 60, 130)
+            } else {
+                tint(node.kind)
+            };
+            let mut clips = 0;
+            for &clip in node.clip_indices() {
+                for shape in &rendered.inspection.nodes[clip].shapes {
+                    painter.push_clip(
+                        ClipRef::fill_with_rule(&shape.path, fill_rule(shape.rule))
+                            .with_transform(transform),
+                    );
+                    clips += 1;
+                }
+            }
+            for shape in &node.shapes {
+                painter
+                    .fill(
+                        &shape.path,
+                        color.multiply_alpha(if selected {
+                            0.6
+                        } else if state.geometry_only {
+                            0.85
+                        } else {
+                            0.30
+                        }),
+                    )
+                    .transform(transform)
+                    .fill_rule(fill_rule(shape.rule))
+                    .draw();
+            }
+            for _ in 0..clips {
+                painter.pop_clip();
+            }
+        }
+        if (selected || state.bounds)
+            && let Some(bounds) = node.bounds
+        {
+            painter
+                .stroke(
+                    transform.transform_rect_bbox(bounds),
+                    &Stroke::new(if selected { 2.0 } else { 0.75 }),
+                    if selected {
+                        Color::from_rgb8(255, 30, 110)
+                    } else {
+                        tint(node.kind)
+                    },
+                )
+                .draw();
+        }
     }
 }
 
@@ -64,89 +135,29 @@ fn draw(state: &mut State, scene: &mut Scene, size: Size) {
         if !state.split && side != state.active {
             continue;
         }
-        let Some(pane) = state.pane(side) else {
+        let Some(viewport) = state.pane(side) else {
             continue;
         };
-        painter.with_fill_clip(pane.rect, |painter| {
+        painter.with_fill_clip(viewport.rect, |painter| {
             let Some(page) = &state.pages[side.index()] else {
                 return;
             };
-            let rect = pane.transform.transform_rect_bbox(page.inspection.extent);
+            let rect = viewport
+                .transform
+                .transform_rect_bbox(page.inspection.extent);
             painter.with_fill_clip(rect, |painter| {
                 painter.fill(rect, Color::WHITE).draw();
                 if !state.geometry_only {
                     let image = &page.image.image;
                     let extent = page.inspection.extent;
-                    let transform = pane.transform
+                    let transform = viewport.transform
                         * Affine::scale_non_uniform(
                             extent.width() / f64::from(image.width),
                             extent.height() / f64::from(image.height),
                         );
                     painter.draw_image(&page.image, transform);
                 }
-                for (id, node) in page.inspection.nodes.iter().enumerate() {
-                    let selected = side == state.active
-                        && (state.tab == Tab::Paint && state.selection == Some(id)
-                            || state.tab == Tab::Objects
-                                && state.object.is_some()
-                                && state.object == node.source);
-                    if node.kind == PaintKind::InvisibleText && !state.invisible && !selected {
-                        continue;
-                    }
-                    if (state.colors || state.geometry_only || selected)
-                        && (!node.kind.is_scope() || selected)
-                    {
-                        let color = if selected {
-                            Color::from_rgb8(255, 60, 130)
-                        } else {
-                            tint(node.kind)
-                        };
-                        let mut clips = 0;
-                        for &clip in node.clip_indices() {
-                            for shape in &page.inspection.nodes[clip].shapes {
-                                painter.push_clip(
-                                    ClipRef::fill_with_rule(&shape.path, fill_rule(shape.rule))
-                                        .with_transform(pane.transform),
-                                );
-                                clips += 1;
-                            }
-                        }
-                        for shape in &node.shapes {
-                            painter
-                                .fill(
-                                    &shape.path,
-                                    color.multiply_alpha(if selected {
-                                        0.6
-                                    } else if state.geometry_only {
-                                        0.85
-                                    } else {
-                                        0.30
-                                    }),
-                                )
-                                .transform(pane.transform)
-                                .fill_rule(fill_rule(shape.rule))
-                                .draw();
-                        }
-                        for _ in 0..clips {
-                            painter.pop_clip();
-                        }
-                    }
-                    if (selected || state.bounds)
-                        && let Some(bounds) = node.bounds
-                    {
-                        painter
-                            .stroke(
-                                pane.transform.transform_rect_bbox(bounds),
-                                &Stroke::new(if selected { 2.0 } else { 0.75 }),
-                                if selected {
-                                    Color::from_rgb8(255, 30, 110)
-                                } else {
-                                    tint(node.kind)
-                                },
-                            )
-                            .draw();
-                    }
-                }
+                draw_overlays(state, painter, viewport.transform, page, side);
             });
         });
     }
@@ -170,11 +181,11 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
         flex_row((
             text_input(s.path.clone(), |s: &mut State, v| s.path = v).flex(1.0),
             text_button("Open before", |s: &mut State| {
-                s.open(Side::Before, PathBuf::from(&s.path))
+                s.open(Side::Before, PathBuf::from(&s.path));
             })
             .disabled(s.busy),
             text_button("Open after", |s: &mut State| {
-                s.open(Side::After, PathBuf::from(&s.path))
+                s.open(Side::After, PathBuf::from(&s.path));
             })
             .disabled(s.busy),
             text_button("Optimize", State::optimize).disabled(s.busy || s.docs[0].is_none()),
@@ -208,11 +219,11 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
         flex_row((
             checkbox("Object colors", s.colors, |s: &mut State, v| s.colors = v),
             checkbox("Geometry only", s.geometry_only, |s: &mut State, v| {
-                s.geometry_only = v
+                s.geometry_only = v;
             }),
             checkbox("Bounds", s.bounds, |s: &mut State, v| s.bounds = v),
             checkbox("Invisible text", s.invisible, |s: &mut State, v| {
-                s.invisible = v
+                s.invisible = v;
             }),
             label("Drag to pan · Wheel to zoom · Click to inspect / cycle"),
         )),
@@ -224,7 +235,7 @@ fn field_view(field: Field) -> View {
     let Field { path, value, draft } = field;
     if let Some(v) = value.as_bool() {
         return checkbox(path.clone(), v, move |s: &mut State, b| {
-            s.config.set(&path, Value::Bool(b))
+            s.config.set(&path, Value::Bool(b));
         })
         .boxed();
     }
@@ -258,7 +269,7 @@ fn field_view(field: Field) -> View {
     flex_col((
         prose(path.clone()),
         text_input(draft, move |s: &mut State, v| {
-            s.config.edit(path.clone(), v)
+            s.config.edit(path.clone(), v);
         }),
     ))
     .boxed()
@@ -407,10 +418,12 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
     let list: View = match s.tab {
         Tab::Paint => virtual_scroll(s.rows.len(), paint_row)
             .jump_to(s.jump)
+            .jump_revision(s.jump_revision)
             .extent_revision(s.revision)
             .boxed(),
         Tab::Objects => virtual_scroll(s.object_rows.len(), object_row)
             .jump_to(s.jump)
+            .jump_revision(s.jump_revision)
             .extent_revision(s.revision)
             .boxed(),
         Tab::Report => virtual_scroll(s.report.len(), |s: &mut State, i| {
@@ -420,10 +433,10 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
         .boxed(),
     };
     let catalog = s.docs[s.active.index()].as_ref().map(|d| d.catalog);
-    let page = s.pages[s.active.index()]
+    let dictionary_id = s.pages[s.active.index()]
         .as_ref()
         .and_then(|p| p.inspection.page_object);
-    let pane: View = if s.tab == Tab::Report {
+    let content: View = if s.tab == Tab::Report {
         list
     } else {
         split(list, detail(s))
@@ -450,13 +463,13 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
             })
             .disabled(catalog.is_none()),
             text_button("Page dictionary", move |s: &mut State| {
-                if let Some(id) = page {
+                if let Some(id) = dictionary_id {
                     s.select_object(id);
                 }
             })
-            .disabled(page.is_none()),
+            .disabled(dictionary_id.is_none()),
         )),
-        pane.flex(1.0),
+        content.flex(1.0),
     ))
     .padding(6.px())
 }

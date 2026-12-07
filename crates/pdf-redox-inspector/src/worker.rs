@@ -2,7 +2,7 @@ use pdf_redox::{
     Config, ObjectId, OptimizationReport, SourcePdf, cos_inspection::CosInspection,
     inspection::PageInspection, optimize_pdf,
 };
-use std::{fs, path::PathBuf};
+use std::{fs, io::Write as _, path::PathBuf};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use yarugc_app::peniko::{ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 
@@ -94,7 +94,7 @@ fn render(source: &SourcePdf, key: RenderKey) -> Result<Option<RenderedPage>, St
     let pixmap = hayro::render(
         page,
         &hayro::RenderCache::new(),
-        &Default::default(),
+        &hayro::hayro_interpret::InterpreterSettings::default(),
         &hayro::RenderSettings::default(),
         &hayro::PixmapSettings {
             x_scale: scale,
@@ -147,7 +147,6 @@ fn save(documents: &[Option<Document>; 2], path: &PathBuf) -> Result<(), String>
     }
     // Exclusive create also avoids overwriting an unrelated existing file or
     // an alias of the input (e.g. a hard link).
-    use std::io::Write as _;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -157,7 +156,7 @@ fn save(documents: &[Option<Document>; 2], path: &PathBuf) -> Result<(), String>
         .map_err(|e| e.to_string())
 }
 
-pub fn run(mut requests: UnboundedReceiver<Request>, replies: UnboundedSender<Reply>) {
+pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<Reply>) {
     // All parsed PDFs and interpreter state stay on one worker thread. UI
     // messages contain only owned, thread-safe inspection/rendering results.
     let mut documents: [Option<Document>; 2] = [None, None];

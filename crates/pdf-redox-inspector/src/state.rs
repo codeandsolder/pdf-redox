@@ -18,6 +18,10 @@ pub enum Tab {
     Report,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent user-controlled display switches are orthogonal."
+)]
 pub struct State {
     pub runtime: Handle,
     pub replies: Option<UnboundedReceiver<Reply>>,
@@ -48,6 +52,7 @@ pub struct State {
     pub object_rows: Vec<ObjectId>,
     pub query: String,
     pub jump: Option<usize>,
+    pub jump_revision: u64,
     pub revision: u64,
     pub report: Vec<String>,
     pub initial_after: Option<PathBuf>,
@@ -89,6 +94,7 @@ impl State {
             object_rows: Vec::new(),
             query: String::new(),
             jump: None,
+            jump_revision: 0,
             revision: 0,
             report: Vec::new(),
             initial_after: None,
@@ -99,7 +105,7 @@ impl State {
         if self.requests.send(request).is_ok() {
             true
         } else {
-            self.status = "PDF worker disconnected".to_owned();
+            "PDF worker disconnected".clone_into(&mut self.status);
             self.busy = false;
             false
         }
@@ -119,7 +125,7 @@ impl State {
         }
         match self.config.config() {
             Ok(config) => {
-                self.status = "Optimizing…".to_owned();
+                "Optimizing…".clone_into(&mut self.status);
                 self.busy = self.send(Request::Optimize(Box::new(config)));
             }
             Err(error) => self.status = error,
@@ -273,6 +279,7 @@ impl State {
             self.query.clear();
             self.refresh();
             self.jump = self.rows.iter().position(|(row, _)| *row == id);
+            self.jump_revision = self.jump_revision.wrapping_add(1);
         }
     }
 
@@ -283,6 +290,7 @@ impl State {
         self.query.clear();
         self.refresh();
         self.jump = self.object_rows.iter().position(|row| *row == id);
+        self.jump_revision = self.jump_revision.wrapping_add(1);
         self.send(Request::Object(self.active, id));
     }
 
@@ -306,7 +314,7 @@ impl State {
                     self.active
                 };
                 self.set_side(side);
-                let Some(pane) = self.pane(side) else {
+                let Some(viewport) = self.pane(side) else {
                     return;
                 };
                 let Some(page) = &self.pages[side.index()] else {
@@ -314,7 +322,7 @@ impl State {
                 };
                 let hits = page
                     .inspection
-                    .hit_test(pane.transform.inverse() * point, self.invisible);
+                    .hit_test(viewport.transform.inverse() * point, self.invisible);
                 let next = self
                     .selection
                     .and_then(|id| hits.iter().position(|hit| *hit == id))

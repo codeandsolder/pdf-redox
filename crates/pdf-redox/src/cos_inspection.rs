@@ -34,7 +34,7 @@ fn abbreviated(bytes: &[u8]) -> String {
         .escape_debug()
         .to_string();
     if count < bytes.len() {
-        text.push_str("…");
+        text.push('…');
     }
     text
 }
@@ -120,5 +120,43 @@ impl SourcePdf {
             encoded_bytes,
             entries,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::ClassicPdfBuilder;
+
+    #[test]
+    fn direct_tree_preserves_reference_cycles_without_following_them() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(
+            1,
+            b"<< /Type /Catalog /Pages 2 0 R /Custom [<< /Link 1 0 R >> 4 0 R] >>",
+        )?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+        )?;
+        pdf.stream(4, b"", b"0 0 10 10 re f")?;
+        let source = SourcePdf::from_bytes(pdf.finish(1)?)?;
+        let catalog = source.inspect_object(ObjectId::new(1, 0))?;
+        assert!(catalog.label.ends_with("/Catalog"));
+        assert!(catalog.entries.iter().any(|entry| entry.depth == 3
+            && entry.key == "/Link"
+            && entry.reference == Some(ObjectId::new(1, 0))));
+        assert!(
+            catalog
+                .entries
+                .iter()
+                .any(|entry| entry.depth == 2 && entry.reference == Some(ObjectId::new(4, 0)))
+        );
+        assert_eq!(
+            source.inspect_object(ObjectId::new(4, 0))?.encoded_bytes,
+            Some(14)
+        );
+        Ok(())
     }
 }

@@ -2071,7 +2071,7 @@ dependencies = [
 [[package]]
 name = "linebender_include_doc_path"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/yarugc-rs?rev=3eb25407afc3b69b5156781f49e194f02fef8654#3eb25407afc3b69b5156781f49e194f02fef8654"
+source = "git+https://github.com/codeandsolder/yarugc-rs?rev=69c80518102bd0ef4eb6f12afc6a49204ab649f1#69c80518102bd0ef4eb6f12afc6a49204ab649f1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3786,7 +3786,7 @@ dependencies = [
 [[package]]
 name = "tree_arena"
 version = "0.2.0"
-source = "git+https://github.com/codeandsolder/yarugc-rs?rev=3eb25407afc3b69b5156781f49e194f02fef8654#3eb25407afc3b69b5156781f49e194f02fef8654"
+source = "git+https://github.com/codeandsolder/yarugc-rs?rev=69c80518102bd0ef4eb6f12afc6a49204ab649f1#69c80518102bd0ef4eb6f12afc6a49204ab649f1"
 dependencies = [
  "hashbrown",
 ]
@@ -4780,7 +4780,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 [[package]]
 name = "yarugc_app"
 version = "0.4.0"
-source = "git+https://github.com/codeandsolder/yarugc-rs?rev=3eb25407afc3b69b5156781f49e194f02fef8654#3eb25407afc3b69b5156781f49e194f02fef8654"
+source = "git+https://github.com/codeandsolder/yarugc-rs?rev=69c80518102bd0ef4eb6f12afc6a49204ab649f1#69c80518102bd0ef4eb6f12afc6a49204ab649f1"
 dependencies = [
  "tracing",
  "winit",
@@ -4793,7 +4793,7 @@ dependencies = [
 [[package]]
 name = "yarugc_imaging"
 version = "0.4.0"
-source = "git+https://github.com/codeandsolder/yarugc-rs?rev=3eb25407afc3b69b5156781f49e194f02fef8654#3eb25407afc3b69b5156781f49e194f02fef8654"
+source = "git+https://github.com/codeandsolder/yarugc-rs?rev=69c80518102bd0ef4eb6f12afc6a49204ab649f1#69c80518102bd0ef4eb6f12afc6a49204ab649f1"
 dependencies = [
  "imaging_vello_hybrid",
  "imaging_wgpu",
@@ -4805,7 +4805,7 @@ dependencies = [
 [[package]]
 name = "yarugc_ui_core"
 version = "0.4.0"
-source = "git+https://github.com/codeandsolder/yarugc-rs?rev=3eb25407afc3b69b5156781f49e194f02fef8654#3eb25407afc3b69b5156781f49e194f02fef8654"
+source = "git+https://github.com/codeandsolder/yarugc-rs?rev=69c80518102bd0ef4eb6f12afc6a49204ab649f1#69c80518102bd0ef4eb6f12afc6a49204ab649f1"
 dependencies = [
  "accesskit",
  "anymap3",
@@ -4827,7 +4827,7 @@ dependencies = [
 [[package]]
 name = "yarugc_view_core"
 version = "0.4.0"
-source = "git+https://github.com/codeandsolder/yarugc-rs?rev=3eb25407afc3b69b5156781f49e194f02fef8654#3eb25407afc3b69b5156781f49e194f02fef8654"
+source = "git+https://github.com/codeandsolder/yarugc-rs?rev=69c80518102bd0ef4eb6f12afc6a49204ab649f1#69c80518102bd0ef4eb6f12afc6a49204ab649f1"
 dependencies = [
  "anymore",
  "hashbrown",
@@ -4837,7 +4837,7 @@ dependencies = [
 [[package]]
 name = "yarugc_views"
 version = "0.4.0"
-source = "git+https://github.com/codeandsolder/yarugc-rs?rev=3eb25407afc3b69b5156781f49e194f02fef8654#3eb25407afc3b69b5156781f49e194f02fef8654"
+source = "git+https://github.com/codeandsolder/yarugc-rs?rev=69c80518102bd0ef4eb6f12afc6a49204ab649f1#69c80518102bd0ef4eb6f12afc6a49204ab649f1"
 dependencies = [
  "smallvec",
  "tokio",
@@ -4849,7 +4849,7 @@ dependencies = [
 [[package]]
 name = "yarugc_widgets"
 version = "0.4.0"
-source = "git+https://github.com/codeandsolder/yarugc-rs?rev=3eb25407afc3b69b5156781f49e194f02fef8654#3eb25407afc3b69b5156781f49e194f02fef8654"
+source = "git+https://github.com/codeandsolder/yarugc-rs?rev=69c80518102bd0ef4eb6f12afc6a49204ab649f1#69c80518102bd0ef4eb6f12afc6a49204ab649f1"
 dependencies = [
  "accesskit",
  "linebender_include_doc_path",
@@ -4863,7 +4863,7 @@ dependencies = [
 [[package]]
 name = "yarugc_winit"
 version = "0.4.0"
-source = "git+https://github.com/codeandsolder/yarugc-rs?rev=3eb25407afc3b69b5156781f49e194f02fef8654#3eb25407afc3b69b5156781f49e194f02fef8654"
+source = "git+https://github.com/codeandsolder/yarugc-rs?rev=69c80518102bd0ef4eb6f12afc6a49204ab649f1#69c80518102bd0ef4eb6f12afc6a49204ab649f1"
 dependencies = [
  "accesskit_winit",
  "copypasta",

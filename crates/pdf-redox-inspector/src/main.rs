@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (tx, replies) = tokio::sync::mpsc::unbounded_channel();
     let _worker = std::thread::Builder::new()
         .name("pdf-inspector".to_owned())
-        .spawn(move || worker::run(rx, tx))?;
+        .spawn(move || worker::run(rx, &tx))?;
     let mut state = State::new(runtime.handle().clone(), requests, replies)?;
     let mut args = std::env::args_os().skip(1);
     if let Some(path) = args.next() {

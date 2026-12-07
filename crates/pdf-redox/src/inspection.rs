@@ -40,7 +40,7 @@ pub enum PaintKind {
 
 impl PaintKind {
     /// Whether this node represents a structural scope instead of a paint.
-    #[must_use]
+    #[must_use = "the classification distinguishes paint from scope nodes"]
     pub const fn is_scope(self) -> bool {
         matches!(
             self,
@@ -88,7 +88,7 @@ pub struct PaintNode {
 
 impl PaintNode {
     /// Indices of active clipping scopes in the same page.
-    #[must_use]
+    #[must_use = "the indices identify clipping scopes applied to the paint"]
     pub fn clip_indices(&self) -> &[usize] {
         &self.clips
     }
@@ -108,7 +108,7 @@ pub struct PageInspection {
 impl PageInspection {
     /// Returns paint indices under a point, topmost first. This tests outlines
     /// and clipping paths, not final composited opacity or image alpha samples.
-    #[must_use]
+    #[must_use = "the result identifies the paint nodes under the point"]
     pub fn hit_test(&self, point: Point, include_invisible: bool) -> Vec<usize> {
         self.nodes
             .iter()
@@ -196,7 +196,7 @@ impl Inspector {
             .iter()
             .filter(|shape| !shape.path.is_empty())
             .map(|shape| shape.path.bounding_box())
-            .filter(|bounds| bounds.is_finite())
+            .filter(Rect::is_finite)
             .reduce(|left, right| left.union(right))
             .map(|bounds| bounds.intersect(self.page.extent));
         for clip in &clips {

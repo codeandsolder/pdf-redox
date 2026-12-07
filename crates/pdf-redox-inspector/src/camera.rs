@@ -24,18 +24,22 @@ pub struct Pane {
 }
 
 impl Camera {
-    pub fn pane(self, size: Size, split: bool, side: Side, extent: Size) -> Option<Pane> {
-        let width = if split { size.width / 2.0 } else { size.width };
+    pub fn pane(self, viewport: Size, split: bool, side: Side, extent: Size) -> Option<Pane> {
+        let width = if split {
+            viewport.width / 2.0
+        } else {
+            viewport.width
+        };
         let left = if split && side == Side::After {
             width
         } else {
             0.0
         };
-        let rect = Rect::new(left, 0.0, left + width, size.height);
-        if width <= 24.0 || size.height <= 24.0 || extent.width <= 0.0 || extent.height <= 0.0 {
+        let rect = Rect::new(left, 0.0, left + width, viewport.height);
+        if width <= 24.0 || viewport.height <= 24.0 || extent.width <= 0.0 || extent.height <= 0.0 {
             return None;
         }
-        let fit = ((width - 24.0) / extent.width).min((size.height - 24.0) / extent.height);
+        let fit = ((width - 24.0) / extent.width).min((viewport.height - 24.0) / extent.height);
         let scale = fit * self.zoom;
         let origin = rect.center().to_vec2()
             - Vec2::new(extent.width / 2.0, extent.height / 2.0) * scale
@@ -61,12 +65,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aligned_and_split_panes_use_one_page_coordinate_system() {
+    fn aligned_and_split_panes_use_one_page_coordinate_system() -> Result<(), &'static str> {
         let mut camera = Camera::default();
         let size = Size::new(1200.0, 800.0);
         let extent = Size::new(600.0, 800.0);
-        let before = camera.pane(size, true, Side::Before, extent).unwrap();
-        let after = camera.pane(size, true, Side::After, extent).unwrap();
+        let before = camera
+            .pane(size, true, Side::Before, extent)
+            .ok_or("expected a visible pane")?;
+        let after = camera
+            .pane(size, true, Side::After, extent)
+            .ok_or("expected a visible pane")?;
         let point = Point::new(123.0, 456.0);
         assert!(
             ((after.transform * point) - (before.transform * point) - Vec2::new(600.0, 0.0))
@@ -75,10 +83,17 @@ mod tests {
         );
         let anchor = before.transform * point;
         camera.zoom_at(2.0, anchor, before);
-        let next = camera.pane(size, true, Side::Before, extent).unwrap();
+        let next = camera
+            .pane(size, true, Side::Before, extent)
+            .ok_or("expected a visible pane")?;
         assert!((next.transform * point - anchor).length() < 1e-9);
-        let a = camera.pane(size, false, Side::Before, extent).unwrap();
-        let b = camera.pane(size, false, Side::After, extent).unwrap();
+        let a = camera
+            .pane(size, false, Side::Before, extent)
+            .ok_or("expected a visible pane")?;
+        let b = camera
+            .pane(size, false, Side::After, extent)
+            .ok_or("expected a visible pane")?;
         assert_eq!(a.transform, b.transform);
+        Ok(())
     }
 }
