@@ -275,7 +275,7 @@ fn fill_tiles<'a>(
                 None,
             );
             for (key, x, y) in region.tiles() {
-                if document.tiles.contains_key(&key) {
+                if tiles.contains_key(&key) {
                     continue;
                 }
                 let dimension = EDGE + 2 * GUTTER;
@@ -292,7 +292,7 @@ fn fill_tiles<'a>(
                     bytes.extend_from_slice(&row[start..start + row_bytes]);
                 }
                 let image = tile_image(bytes);
-                document.tiles.insert(
+                tiles.insert(
                     key,
                     CachedTile {
                         used: clock,
