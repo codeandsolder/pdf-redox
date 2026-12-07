@@ -52,7 +52,7 @@ impl Camera {
     }
 
     pub fn zoom_at(&mut self, factor: f64, anchor: Point, pane: Pane) {
-        let next = (self.zoom * factor).clamp(0.125, 32.0);
+        let next = (self.zoom * factor).clamp(1.0 / 1024.0, 1_048_576.0);
         let new_scale = pane.scale * next / self.zoom;
         let relative = anchor - pane.rect.center();
         self.pan += relative * (1.0 / new_scale - 1.0 / pane.scale);

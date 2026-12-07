@@ -1,11 +1,11 @@
 use crate::{
     camera::Camera,
-    config_editor::{Field, Preset},
+    config_editor::{Field, FieldKey, FieldValue, Preset},
     state::{State, Tab, object_name},
     worker::{RenderedPage, Side},
 };
+use pdf_redox::config_schema::HIDDEN_CATEGORIES;
 use pdf_redox::inspection::PaintKind;
-use serde_json::Value;
 use std::path::PathBuf;
 use yarugc_app::{
     AnyWidgetView, Color, WidgetView,
@@ -14,7 +14,7 @@ use yarugc_app::{
     peniko::Fill,
     style::Style as _,
     view::{
-        FlexExt, canvas, checkbox, flex_col, flex_row, label, portal, prose, split, task,
+        FlexExt, canvas, checkbox, flex_col, flex_row, label, portal, prose, slider, split, task,
         text_button, text_input, virtual_scroll,
     },
     yarugc_widgets::{
@@ -37,6 +37,7 @@ const fn tint(kind: PaintKind) -> Color {
         PaintKind::Transparency => (120, 80, 190),
         PaintKind::MarkedContent => (0, 150, 160),
         PaintKind::Type3 => (90, 150, 60),
+        PaintKind::Content => (145, 145, 160),
     };
     Color::from_rgb8(rgb.0, rgb.1, rgb.2)
 }
@@ -57,10 +58,21 @@ fn draw_overlays(
 ) {
     for (id, node) in rendered.inspection.nodes.iter().enumerate() {
         let selected = side == state.active
-            && (state.tab == Tab::Paint && state.selection == Some(id)
+            && (matches!(state.tab, Tab::Paint | Tab::Content) && state.selection == Some(id)
                 || state.tab == Tab::Objects
                     && state.object.is_some()
-                    && state.object == node.source);
+                    && (state.object == node.source
+                        || state
+                            .object
+                            .is_some_and(|object| node.resources.contains(&object))
+                        || node
+                            .origins
+                            .iter()
+                            .any(|origin| origin.object == state.object)
+                        || node
+                            .invocation
+                            .iter()
+                            .any(|frame| frame.source.object.map(Into::into) == state.object)));
         if node.kind == PaintKind::InvisibleText && !state.invisible && !selected {
             continue;
         }
@@ -119,9 +131,10 @@ fn draw_overlays(
     }
 }
 
-fn draw(state: &mut State, scene: &mut Scene, size: Size) {
-    if state.canvas_size != size {
+fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
+    if state.canvas_size != size || state.device_scale != device_scale {
         state.canvas_size = size;
+        state.device_scale = device_scale;
         state.schedule();
     }
     let mut painter = Painter::new(scene);
@@ -148,14 +161,15 @@ fn draw(state: &mut State, scene: &mut Scene, size: Size) {
             painter.with_fill_clip(rect, |painter| {
                 painter.fill(rect, Color::WHITE).draw();
                 if !state.geometry_only {
-                    let image = &page.image.image;
-                    let extent = page.inspection.extent;
-                    let transform = viewport.transform
-                        * Affine::scale_non_uniform(
-                            extent.width() / f64::from(image.width),
-                            extent.height() / f64::from(image.height),
-                        );
-                    painter.draw_image(&page.image, transform);
+                    for (key, image) in &page.tiles {
+                        let clip = viewport.transform.transform_rect_bbox(key.rect());
+                        painter.with_fill_clip(clip, |painter| {
+                            painter.draw_image(
+                                image,
+                                viewport.transform * key.page_to_tile().inverse(),
+                            );
+                        });
+                    }
                 }
                 draw_overlays(state, painter, viewport.transform, page, side);
             });
@@ -225,54 +239,130 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
             checkbox("Invisible text", s.invisible, |s: &mut State, v| {
                 s.invisible = v;
             }),
+            checkbox(
+                "Visible contribution",
+                s.visible_pick,
+                |s: &mut State, v| s.visible_pick = v,
+            ),
             label("Drag to pan · Wheel to zoom · Click to inspect / cycle"),
         )),
     ))
     .gap(4.px())
 }
 
-fn field_view(field: Field) -> View {
-    let Field { path, value, draft } = field;
-    if let Some(v) = value.as_bool() {
-        return checkbox(path.clone(), v, move |s: &mut State, b| {
-            s.config.set(&path, Value::Bool(b));
-        })
-        .boxed();
+fn humanize(key: &str) -> String {
+    let mut name = key.replace('_', " ");
+    if let Some(first) = name.get_mut(..1) {
+        first.make_ascii_uppercase();
     }
-    let choices: &[&str] = match path.as_str() {
-        "/image_policy/mode" => &["preserve", "perceptual", "print"],
-        "/optimization_goal" => &["size", "processing"],
-        "/privacy/level" => &["none", "metadata", "best-effort"],
-        "/preservation/annotations" => &["preserve", "appearance-only", "discard"],
-        _ => &[],
-    };
-    if !choices.is_empty() {
-        let buttons = choices
-            .iter()
-            .map(|&choice| {
-                let p = path.clone();
-                text_button(choice, move |s: &mut State| {
-                    if p == "/image_policy/mode" {
-                        if let Err(e) = s.config.image_mode(choice) {
-                            s.status = e.to_string();
-                        }
-                    } else {
-                        s.config.set(&p, Value::String(choice.to_owned()));
-                    }
-                })
-                .disabled(value.as_str() == Some(choice))
-                .boxed()
-            })
-            .collect::<Vec<_>>();
-        return flex_col((prose(path), flex_col(buttons))).boxed();
-    }
-    flex_col((
-        prose(path.clone()),
-        text_input(draft, move |s: &mut State, v| {
-            s.config.edit(path.clone(), v);
-        }),
-    ))
+    name
+}
+
+fn numeric_input(key: FieldKey, value: String) -> View {
+    text_input(value, move |s: &mut State, v| {
+        s.config.number(key, v);
+    })
     .boxed()
+}
+
+fn field_view(field: Field) -> View {
+    let Field {
+        meta,
+        value,
+        draft,
+        error,
+    } = field;
+    let key = (meta.group, meta.key);
+    let name = humanize(meta.key);
+    let boolean = matches!(value, FieldValue::Bool(_));
+    let control: View = match value {
+        FieldValue::Bool(value) => checkbox(name.clone(), value, move |s: &mut State, v| {
+            s.config.boolean(key, v)
+        })
+        .boxed(),
+        FieldValue::Integer { value, min, max } if max <= 255 => flex_row((
+            slider(
+                min as f64,
+                max as f64,
+                value as f64,
+                move |s: &mut State, v| {
+                    s.config.number(key, format!("{v:.0}"));
+                },
+            )
+            .step(1.0)
+            .flex(1.0),
+            numeric_input(key, draft.unwrap_or_else(|| value.to_string())).flex(0.45),
+        ))
+        .boxed(),
+        FieldValue::Integer { value, .. } => {
+            numeric_input(key, draft.unwrap_or_else(|| value.to_string()))
+        }
+        FieldValue::Nonnegative(value) => {
+            numeric_input(key, draft.unwrap_or_else(|| value.to_string()))
+        }
+        FieldValue::OptionalPpi(value) => {
+            let mut rows: Vec<View> = vec![
+                checkbox(
+                    "Override profile default",
+                    value.is_some(),
+                    move |s: &mut State, v| s.config.optional(key, v),
+                )
+                .boxed(),
+            ];
+            if let Some(value) = value {
+                rows.push(numeric_input(
+                    key,
+                    draft.unwrap_or_else(|| value.to_string()),
+                ));
+            }
+            flex_col(rows).boxed()
+        }
+        FieldValue::Choice { selected, choices } => flex_col(
+            choices
+                .iter()
+                .enumerate()
+                .map(|(index, &choice)| {
+                    text_button(choice, move |s: &mut State| s.config.choice(key, index))
+                        .disabled(index == selected)
+                        .boxed()
+                })
+                .collect::<Vec<_>>(),
+        )
+        .boxed(),
+        FieldValue::Categories(categories) => flex_col(
+            HIDDEN_CATEGORIES
+                .iter()
+                .map(|&(category, label)| {
+                    checkbox(
+                        label,
+                        categories.contains(&category),
+                        move |s: &mut State, remove| s.config.category(category, remove),
+                    )
+                    .boxed()
+                })
+                .collect::<Vec<_>>(),
+        )
+        .boxed(),
+        FieldValue::Overrides(count) => text_button(
+            format!("Review findings ({count} overrides)"),
+            |s: &mut State| s.review_hidden(),
+        )
+        .boxed(),
+    };
+    let mut rows = Vec::<View>::new();
+    if !boolean {
+        rows.push(label(name).boxed());
+    }
+    rows.push(control);
+    if let Some(error) = error {
+        rows.push(
+            prose(error)
+                .text_color(Color::from_rgb8(240, 90, 90))
+                .boxed(),
+        );
+    }
+    rows.push(prose(meta.description.trim().to_owned()).boxed());
+    flex_col(rows).gap(2.px()).boxed()
 }
 
 fn config_panel(s: &State) -> impl WidgetView<State> + use<> {
@@ -285,22 +375,41 @@ fn config_panel(s: &State) -> impl WidgetView<State> + use<> {
     .into_iter()
     .map(|(name, preset)| {
         text_button(name, move |s: &mut State| {
-            if let Err(e) = s.config.preset(preset) {
-                s.status = e.to_string();
-            }
+            s.config.preset(preset);
         })
         .boxed()
     })
     .collect::<Vec<_>>();
     let second_presets = presets.split_off(2);
-    let fields = s
-        .config
-        .fields()
-        .into_iter()
-        .map(field_view)
-        .collect::<Vec<_>>();
+    let mut fields: Vec<View> = Vec::new();
+    let mut group = "";
+    let mut all_fields = s.config.fields();
+    all_fields.sort_by_key(|field| field.meta.group);
+    let query = s.config_query.to_lowercase();
+    for field in all_fields {
+        if !query.is_empty()
+            && !format!(
+                "{} {} {}",
+                field.meta.group,
+                humanize(field.meta.key),
+                field.meta.description
+            )
+            .to_lowercase()
+            .contains(&query)
+        {
+            continue;
+        }
+        if group != field.meta.group {
+            group = field.meta.group;
+            fields.push(label(group).boxed());
+        }
+        fields.push(field_view(field));
+    }
     flex_col((
         label("OPTIMIZER CONFIGURATION"),
+        text_input(s.config_query.clone(), |s: &mut State, query| {
+            s.config_query = query
+        }),
         flex_row(presets),
         flex_row(second_presets),
         portal(flex_col(fields).gap(5.px()).width(Dim::Stretch)).flex(1.0),
@@ -413,7 +522,97 @@ fn detail(s: &State) -> View {
             .boxed(),
         );
     }
-    flex_col(items).boxed()
+    for &id in &node.resources {
+        items.push(
+            text_button(
+                format!("Resource {}", object_name(id)),
+                move |s: &mut State| s.select_object(id),
+            )
+            .boxed(),
+        );
+    }
+    for position in &node.positions {
+        let stream = position.stream;
+        let span = position.operator.as_ref().map(|op| op.span.clone());
+        let title = position.operator.as_ref().map_or_else(
+            || format!("Decoded stream {stream}"),
+            |op| {
+                format!(
+                    "Stream {stream} · operator {} · {}..{}",
+                    op.index, op.span.start, op.span.end
+                )
+            },
+        );
+        items.push(
+            text_button(title, move |s: &mut State| {
+                s.show_content(stream, span.clone())
+            })
+            .boxed(),
+        );
+    }
+    for origin in &node.origins {
+        let label = format!(
+            "{} · decoded bytes {}..{}",
+            origin.object.map_or_else(
+                || format!("Contents {:?}", origin.content_index),
+                object_name
+            ),
+            origin.bytes.start,
+            origin.bytes.end
+        );
+        if let Some(id) = origin.object {
+            items.push(text_button(label, move |s: &mut State| s.select_object(id)).boxed());
+        } else {
+            items.push(prose(label).boxed());
+        }
+    }
+
+    portal(flex_col(items).width(Dim::Stretch)).boxed()
+}
+
+fn hidden_row(s: &mut State, index: usize) -> View {
+    use pdf_redox::HiddenTextAction;
+    let Some(finding) = s.hidden.get(index) else {
+        return label("").boxed();
+    };
+    let id = finding.id.clone();
+    let decision = s.config.override_for(&id);
+    let keep = id.clone();
+    let remove = id.clone();
+    let label_text = if finding.text.is_empty() {
+        format!("Character codes: {}", finding.raw_hex)
+    } else {
+        finding.text.clone()
+    };
+    flex_col((
+        text_button(
+            format!("Page {} · {:?}", finding.page_number, finding.category),
+            move |s: &mut State| s.reveal_hidden(index),
+        ),
+        prose(label_text),
+        prose(format!(
+            "{:?} · recommendation: {:?}",
+            finding.mechanism, finding.suggested_action
+        )),
+        flex_row((
+            text_button("Default", move |s: &mut State| {
+                s.config.override_action(&id, None)
+            })
+            .disabled(decision.is_none()),
+            text_button("Keep", move |s: &mut State| {
+                s.config
+                    .override_action(&keep, Some(HiddenTextAction::Keep))
+            })
+            .disabled(decision == Some(HiddenTextAction::Keep)),
+            text_button("Remove", move |s: &mut State| {
+                s.config
+                    .override_action(&remove, Some(HiddenTextAction::Remove))
+            })
+            .disabled(decision == Some(HiddenTextAction::Remove)),
+        )),
+    ))
+    .gap(3.px())
+    .boxed()
 }
 
 fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
@@ -428,6 +627,39 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
             .jump_revision(s.jump_revision)
             .extent_revision(s.revision)
             .boxed(),
+        Tab::Content => {
+            let rows = s
+                .content
+                .as_ref()
+                .map_or(0, crate::content_view::ContentView::len);
+            let hex = s.content.as_ref().is_some_and(|content| content.hex);
+            flex_col((
+                checkbox("Hex bytes", hex, State::content_hex),
+                text_button("Reveal selected paint", |s: &mut State| {
+                    if let Some(id) = s.selection {
+                        s.select_paint(id, true);
+                    }
+                })
+                .disabled(s.selection.is_none()),
+                virtual_scroll(rows, |s: &mut State, row| {
+                    text_button(
+                        s.content
+                            .as_ref()
+                            .and_then(|content| content.row(row))
+                            .unwrap_or_default(),
+                        move |s: &mut State| s.select_content_row(row),
+                    )
+                })
+                .jump_to(s.jump)
+                .jump_revision(s.jump_revision)
+                .extent_revision(s.revision)
+                .flex(1.0),
+            ))
+            .boxed()
+        }
+        Tab::Hidden => virtual_scroll(s.hidden.len(), hidden_row)
+            .extent_revision(s.revision)
+            .boxed(),
         Tab::Report => virtual_scroll(s.report.len(), |s: &mut State, i| {
             prose(s.report.get(i).cloned().unwrap_or_default())
         })
@@ -438,7 +670,7 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
     let dictionary_id = s.pages[s.active.index()]
         .as_ref()
         .and_then(|p| p.inspection.page_object);
-    let content: View = if s.tab == Tab::Report {
+    let content: View = if matches!(s.tab, Tab::Report | Tab::Hidden | Tab::Content) {
         list
     } else {
         split(list, detail(s))
@@ -453,8 +685,19 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
                 .disabled(s.tab == Tab::Paint),
             text_button("COS", |s: &mut State| s.set_tab(Tab::Objects))
                 .disabled(s.tab == Tab::Objects),
+            text_button("Source", |s: &mut State| {
+                s.show_content(0, None);
+            })
+            .disabled(
+                s.tab == Tab::Content
+                    || s.pages[s.active.index()]
+                        .as_ref()
+                        .is_none_or(|p| p.inspection.contents.is_empty()),
+            ),
             text_button("Report", |s: &mut State| s.set_tab(Tab::Report))
                 .disabled(s.tab == Tab::Report),
+            text_button("Hidden", State::review_hidden)
+                .disabled(s.tab == Tab::Hidden && s.hidden_scanned),
         )),
         text_input(s.query.clone(), State::filter),
         flex_row((
@@ -495,7 +738,7 @@ fn canvas_panel(s: &State) -> impl WidgetView<State> + use<> {
     .collect::<Vec<_>>();
     flex_col((
         label(heading),
-        canvas(|s: &mut State, _ctx, scene, size| draw(s, scene, size))
+        canvas(|s: &mut State, ctx, scene, size| draw(s, scene, size, ctx.scale_factor()))
             .on_input(State::input)
             .flex(1.0),
         flex_row(legend),
@@ -513,7 +756,7 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
                     format!(
                         "{side:?}: {} bytes · {} pages · {} objects",
                         d.bytes,
-                        d.pages,
+                        d.pages.len(),
                         d.objects.len()
                     )
                 },

@@ -1,6 +1,8 @@
 mod camera;
 mod config_editor;
+mod content_view;
 mod state;
+mod tiles;
 mod ui;
 mod worker;
 
@@ -16,7 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _worker = std::thread::Builder::new()
         .name("pdf-inspector".to_owned())
         .spawn(move || worker::run(rx, &tx))?;
-    let mut state = State::new(runtime.handle().clone(), requests, replies)?;
+    let mut state = State::new(runtime.handle().clone(), requests, replies);
     let mut args = std::env::args_os().skip(1);
     if let Some(path) = args.next() {
         state.initial_after = args.next().map(PathBuf::from);

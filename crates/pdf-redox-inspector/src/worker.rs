@@ -1,9 +1,13 @@
+use crate::tiles::{EDGE, GUTTER, TileKey};
+use hayro::hayro_interpret::PaintAddress;
+use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use pdf_redox::{
-    Config, ObjectId, OptimizationReport, SourcePdf, cos_inspection::CosInspection,
-    inspection::PageInspection, optimize_pdf,
+    Config, HiddenTextFinding, ObjectId, OptimizationReport, SourcePdf, analyze_pdf_hidden_text,
+    cos_inspection::CosInspection, inspection::PageInspection, optimize_pdf,
 };
-use std::{fs, io::Write as _, path::PathBuf};
+use std::{collections::HashMap, fs, io::Write as _, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use yarugc_app::kurbo::Point;
 use yarugc_app::peniko::{ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,7 +29,7 @@ impl Side {
 #[derive(Debug)]
 pub struct DocumentInfo {
     pub bytes: usize,
-    pub pages: usize,
+    pub pages: Vec<yarugc_app::kurbo::Size>,
     pub catalog: ObjectId,
     pub objects: Vec<ObjectId>,
 }
@@ -36,7 +40,15 @@ impl DocumentInfo {
         objects.sort_unstable();
         Self {
             bytes: source.bytes().len(),
-            pages: source.page_count(),
+            pages: source
+                .syntax()
+                .pages()
+                .iter()
+                .map(|p| {
+                    let (w, h) = p.render_dimensions();
+                    yarugc_app::kurbo::Size::new(f64::from(w), f64::from(h))
+                })
+                .collect(),
             catalog: source.catalog_id(),
             objects,
         }
@@ -45,15 +57,23 @@ impl DocumentInfo {
 
 #[derive(Debug)]
 pub struct RenderedPage {
-    pub inspection: PageInspection,
-    pub image: ImageBrush,
+    pub inspection: Arc<PageInspection>,
+    pub tiles: Vec<(TileKey, ImageBrush)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderKey {
     pub page: usize,
-    // Nominal pixels per PDF point, rounded into power-of-two buckets.
-    pub density: u8,
+    pub tiles: [Vec<TileKey>; 2],
+}
+
+#[derive(Debug)]
+pub struct PickRequest {
+    pub ticket: u64,
+    pub side: Side,
+    pub tile: TileKey,
+    pub point: Point,
+    pub previous: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -62,6 +82,8 @@ pub enum Request {
     Optimize(Box<Config>),
     Render(RenderKey),
     Object(Side, ObjectId),
+    Pick(PickRequest),
+    Hidden,
     Save(PathBuf),
 }
 
@@ -71,6 +93,8 @@ pub enum Reply {
     Optimized(DocumentInfo, Box<OptimizationReport>),
     Rendered(RenderKey, Box<[Option<RenderedPage>; 2]>, Vec<String>),
     Object(Side, ObjectId, Result<CosInspection, String>),
+    Picked(u64, Side, usize, Result<Option<usize>, String>),
+    Hidden(Result<Vec<HiddenTextFinding>, String>),
     Saved(PathBuf),
     Failed(String),
 }
@@ -78,38 +102,169 @@ pub enum Reply {
 struct Document {
     source: SourcePdf,
     path: Option<PathBuf>,
+    inspection: Option<(usize, Arc<PageInspection>)>,
+    tiles: HashMap<TileKey, (u64, ImageBrush)>,
+    clock: u64,
 }
 
-fn render(source: &SourcePdf, key: RenderKey) -> Result<Option<RenderedPage>, String> {
-    let Some(page) = source.syntax().pages().get(key.page) else {
+fn render(
+    document: &mut Document,
+    page_index: usize,
+    keys: &[TileKey],
+) -> Result<Option<RenderedPage>, String> {
+    let Some(page) = document.source.syntax().pages().get(page_index) else {
         return Ok(None);
     };
-    let inspection = source.inspect_page(key.page).map_err(|e| e.to_string())?;
-    let (width, height) = page.render_dimensions();
-    // Bound both dimensions, including extreme page aspect ratios.
-    let scale = f32::from(key.density).min(4096.0 / width.max(height));
-    if scale * width < 1.0 || scale * height < 1.0 {
-        return Err("Page too narrow for bounded raster rendering".to_owned());
+    if document
+        .inspection
+        .as_ref()
+        .is_none_or(|(index, _)| *index != page_index)
+    {
+        let inspection = document
+            .source
+            .inspect_page(page_index)
+            .map_err(|e| e.to_string())?;
+        document.inspection = Some((page_index, Arc::new(inspection)));
     }
-    let pixmap = hayro::render(
+    let inspection = document
+        .inspection
+        .as_ref()
+        .ok_or("Missing inspection")?
+        .1
+        .clone();
+    let cache = hayro::RenderCache::new();
+    let mut tiles = Vec::with_capacity(keys.len());
+    for &key in keys {
+        document.clock = document.clock.wrapping_add(1);
+        let stamp = document.clock;
+        let image = if let Some((last_used, image)) = document.tiles.get_mut(&key) {
+            *last_used = stamp;
+            image.clone()
+        } else {
+            let pixmap = render_tile(page, &cache, key, None);
+            let image = ImageBrush::new(ImageData {
+                data: pixmap.data_as_u8_slice().to_vec().into(),
+                format: ImageFormat::Rgba8,
+                alpha_type: ImageAlphaType::AlphaPremultiplied,
+                width: u32::from(pixmap.width()),
+                height: u32::from(pixmap.height()),
+            });
+            document.tiles.insert(key, (stamp, image.clone()));
+            image
+        };
+        tiles.push((key, image));
+    }
+    // Retain a bounded working set independent of document size and zoom.
+    // The returned visible tiles remain alive even if the cache evicts them.
+    while document.tiles.len() > 96 {
+        let Some(oldest) = document
+            .tiles
+            .iter()
+            .min_by_key(|(_, (stamp, _))| *stamp)
+            .map(|(key, _)| *key)
+        else {
+            break;
+        };
+        document.tiles.remove(&oldest);
+    }
+    Ok(Some(RenderedPage { inspection, tiles }))
+}
+
+fn render_tile<'a>(
+    page: &'a hayro::hayro_syntax::page::Page<'a>,
+    cache: &hayro::RenderCache<'a>,
+    key: TileKey,
+    omit: Option<&PaintAddress>,
+) -> Pixmap {
+    let dimension = EDGE + 2 * GUTTER;
+    let mut context = RenderContext::new(dimension, dimension);
+    hayro::render_into_filtered(
         page,
-        &hayro::RenderCache::new(),
+        cache,
         &hayro::hayro_interpret::InterpreterSettings::default(),
         &hayro::RenderSettings::default(),
-        &hayro::PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
-            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        &mut context,
+        key.page_to_tile()
+            * hayro::hayro_interpret::TransformExt::to_kurbo(&page.initial_transform(true)),
+        omit,
+    );
+    context.flush();
+    let mut pixmap = Pixmap::new(dimension, dimension);
+    context.render_with(
+        &mut pixmap,
+        &mut Resources::default(),
+        RasterizerSettings {
+            target_init: TargetInit::Clear(hayro::vello_cpu::color::palette::css::WHITE),
+            ..RasterizerSettings::default()
         },
     );
-    let image = ImageBrush::new(ImageData {
-        data: pixmap.data_as_u8_slice().to_vec().into(),
-        format: ImageFormat::Rgba8,
-        alpha_type: ImageAlphaType::AlphaPremultiplied,
-        width: u32::from(pixmap.width()),
-        height: u32::from(pixmap.height()),
-    });
-    Ok(Some(RenderedPage { inspection, image }))
+    pixmap
+}
+
+fn pick(document: &Document, request: &PickRequest) -> Result<Option<usize>, String> {
+    let page = document
+        .source
+        .syntax()
+        .pages()
+        .get(request.tile.page)
+        .ok_or("Page no longer exists")?;
+    let inspection = document
+        .inspection
+        .as_ref()
+        .filter(|(index, _)| *index == request.tile.page)
+        .map(|(_, inspection)| inspection)
+        .ok_or("Page inspection not available")?;
+    if !inspection.extent.contains(request.point) {
+        return Ok(None);
+    }
+    let tile_point = request.tile.page_to_tile() * request.point;
+    let dimension = usize::from(EDGE + 2 * GUTTER);
+    let x = tile_point.x.floor() as usize;
+    let y = tile_point.y.floor() as usize;
+    if x >= dimension || y >= dimension {
+        return Ok(None);
+    }
+    let offset = 4 * (y * dimension + x);
+    let cache = hayro::RenderCache::new();
+    let base_pixel = if let Some((_, image)) = document.tiles.get(&request.tile) {
+        image.image.data.data()[offset..offset + 4].to_vec()
+    } else {
+        render_tile(page, &cache, request.tile, None).data_as_u8_slice()[offset..offset + 4]
+            .to_vec()
+    };
+    // Broadphase only: do not discard antialiased edge pixels or transparent
+    // image pixels based on outline winding. The renderer is the final arbiter.
+    let radius = 2.0 / request.tile.density();
+    let candidates: Vec<_> = inspection
+        .nodes
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, node)| {
+            node.address.is_some()
+                && node
+                    .bounds
+                    .is_none_or(|bounds| bounds.inflate(radius, radius).contains(request.point))
+        })
+        .collect();
+    let start = request
+        .previous
+        .and_then(|id| candidates.iter().position(|(index, _)| *index == id))
+        .map_or(0, |i| i + 1);
+    for &(id, node) in candidates
+        .iter()
+        .skip(start)
+        .chain(candidates.iter().take(start))
+    {
+        let Some(address) = &node.address else {
+            continue;
+        };
+        let without = render_tile(page, &cache, request.tile, Some(address));
+        if without.data_as_u8_slice()[offset..offset + 4] != base_pixel {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 fn open(path: PathBuf) -> Result<Document, String> {
@@ -118,6 +273,9 @@ fn open(path: PathBuf) -> Result<Document, String> {
     Ok(Document {
         source,
         path: Some(path),
+        inspection: None,
+        tiles: HashMap::new(),
+        clock: 0,
     })
 }
 
@@ -128,7 +286,16 @@ fn optimize(
     let before = before.ok_or_else(|| "Open an input PDF first".to_owned())?;
     let (bytes, report) = optimize_pdf(before.source.bytes(), config).map_err(|e| e.to_string())?;
     let source = SourcePdf::from_bytes(bytes).map_err(|e| e.to_string())?;
-    Ok((Document { source, path: None }, report))
+    Ok((
+        Document {
+            source,
+            path: None,
+            inspection: None,
+            tiles: HashMap::new(),
+            clock: 0,
+        },
+        report,
+    ))
 }
 
 fn save(documents: &[Option<Document>; 2], path: &PathBuf) -> Result<(), String> {
@@ -184,9 +351,9 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
             Request::Render(key) => {
                 let mut pages = [None, None];
                 let mut errors = Vec::new();
-                for (i, document) in documents.iter().enumerate() {
+                for (i, document) in documents.iter_mut().enumerate() {
                     if let Some(document) = document {
-                        match render(&document.source, key) {
+                        match render(document, key.page, &key.tiles[i]) {
                             Ok(page) => pages[i] = page,
                             Err(error) => errors.push(format!(
                                 "{}: {error}",
@@ -204,6 +371,23 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
                     .and_then(|doc| doc.source.inspect_object(id).map_err(|e| e.to_string()));
                 Reply::Object(side, id, result)
             }
+            Request::Pick(request) => {
+                let result = documents[request.side.index()]
+                    .as_ref()
+                    .ok_or_else(|| "Document not loaded".to_owned())
+                    .and_then(|document| pick(document, &request));
+                Reply::Picked(request.ticket, request.side, request.tile.page, result)
+            }
+            Request::Hidden => {
+                let result = documents[0]
+                    .as_ref()
+                    .ok_or_else(|| "Open the original PDF first".to_owned())
+                    .and_then(|doc| {
+                        analyze_pdf_hidden_text(doc.source.bytes())
+                            .map_err(|error| error.to_string())
+                    });
+                Reply::Hidden(result)
+            }
             Request::Save(path) => match save(&documents, &path) {
                 Ok(()) => Reply::Saved(path),
                 Err(error) => Reply::Failed(error),
@@ -212,5 +396,85 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
         if replies.send(reply).is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pdf_redox::inspection::PaintKind;
+    use std::io::Write;
+
+    fn fixture() -> Vec<u8> {
+        fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+            let mut out = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+            out.extend_from_slice(data);
+            out.extend_from_slice(b"\nendstream");
+            out
+        }
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im 5 0 R >> >> >>".to_vec(),
+            stream("", b"0 0 1 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /Im Do Q 0 1 0 rg 0 0 40 40 re f"),
+            stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R", &[255,0,0,255,0,0]),
+            stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[0,255]),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            writeln!(pdf, "{} 0 obj", i + 1).unwrap();
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        write!(pdf, "xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).unwrap();
+        for offset in &offsets {
+            writeln!(pdf, "{offset:010} 00000 n ").unwrap();
+        }
+        write!(
+            pdf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len() + 1
+        )
+        .unwrap();
+        pdf
+    }
+
+    #[test]
+    fn visible_pick_respects_image_alpha_and_occlusion() {
+        let source = SourcePdf::from_bytes(fixture()).unwrap();
+        let mut document = Document {
+            source,
+            path: None,
+            inspection: None,
+            tiles: HashMap::new(),
+            clock: 0,
+        };
+        let tile = TileKey::at(0, 1.0, Point::new(25.0, 25.0));
+        let rendered = render(&mut document, 0, &[tile]).unwrap().unwrap();
+        let nodes = &rendered.inspection.nodes;
+        let pick_at = |point| {
+            pick(
+                &document,
+                &PickRequest {
+                    ticket: 1,
+                    side: Side::Before,
+                    tile,
+                    point,
+                    previous: None,
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let transparent = pick_at(Point::new(25.0, 25.0));
+        let opaque = pick_at(Point::new(75.0, 25.0));
+        let covered = pick_at(Point::new(25.0, 75.0));
+        assert_eq!(nodes[transparent].kind, PaintKind::Vector);
+        assert_eq!(nodes[opaque].kind, PaintKind::Image);
+        assert_eq!(nodes[covered].kind, PaintKind::Vector);
+        assert!(covered > opaque && opaque > transparent);
     }
 }

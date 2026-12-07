@@ -1,6 +1,8 @@
-use pdf_redox::{Config, ImagePolicy};
-use serde_json::Value;
-use std::collections::BTreeMap;
+use pdf_redox::{
+    Config, HiddenTextAction, HiddenTextCategory,
+    config_schema::{ConfigField, FieldMeta},
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Preset {
@@ -21,108 +23,221 @@ impl Preset {
     }
 }
 
+pub type FieldKey = (&'static str, &'static str);
+
 #[derive(Debug)]
-pub struct Field {
-    pub path: String,
-    pub value: Value,
-    pub draft: String,
+pub enum FieldValue {
+    Bool(bool),
+    Integer {
+        value: u64,
+        min: u64,
+        max: u64,
+    },
+    Nonnegative(f32),
+    OptionalPpi(Option<u16>),
+    Choice {
+        selected: usize,
+        choices: &'static [&'static str],
+    },
+    Categories(BTreeSet<HiddenTextCategory>),
+    Overrides(usize),
 }
 
-/// Reflect the serialized Config rather than maintaining a second list of
-/// optimizer flags. Drafts preserve incomplete numeric/JSON edits until Run.
+#[derive(Debug)]
+pub struct Field {
+    pub meta: FieldMeta,
+    pub value: FieldValue,
+    pub draft: Option<String>,
+    pub error: Option<String>,
+}
+
 pub struct ConfigEditor {
-    value: Value,
-    drafts: BTreeMap<String, String>,
+    value: Config,
+    // Preserve incomplete numeric input while keeping the underlying Rust
+    // value valid. Failed drafts block optimization rather than being ignored.
+    drafts: BTreeMap<FieldKey, (String, Option<String>)>,
 }
 
 impl ConfigEditor {
-    pub fn new() -> serde_json::Result<Self> {
-        Ok(Self {
-            value: serde_json::to_value(Config::default())?,
+    pub fn new() -> Self {
+        Self {
+            value: Config::default(),
             drafts: BTreeMap::new(),
-        })
-    }
-
-    pub fn preset(&mut self, preset: Preset) -> serde_json::Result<()> {
-        self.value = serde_json::to_value(preset.config())?;
-        self.drafts.clear();
-        Ok(())
-    }
-
-    pub fn image_mode(&mut self, mode: &str) -> serde_json::Result<()> {
-        let policy = match mode {
-            "perceptual" => Config::perceptual().image_policy,
-            "print" => Config::print().image_policy,
-            _ => ImagePolicy::Preserve,
-        };
-        self.set("/image_policy", serde_json::to_value(policy)?);
-        self.drafts
-            .retain(|key, _| !key.starts_with("/image_policy/"));
-        Ok(())
-    }
-
-    pub fn set(&mut self, path: &str, value: Value) {
-        if let Some(target) = self.value.pointer_mut(path) {
-            *target = value;
-            self.drafts.remove(path);
         }
     }
 
-    pub fn edit(&mut self, path: String, text: String) {
-        self.drafts.insert(path, text);
+    pub fn preset(&mut self, preset: Preset) {
+        self.value = preset.config();
+        self.drafts.clear();
+    }
+
+    fn mutate(&mut self, key: FieldKey, mut edit: impl FnMut(ConfigField<'_>)) {
+        self.value.visit_fields(&mut |meta, field| {
+            if (meta.group, meta.key) == key {
+                edit(field);
+            }
+        });
+    }
+
+    pub fn boolean(&mut self, key: FieldKey, checked: bool) {
+        self.mutate(key, |field| {
+            if let ConfigField::Bool(value) = field {
+                *value = checked;
+            }
+        });
+    }
+
+    pub fn choice(&mut self, key: FieldKey, index: usize) {
+        self.mutate(key, |field| {
+            if let ConfigField::Choice(value) = field {
+                value.select(index);
+            }
+        });
+        if key == ("Image policy", "mode") {
+            self.drafts.retain(|(group, _), _| *group != key.0);
+        }
+    }
+
+    pub fn optional(&mut self, key: FieldKey, enabled: bool) {
+        self.mutate(key, |field| {
+            if let ConfigField::OptionalPpi(value) = field {
+                *value = enabled.then(|| value.unwrap_or(600));
+            }
+        });
+        self.drafts.remove(&key);
+    }
+
+    pub fn number(&mut self, key: FieldKey, draft: String) {
+        let mut result = Err("Unknown numeric field".to_owned());
+        self.mutate(key, |field| {
+            result = match field {
+                ConfigField::Integer(value, min, max) => {
+                    let parsed = draft.trim().parse::<u64>();
+                    if let Ok(number) = parsed
+                        && (min..=max).contains(&number)
+                        && value.set(number)
+                    {
+                        Ok(())
+                    } else {
+                        Err(format!("Enter an integer from {min} to {max}"))
+                    }
+                }
+                ConfigField::Nonnegative(value) => {
+                    if let Ok(number) = draft.trim().parse::<f32>()
+                        && number.is_finite()
+                        && number >= 0.0
+                    {
+                        *value = number;
+                        Ok(())
+                    } else {
+                        Err("Enter a finite, nonnegative number".to_owned())
+                    }
+                }
+                ConfigField::OptionalPpi(value) => {
+                    if let Ok(number) = draft.trim().parse::<u16>()
+                        && number > 0
+                    {
+                        *value = Some(number);
+                        Ok(())
+                    } else {
+                        Err("Enter a positive PPI (1–65535)".to_owned())
+                    }
+                }
+                _ => Err("Not a numeric field".to_owned()),
+            };
+        });
+        self.drafts.insert(key, (draft, result.err()));
+    }
+
+    pub fn category(&mut self, category: HiddenTextCategory, remove: bool) {
+        if remove {
+            self.value.hidden_text.remove_categories.insert(category);
+        } else {
+            self.value.hidden_text.remove_categories.remove(&category);
+        }
+    }
+
+    pub fn override_action(&mut self, id: &str, action: Option<HiddenTextAction>) {
+        if let Some(action) = action {
+            self.value
+                .hidden_text
+                .overrides
+                .insert(id.to_owned(), action);
+        } else {
+            self.value.hidden_text.overrides.remove(id);
+        }
+    }
+
+    pub fn override_for(&self, id: &str) -> Option<HiddenTextAction> {
+        self.value.hidden_text.overrides.get(id).copied()
+    }
+
+    pub fn clear_overrides(&mut self) {
+        self.value.hidden_text.overrides.clear();
     }
 
     pub fn fields(&self) -> Vec<Field> {
+        let mut config = self.value.clone();
         let mut fields = Vec::new();
-        let mut pending = vec![(String::new(), &self.value)];
-        while let Some((path, value)) = pending.pop() {
-            if let Some(object) = value.as_object()
-                && path != "/hidden_text/overrides"
-            {
-                pending.extend(object.iter().rev().map(|(key, value)| {
-                    (
-                        format!("{path}/{}", key.replace('~', "~0").replace('/', "~1")),
-                        value,
-                    )
-                }));
-            } else {
-                fields.push(Field {
-                    draft: self
-                        .drafts
-                        .get(&path)
-                        .cloned()
-                        .unwrap_or_else(|| value.to_string()),
-                    path,
-                    value: value.clone(),
-                });
-            }
-        }
+        config.visit_fields(&mut |meta, field| {
+            let value = match field {
+                ConfigField::Bool(value) => FieldValue::Bool(*value),
+                ConfigField::Integer(value, min, max) => FieldValue::Integer {
+                    value: value.get(),
+                    min,
+                    max,
+                },
+                ConfigField::Nonnegative(value) => FieldValue::Nonnegative(*value),
+                ConfigField::OptionalPpi(value) => FieldValue::OptionalPpi(*value),
+                ConfigField::Choice(value) => FieldValue::Choice {
+                    selected: value.selected(),
+                    choices: value.choices(),
+                },
+                ConfigField::Categories(value) => FieldValue::Categories(value.clone()),
+                ConfigField::Overrides(value) => FieldValue::Overrides(value.len()),
+            };
+            let draft = self.drafts.get(&(meta.group, meta.key));
+            fields.push(Field {
+                meta,
+                value,
+                draft: draft.map(|(text, _)| text.clone()),
+                error: draft.and_then(|(_, error)| error.clone()),
+            });
+        });
         fields
     }
 
     pub fn config(&self) -> Result<Config, String> {
-        let mut value = self.value.clone();
-        for (path, text) in &self.drafts {
-            let target = value
-                .pointer_mut(path)
-                .ok_or_else(|| format!("Unknown field {path}"))?;
-            *target = serde_json::from_str(text).map_err(|error| format!("{path}: {error}"))?;
+        if let Some(((group, key), (_, Some(error)))) =
+            self.drafts.iter().find(|(_, (_, error))| error.is_some())
+        {
+            return Err(format!("{group}: {key}: {error}"));
         }
-        serde_json::from_value(value).map_err(|error| error.to_string())
+        self.value.validate().map_err(|error| error.to_string())?;
+        Ok(self.value.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pdf_redox::ImagePolicy;
+
     #[test]
-    fn editor_round_trips_and_changes_policy_fields() -> Result<(), Box<dyn std::error::Error>> {
-        let mut editor = ConfigEditor::new()?;
+    fn typed_edits_preserve_exact_values_and_validate_input() -> Result<(), String> {
+        let mut editor = ConfigEditor::new();
         assert_eq!(editor.config()?, Config::default());
-        editor.image_mode("print")?;
-        editor.edit("/image_policy/target_ppi".to_owned(), "300".to_owned());
-        editor.edit("/max_image_ppi".to_owned(), "150".to_owned());
-        editor.set("/preservation/links", Value::Bool(false));
+        editor.choice(("Image policy", "mode"), 2);
+        editor.number(("Image policy", "target_ppi"), "300".to_owned());
+        editor.optional(("General", "max_image_ppi"), true);
+        editor.number(("General", "max_image_ppi"), "150".to_owned());
+        editor.boolean(("Preservation", "links"), false);
+        editor.number(
+            ("Raster layout", "max_reconstructed_pixels"),
+            u64::MAX.to_string(),
+        );
+        editor.category(HiddenTextCategory::OcrOverlay, true);
+        editor.override_action("1:3", Some(HiddenTextAction::Keep));
         let config = editor.config()?;
         assert!(matches!(
             config.image_policy,
@@ -132,13 +247,21 @@ mod tests {
             }
         ));
         assert_eq!(config.max_image_ppi, Some(150));
+        assert_eq!(config.raster_layout.max_reconstructed_pixels, u64::MAX);
         assert!(!config.preservation.links);
-        editor.edit(
-            "/image_policy/target_ppi".to_owned(),
-            "not a number".to_owned(),
+        assert!(
+            config
+                .hidden_text
+                .remove_categories
+                .contains(&HiddenTextCategory::OcrOverlay)
         );
+        assert_eq!(
+            config.hidden_text.overrides.get("1:3"),
+            Some(&HiddenTextAction::Keep)
+        );
+        editor.number(("Image policy", "jpeg_quality"), "101".to_owned());
         assert!(editor.config().is_err());
-        editor.image_mode("preserve")?;
+        editor.choice(("Image policy", "mode"), 0);
         assert!(matches!(
             editor.config()?.image_policy,
             ImagePolicy::Preserve

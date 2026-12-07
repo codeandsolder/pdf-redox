@@ -7,6 +7,7 @@ mod cff_cid;
 mod clock;
 mod compression_corpus;
 mod config;
+pub mod config_schema;
 mod content;
 pub(crate) mod content_stream;
 mod cos_fingerprint;
@@ -56,7 +57,7 @@ pub(crate) mod test_support;
 mod vector_compact;
 pub(crate) mod writer;
 
-pub use analyze::{analyze_pdf, analyze_pdf_preflight};
+pub use analyze::{analyze_pdf, analyze_pdf_hidden_text, analyze_pdf_preflight};
 pub use compression_corpus::{
     CompressionSampleCandidate, CompressionSampleKind, CompressionSampleScanStats,
     compression_baseline_sizes, visit_compression_sample_candidates,

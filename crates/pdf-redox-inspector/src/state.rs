@@ -1,21 +1,28 @@
+use crate::tiles;
 use crate::{
     camera::{Camera, Pane},
     config_editor::ConfigEditor,
-    worker::{DocumentInfo, RenderKey, RenderedPage, Reply, Request, Side},
+    content_view::ContentView,
+    worker::{DocumentInfo, PickRequest, RenderKey, RenderedPage, Reply, Request, Side},
 };
-use pdf_redox::{ObjectId, cos_inspection::CosInspection};
+use pdf_redox::{HiddenTextFinding, ObjectId, cos_inspection::CosInspection};
 use std::{collections::BTreeSet, path::PathBuf};
 use tokio::{
     runtime::Handle,
     sync::mpsc::{UnboundedReceiver, UnboundedSender},
 };
-use yarugc_app::{kurbo::Size, view::CanvasInput};
+use yarugc_app::{
+    kurbo::{Rect, Size},
+    view::CanvasInput,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Paint,
     Objects,
     Report,
+    Hidden,
+    Content,
 }
 
 #[expect(
@@ -33,11 +40,18 @@ pub struct State {
     pub split: bool,
     pub camera: Camera,
     pub canvas_size: Size,
+    pub device_scale: f64,
     pub colors: bool,
     pub geometry_only: bool,
     pub bounds: bool,
     pub invisible: bool,
+    pub visible_pick: bool,
+    pick_ticket: u64,
+    pub hidden: Vec<HiddenTextFinding>,
+    pub hidden_scanned: bool,
+    pending_hidden: Option<usize>,
     pub config: ConfigEditor,
+    pub config_query: String,
     pub path: String,
     pub status: String,
     pub busy: bool,
@@ -47,6 +61,7 @@ pub struct State {
     pub selection: Option<usize>,
     pub object: Option<ObjectId>,
     pub details: Option<CosInspection>,
+    pub content: Option<ContentView>,
     pub collapsed: BTreeSet<usize>,
     pub rows: Vec<(usize, usize)>,
     pub object_rows: Vec<ObjectId>,
@@ -63,8 +78,8 @@ impl State {
         runtime: Handle,
         requests: UnboundedSender<Request>,
         replies: UnboundedReceiver<Reply>,
-    ) -> serde_json::Result<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             runtime,
             requests,
             replies: Some(replies),
@@ -75,11 +90,18 @@ impl State {
             split: true,
             camera: Camera::default(),
             canvas_size: Size::ZERO,
+            device_scale: 1.0,
             colors: false,
             geometry_only: false,
             bounds: false,
             invisible: false,
-            config: ConfigEditor::new()?,
+            visible_pick: true,
+            pick_ticket: 0,
+            hidden: Vec::new(),
+            hidden_scanned: false,
+            pending_hidden: None,
+            config: ConfigEditor::new(),
+            config_query: String::new(),
             path: String::new(),
             status: "Open a PDF to inspect it".to_owned(),
             busy: false,
@@ -89,6 +111,7 @@ impl State {
             selection: None,
             object: None,
             details: None,
+            content: None,
             collapsed: BTreeSet::new(),
             rows: Vec::new(),
             object_rows: Vec::new(),
@@ -98,7 +121,7 @@ impl State {
             revision: 0,
             report: Vec::new(),
             initial_after: None,
-        })
+        }
     }
 
     fn send(&mut self, request: Request) -> bool {
@@ -142,16 +165,16 @@ impl State {
         self.docs
             .iter()
             .flatten()
-            .map(|d| d.pages)
+            .map(|d| d.pages.len())
             .max()
             .unwrap_or(0)
     }
 
     pub fn extent(&self) -> Size {
-        self.pages
+        self.docs
             .iter()
             .flatten()
-            .map(|p| p.inspection.extent.size())
+            .filter_map(|d| d.pages.get(self.page).copied())
             .reduce(|a, b| Size::new(a.width.max(b.width), a.height.max(b.height)))
             .unwrap_or(Size::new(612.0, 792.0))
     }
@@ -165,21 +188,26 @@ impl State {
         if self.busy || self.rendering.is_some() || self.count() == 0 {
             return;
         }
-        let scale = self.pane(self.active).map_or(1.0, |p| p.scale);
-        let density = if scale > 4.0 {
-            8
-        } else if scale > 2.0 {
-            4
-        } else if scale > 1.0 {
-            2
-        } else {
-            1
-        };
         let key = RenderKey {
             page: self.page,
-            density,
+            tiles: std::array::from_fn(|i| {
+                let side = if i == 0 { Side::Before } else { Side::After };
+                let Some(extent) = self.docs[i].as_ref().and_then(|d| d.pages.get(self.page))
+                else {
+                    return Vec::new();
+                };
+                let Some(pane) = self.pane(side) else {
+                    return Vec::new();
+                };
+                tiles::visible(
+                    self.page,
+                    pane.scale * self.device_scale,
+                    pane.transform.inverse().transform_rect_bbox(pane.rect),
+                    Rect::from_origin_size((0.0, 0.0), *extent),
+                )
+            }),
         };
-        if self.rendered != Some(key) && self.send(Request::Render(key)) {
+        if self.rendered.as_ref() != Some(&key) && self.send(Request::Render(key.clone())) {
             self.rendering = Some(key);
         }
     }
@@ -203,9 +231,11 @@ impl State {
     }
 
     fn clear_selection(&mut self) {
+        self.pick_ticket = self.pick_ticket.wrapping_add(1);
         self.selection = None;
         self.object = None;
         self.details = None;
+        self.content = None;
         self.collapsed.clear();
         self.jump = None;
     }
@@ -260,6 +290,7 @@ impl State {
     }
 
     pub fn select_paint(&mut self, id: usize, reveal: bool) {
+        self.pick_ticket = self.pick_ticket.wrapping_add(1);
         let Some(page) = &self.pages[self.active.index()] else {
             return;
         };
@@ -284,6 +315,7 @@ impl State {
     }
 
     pub fn select_object(&mut self, id: ObjectId) {
+        self.pick_ticket = self.pick_ticket.wrapping_add(1);
         self.tab = Tab::Objects;
         self.object = Some(id);
         self.details = None;
@@ -295,10 +327,111 @@ impl State {
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
+        self.pick_ticket = self.pick_ticket.wrapping_add(1);
         self.tab = tab;
         self.query.clear();
         self.jump = None;
         self.refresh();
+    }
+
+    pub fn show_content(&mut self, stream: usize, span: Option<std::ops::Range<usize>>) {
+        let Some(content) = self.pages[self.active.index()]
+            .as_ref()
+            .and_then(|page| page.inspection.contents.get(stream))
+        else {
+            return;
+        };
+        self.content = Some(ContentView::new(stream, content.bytes.clone(), span));
+        self.set_tab(Tab::Content);
+        self.jump = self.content.as_ref().and_then(ContentView::jump);
+        self.jump_revision = self.jump_revision.wrapping_add(1);
+    }
+
+    pub fn content_hex(&mut self, hex: bool) {
+        if let Some(content) = &mut self.content {
+            content.hex = hex;
+            self.jump = content.jump();
+            self.jump_revision = self.jump_revision.wrapping_add(1);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn select_content_row(&mut self, row: usize) {
+        let Some(content) = &mut self.content else {
+            return;
+        };
+        let Some(span) = content.range(row) else {
+            return;
+        };
+        content.selected = Some(span.clone());
+        let Some(page) = &self.pages[self.active.index()] else {
+            return;
+        };
+        let found = page
+            .inspection
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(_, node)| {
+                !node.kind.is_scope()
+                    && node.positions.iter().any(|position| {
+                        position.stream == content.stream
+                            && position.operator.as_ref().is_some_and(|op| {
+                                op.span.start < span.end && span.start < op.span.end
+                            })
+                    })
+            })
+            .map(|(id, _)| id);
+        self.selection = found;
+    }
+
+    pub fn review_hidden(&mut self) {
+        self.set_tab(Tab::Hidden);
+        if !self.hidden_scanned && !self.busy && self.docs[0].is_some() {
+            "Analyzing hidden text…".clone_into(&mut self.status);
+            self.busy = self.send(Request::Hidden);
+        }
+    }
+
+    pub fn reveal_hidden(&mut self, index: usize) {
+        let Some(finding) = self.hidden.get(index) else {
+            return;
+        };
+        let page = finding.page_number.saturating_sub(1);
+        self.set_side(Side::Before);
+        self.go(page);
+        self.pending_hidden = Some(index);
+        self.apply_hidden_reveal();
+    }
+
+    fn apply_hidden_reveal(&mut self) {
+        let Some(index) = self.pending_hidden else {
+            return;
+        };
+        let Some(finding) = self.hidden.get(index) else {
+            self.pending_hidden = None;
+            return;
+        };
+        let Some(page) = &self.pages[0] else {
+            return;
+        };
+        let found = page.inspection.nodes.iter().position(|node| {
+            matches!(
+                node.kind,
+                pdf_redox::inspection::PaintKind::Text
+                    | pdf_redox::inspection::PaintKind::InvisibleText
+            ) && node
+                .invocation
+                .first()
+                .and_then(|frame| frame.operator.as_ref())
+                .is_some_and(|op| op.index == finding.operator_index)
+        });
+        self.pending_hidden = None;
+        if let Some(id) = found {
+            self.select_paint(id, true);
+        } else {
+            "No interpreted glyph run for this hidden-text finding".clone_into(&mut self.status);
+        }
     }
 
     pub fn input(&mut self, event: CanvasInput) {
@@ -320,9 +453,33 @@ impl State {
                 let Some(page) = &self.pages[side.index()] else {
                     return;
                 };
-                let hits = page
-                    .inspection
-                    .hit_test(viewport.transform.inverse() * point, self.invisible);
+                let point = viewport.transform.inverse() * point;
+                if self.visible_pick && !self.geometry_only && !self.invisible {
+                    self.pick_ticket = self.pick_ticket.wrapping_add(1);
+                    let tile = page
+                        .tiles
+                        .iter()
+                        .find(|(key, _)| key.rect().contains(point))
+                        .map_or_else(
+                            || {
+                                tiles::TileKey::at(
+                                    self.page,
+                                    viewport.scale * self.device_scale,
+                                    point,
+                                )
+                            },
+                            |(key, _)| *key,
+                        );
+                    self.send(Request::Pick(PickRequest {
+                        ticket: self.pick_ticket,
+                        side,
+                        tile,
+                        point,
+                        previous: self.selection,
+                    }));
+                    return;
+                }
+                let hits = page.inspection.hit_test(point, self.invisible);
                 let next = self
                     .selection
                     .and_then(|id| hits.iter().position(|hit| *hit == id))
@@ -336,6 +493,7 @@ impl State {
             CanvasInput::Drag(delta) => {
                 if let Some(pane) = self.pane(self.active) {
                     self.camera.pan += delta / pane.scale;
+                    self.schedule();
                 }
             }
             CanvasInput::Scroll { position, delta } => {
@@ -378,6 +536,10 @@ impl State {
                 self.busy = false;
                 if side == Side::Before {
                     self.docs[1] = None;
+                    self.hidden.clear();
+                    self.hidden_scanned = false;
+                    self.config.clear_overrides();
+                    self.pending_hidden = None;
                     self.page = 0;
                     self.camera = Camera::default();
                 }
@@ -414,6 +576,7 @@ impl State {
                         self.status = errors.join(" · ");
                     }
                     self.refresh();
+                    self.apply_hidden_reveal();
                 }
             }
             Reply::Object(side, id, result) => {
@@ -422,6 +585,29 @@ impl State {
                         Ok(details) => self.details = Some(details),
                         Err(error) => self.status = error,
                     }
+                }
+            }
+            Reply::Picked(ticket, side, page, result) => {
+                if ticket == self.pick_ticket && side == self.active && page == self.page {
+                    match result {
+                        Ok(Some(id)) => self.select_paint(id, true),
+                        Ok(None) => {
+                            self.selection = None;
+                        }
+                        Err(error) => self.status = error,
+                    }
+                }
+            }
+            Reply::Hidden(result) => {
+                self.busy = false;
+                match result {
+                    Ok(findings) => {
+                        self.hidden = findings;
+                        self.hidden_scanned = true;
+                        self.status = format!("{} hidden-text findings", self.hidden.len());
+                        self.revision = self.revision.wrapping_add(1);
+                    }
+                    Err(error) => self.status = error,
                 }
             }
             Reply::Saved(path) => {
