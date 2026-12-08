@@ -369,12 +369,12 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 [[package]]
 name = "hayro-ccitt"
 version = "0.5.0"
-source = "git+https://github.com/codeandsolder/hayro?rev=06882b03a452b0d75192e210a1963173d54e4b35#06882b03a452b0d75192e210a1963173d54e4b35"
+source = "git+https://github.com/codeandsolder/hayro?rev=42c500466b7108b46f60fa97514cfdd027c753fd#42c500466b7108b46f60fa97514cfdd027c753fd"
 
 [[package]]
 name = "hayro-cmap"
 version = "0.1.1"
-source = "git+https://github.com/codeandsolder/hayro?rev=06882b03a452b0d75192e210a1963173d54e4b35#06882b03a452b0d75192e210a1963173d54e4b35"
+source = "git+https://github.com/codeandsolder/hayro?rev=42c500466b7108b46f60fa97514cfdd027c753fd#42c500466b7108b46f60fa97514cfdd027c753fd"
 dependencies = [
  "brotli",
  "hayro-postscript",
@@ -383,7 +383,7 @@ dependencies = [
 [[package]]
 name = "hayro-font"
 version = "0.5.0"
-source = "git+https://github.com/codeandsolder/hayro?rev=06882b03a452b0d75192e210a1963173d54e4b35#06882b03a452b0d75192e210a1963173d54e4b35"
+source = "git+https://github.com/codeandsolder/hayro?rev=42c500466b7108b46f60fa97514cfdd027c753fd#42c500466b7108b46f60fa97514cfdd027c753fd"
 dependencies = [
  "bitflags",
  "hayro-cmap",
@@ -398,7 +398,7 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.9.0"
-source = "git+https://github.com/codeandsolder/hayro?rev=06882b03a452b0d75192e210a1963173d54e4b35#06882b03a452b0d75192e210a1963173d54e4b35"
+source = "git+https://github.com/codeandsolder/hayro?rev=42c500466b7108b46f60fa97514cfdd027c753fd#42c500466b7108b46f60fa97514cfdd027c753fd"
 dependencies = [
  "bitflags",
  "hayro-cmap",
@@ -415,7 +415,7 @@ dependencies = [
 [[package]]
 name = "hayro-jbig2"
 version = "0.4.0"
-source = "git+https://github.com/codeandsolder/hayro?rev=06882b03a452b0d75192e210a1963173d54e4b35#06882b03a452b0d75192e210a1963173d54e4b35"
+source = "git+https://github.com/codeandsolder/hayro?rev=42c500466b7108b46f60fa97514cfdd027c753fd#42c500466b7108b46f60fa97514cfdd027c753fd"
 dependencies = [
  "fearless_simd",
  "hayro-ccitt",
@@ -424,7 +424,7 @@ dependencies = [
 [[package]]
 name = "hayro-jpeg2000"
 version = "0.5.0"
-source = "git+https://github.com/codeandsolder/hayro?rev=06882b03a452b0d75192e210a1963173d54e4b35#06882b03a452b0d75192e210a1963173d54e4b35"
+source = "git+https://github.com/codeandsolder/hayro?rev=42c500466b7108b46f60fa97514cfdd027c753fd#42c500466b7108b46f60fa97514cfdd027c753fd"
 dependencies = [
  "fearless_simd",
 ]
@@ -432,12 +432,12 @@ dependencies = [
 [[package]]
 name = "hayro-postscript"
 version = "0.2.0"
-source = "git+https://github.com/codeandsolder/hayro?rev=06882b03a452b0d75192e210a1963173d54e4b35#06882b03a452b0d75192e210a1963173d54e4b35"
+source = "git+https://github.com/codeandsolder/hayro?rev=42c500466b7108b46f60fa97514cfdd027c753fd#42c500466b7108b46f60fa97514cfdd027c753fd"
 
 [[package]]
 name = "hayro-syntax"
 version = "0.9.0"
-source = "git+https://github.com/codeandsolder/hayro?rev=06882b03a452b0d75192e210a1963173d54e4b35#06882b03a452b0d75192e210a1963173d54e4b35"
+source = "git+https://github.com/codeandsolder/hayro?rev=42c500466b7108b46f60fa97514cfdd027c753fd#42c500466b7108b46f60fa97514cfdd027c753fd"
 dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
