@@ -319,7 +319,6 @@ impl State {
     pub fn set_side(&mut self, side: Side) {
         if self.active != side {
             self.active = side;
-            self.pending_hidden = None;
             self.clear_selection();
             self.refresh();
             if self.tab == Tab::Content {
@@ -329,8 +328,15 @@ impl State {
         }
     }
 
-    fn clear_selection(&mut self) {
+    /// Any newer explicit selection supersedes asynchronous paint and
+    /// hidden-source reveals, regardless of which inspector tab is active.
+    fn supersede_selection(&mut self) {
         self.pick_ticket = self.pick_ticket.wrapping_add(1);
+        self.pending_hidden = None;
+    }
+
+    fn clear_selection(&mut self) {
+        self.supersede_selection();
         self.selection = None;
         self.object = None;
         self.details = None;
@@ -431,7 +437,7 @@ impl State {
     }
 
     pub fn select_paint(&mut self, id: usize, reveal: bool) {
-        self.pick_ticket = self.pick_ticket.wrapping_add(1);
+        self.supersede_selection();
         let Some(page) = &self.pages[self.active.index()] else {
             return;
         };
@@ -460,7 +466,7 @@ impl State {
     }
 
     pub fn select_object(&mut self, id: ObjectId) {
-        self.pick_ticket = self.pick_ticket.wrapping_add(1);
+        self.supersede_selection();
         self.tab = Tab::Objects;
         self.object = Some(id);
         self.details = None;
@@ -472,7 +478,7 @@ impl State {
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
-        self.pick_ticket = self.pick_ticket.wrapping_add(1);
+        self.supersede_selection();
         self.tab = tab;
         self.query.clear();
         self.jump = None;
@@ -550,6 +556,7 @@ impl State {
     }
 
     fn select_content_span(&mut self, span: std::ops::Range<usize>, reveal_exact: bool) {
+        self.supersede_selection();
         let Some(content) = &mut self.content else {
             return;
         };
@@ -661,6 +668,7 @@ impl State {
     pub fn input(&mut self, event: CanvasInput) {
         match event {
             CanvasInput::Click(point) => {
+                self.supersede_selection();
                 let side = if self.mode == ComparisonMode::Split {
                     if point.x < self.canvas_size.width / 2.0 {
                         Side::Before
@@ -681,7 +689,6 @@ impl State {
                 let difference = self.mode == ComparisonMode::Difference;
                 let invisible = !difference && self.invisible;
                 if self.visible_pick && !invisible && (difference || !self.geometry_only) {
-                    self.pick_ticket = self.pick_ticket.wrapping_add(1);
                     let tile = page
                         .tiles
                         .iter()
@@ -755,7 +762,6 @@ impl State {
         self.pages = [None, None];
         self.difference = None;
         self.rendered = None;
-        self.pending_hidden = None;
         self.clear_selection();
         self.refresh();
     }
@@ -851,10 +857,15 @@ impl State {
                     if changed {
                         self.refresh();
                     }
-                    if self.tab == Tab::Content && self.content.is_none() {
+                    // Resolve an explicit hidden-source reveal before any
+                    // automatic source-tab initialization can supersede it.
+                    self.apply_hidden_reveal();
+                    if self.pending_hidden.is_none()
+                        && self.tab == Tab::Content
+                        && self.content.is_none()
+                    {
                         self.browse_content(0);
                     }
-                    self.apply_hidden_reveal();
                 }
             }
             Reply::Object(side, id, result) => {
@@ -1099,6 +1110,144 @@ mod tests {
         assert_eq!(second.page, 1);
         state.receive(Reply::Rendered(second, empty_result()));
         assert_eq!(state.display_status(), "Opened Before");
+        Ok(())
+    }
+
+    #[test]
+    fn source_search_and_row_selection_supersede_delayed_canvas_picks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let source = pdf_redox::SourcePdf::from_bytes(crate::worker::tests::fixture()?)?;
+        let inspection = std::sync::Arc::new(source.inspect_page(0)?);
+        let mut info = document("fixture.pdf", 1);
+        info.pages[0] = inspection.extent.size();
+        state.docs[0] = Some(info);
+        state.pages[0] = Some(RenderedPage {
+            inspection: inspection.clone(),
+            tiles: Vec::new(),
+        });
+        state.canvas_size = Size::new(1200.0, 800.0);
+        state.browse_content(0);
+        let point = state.pane(Side::Before).ok_or("missing pane")?.transform
+            * yarugc_app::kurbo::Point::new(25.0, 25.0);
+        state.input(CanvasInput::Click(point));
+        let Request::Pick(pick) = rx.try_recv()? else {
+            return Err("expected canvas pick".into());
+        };
+        state.query = "f".to_owned();
+        state.find_content(SearchDirection::Forward);
+        let selected = state.selection.ok_or("source match must select a paint")?;
+        let span = state
+            .content
+            .as_ref()
+            .and_then(|view| view.selected.clone())
+            .ok_or("source match missing")?;
+        assert_eq!(&inspection.contents[0].bytes[span.clone()], b"f");
+        let other = inspection
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(index, node)| *index != selected && !node.kind.is_scope())
+            .map(|(index, _)| index)
+            .ok_or("second paint missing")?;
+        state.receive(Reply::Picked(pick.ticket, Side::Before, 0, Ok(Some(other))));
+        assert!(state.tab == Tab::Content);
+        assert_eq!(state.selection, Some(selected));
+        assert_eq!(
+            state
+                .content
+                .as_ref()
+                .and_then(|view| view.selected.clone()),
+            Some(span)
+        );
+
+        state.input(CanvasInput::Click(point));
+        // A render can be queued by receive; select the actual pick request.
+        let second = loop {
+            if let Request::Pick(pick) = rx.try_recv()? {
+                break pick;
+            }
+        };
+        let row = state
+            .content
+            .as_ref()
+            .and_then(ContentView::jump)
+            .ok_or("source row missing")?;
+        state.select_content_row(row);
+        let row_span = state
+            .content
+            .as_ref()
+            .and_then(|view| view.selected.clone());
+        let selected = state.selection;
+        state.receive(Reply::Picked(
+            second.ticket,
+            Side::Before,
+            0,
+            Ok(Some(other)),
+        ));
+        assert!(state.tab == Tab::Content);
+        assert_eq!(state.selection, selected);
+        assert_eq!(
+            state
+                .content
+                .as_ref()
+                .and_then(|view| view.selected.clone()),
+            row_span
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn changing_inspector_tab_cancels_pending_hidden_reveal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.docs[0] = Some(document("fixture.pdf", 1));
+        state.canvas_size = Size::new(1200.0, 800.0);
+        state.hidden.push(HiddenTextFinding {
+            id: "p1-o2".to_owned(),
+            page_number: 1,
+            operator_index: 2,
+            mechanism: pdf_redox::HiddenTextMechanism::RenderingModeInvisible,
+            category: pdf_redox::HiddenTextCategory::OtherInvisible,
+            suggested_action: pdf_redox::HiddenTextAction::Keep,
+            text: "hidden".to_owned(),
+            raw_hex: String::new(),
+            bounds: None,
+            confidence: 1.0,
+            artifact: false,
+        });
+        state.set_tab(Tab::Hidden);
+        state.schedule();
+        let Request::Render(key) = rx.try_recv()? else {
+            return Err("expected render request".into());
+        };
+        state.reveal_hidden(0);
+        state.set_tab(Tab::Report);
+        let source = pdf_redox::SourcePdf::from_bytes(crate::worker::tests::fixture()?)?;
+        let inspection = std::sync::Arc::new(source.inspect_page(0)?);
+        state.receive(Reply::Rendered(
+            key,
+            Box::new(crate::worker::RenderResult {
+                pages: [
+                    Some(RenderedPage {
+                        inspection,
+                        tiles: Vec::new(),
+                    }),
+                    None,
+                ],
+                difference: None,
+                errors: Vec::new(),
+            }),
+        ));
+        assert!(state.tab == Tab::Report);
+        assert!(state.selection.is_none());
+        assert!(state.content.is_none());
         Ok(())
     }
 }

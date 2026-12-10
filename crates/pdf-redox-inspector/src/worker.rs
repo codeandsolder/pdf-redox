@@ -728,7 +728,7 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use pdf_redox::inspection::PaintKind;
     use std::io::Write;
@@ -762,7 +762,7 @@ mod tests {
         Ok(pdf)
     }
 
-    fn fixture() -> std::io::Result<Vec<u8>> {
+    pub(crate) fn fixture() -> std::io::Result<Vec<u8>> {
         let objects = [
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
