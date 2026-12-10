@@ -15,8 +15,8 @@ use yarugc_app::{
     peniko::{Fill, ImageBrush},
     style::Style as _,
     view::{
-        FlexExt, canvas, checkbox, flex_col, flex_row, label, portal, progress_bar, prose, slider,
-        split, task, text_button, text_input, virtual_scroll,
+        FlexExt, canvas, checkbox, flex_col, flex_row, label, portal, progress_bar, prose,
+        sized_box, slider, split, task, text_button, text_input, virtual_scroll,
     },
     yarugc_widgets::{
         imaging::{ClipRef, Painter, record::Scene},
@@ -147,17 +147,21 @@ fn draw_overlays(
 fn draw_tiles(
     painter: &mut Painter<'_, Scene>,
     transform: Affine,
+    canvas_to_device: Affine,
     tiles: &[(crate::tiles::TileKey, ImageBrush)],
 ) {
     for (key, image) in tiles {
-        let clip = transform.transform_rect_bbox(key.rect());
-        painter.with_fill_clip(clip, |painter| {
-            painter.draw_image(image, transform * key.page_to_tile().inverse());
-        });
+        let ownership = crate::tiles::display_rect(*key, transform, canvas_to_device);
+        if ownership.width() > 0.0 && ownership.height() > 0.0 {
+            painter
+                .fill(ownership, image)
+                .brush_transform(Some(transform * key.page_to_tile().inverse()))
+                .draw();
+        }
     }
 }
 
-fn draw_difference(state: &State, painter: &mut Painter<'_, Scene>) {
+fn draw_difference(state: &State, painter: &mut Painter<'_, Scene>, canvas_to_device: Affine) {
     let Some(viewport) = state.pane(state.active) else {
         return;
     };
@@ -167,7 +171,12 @@ fn draw_difference(state: &State, painter: &mut Painter<'_, Scene>) {
     painter.with_fill_clip(viewport.rect, |painter| {
         let rect = viewport.transform.transform_rect_bbox(difference.extent);
         painter.with_fill_clip(rect, |painter| {
-            draw_tiles(painter, viewport.transform, &difference.tiles);
+            draw_tiles(
+                painter,
+                viewport.transform,
+                canvas_to_device,
+                &difference.tiles,
+            );
         });
         // The heatmap itself never includes forensic overlays. A distinct
         // outline indicates the selected paint without changing its colors.
@@ -188,7 +197,13 @@ fn draw_difference(state: &State, painter: &mut Painter<'_, Scene>) {
     });
 }
 
-fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
+fn draw(
+    state: &mut State,
+    scene: &mut Scene,
+    size: Size,
+    device_scale: f64,
+    canvas_to_device: Affine,
+) {
     if state.canvas_size != size || state.device_scale.to_bits() != device_scale.to_bits() {
         state.canvas_size = size;
         state.device_scale = device_scale;
@@ -202,7 +217,7 @@ fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
         )
         .draw();
     if state.mode == ComparisonMode::Difference {
-        draw_difference(state, &mut painter);
+        draw_difference(state, &mut painter, canvas_to_device);
         return;
     }
     for side in [Side::Before, Side::After] {
@@ -222,7 +237,7 @@ fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
             painter.with_fill_clip(rect, |painter| {
                 painter.fill(rect, Color::WHITE).draw();
                 if !state.geometry_only {
-                    draw_tiles(painter, viewport.transform, &page.tiles);
+                    draw_tiles(painter, viewport.transform, canvas_to_device, &page.tiles);
                 }
                 draw_overlays(
                     state,
@@ -280,7 +295,12 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
         flex_row((
             text_button("Previous", |s: &mut State| s.go(s.page.saturating_sub(1)))
                 .disabled(s.page == 0),
-            text_input(s.page_input.clone(), |s: &mut State, v| s.page_input = v).width(64.px()),
+            text_input(s.page_input.clone(), |s: &mut State, v| s.page_input = v)
+                .on_enter(|s, value| {
+                    s.page_input = value;
+                    s.jump_to_page();
+                })
+                .width(64.px()),
             label(format!("/ {}", s.count())),
             text_button("Go", State::jump_to_page).disabled(s.count() == 0),
             text_button("Next", |s: &mut State| s.go(s.page + 1)).disabled(s.page + 1 >= s.count()),
@@ -291,6 +311,9 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
                 s.camera = Camera::default();
                 s.schedule();
             }),
+        )),
+        flex_row((
+            label("View"),
             text_button("Split", |s: &mut State| s.set_mode(ComparisonMode::Split))
                 .disabled(s.mode == ComparisonMode::Split),
             text_button("Single", |s: &mut State| s.set_mode(ComparisonMode::Single))
@@ -321,11 +344,12 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
                 s.visible_pick,
                 |s: &mut State, v| s.visible_pick = v,
             ),
-            label(if difference {
+            prose(if difference {
                 "Drag / zoom · Click inspects the active side"
             } else {
-                "Drag to pan · Wheel to zoom · Click to inspect / cycle"
-            }),
+                "Drag · Wheel · Click to inspect"
+            })
+            .flex(1.0),
         )),
     ))
     .gap(4.px())
@@ -883,9 +907,11 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
         label(format!("INSPECT · {:?}", s.active)),
         flex_row((
             text_button("Paint", |s: &mut State| s.set_tab(Tab::Paint))
-                .disabled(s.tab == Tab::Paint),
+                .disabled(s.tab == Tab::Paint)
+                .flex(1.0),
             text_button("COS", |s: &mut State| s.set_tab(Tab::Objects))
-                .disabled(s.tab == Tab::Objects),
+                .disabled(s.tab == Tab::Objects)
+                .flex(1.0),
             text_button("Source", |s: &mut State| {
                 s.browse_content(0);
             })
@@ -894,12 +920,19 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
                     || s.pages[s.active.index()]
                         .as_ref()
                         .is_none_or(|p| p.inspection.contents.is_empty()),
-            ),
+            )
+            .flex(1.0),
+        ))
+        .gap(4.px()),
+        flex_row((
             text_button("Report", |s: &mut State| s.set_tab(Tab::Report))
-                .disabled(s.tab == Tab::Report),
+                .disabled(s.tab == Tab::Report)
+                .flex(1.0),
             text_button("Hidden", State::review_hidden)
-                .disabled(s.tab == Tab::Hidden && s.hidden_scanned),
-        )),
+                .disabled(s.tab == Tab::Hidden && s.hidden_scanned)
+                .flex(1.0),
+        ))
+        .gap(4.px()),
         filter,
         flex_row((
             text_button("Catalog", move |s: &mut State| {
@@ -918,6 +951,35 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
         content.flex(1.0),
     ))
     .padding(6.px())
+}
+
+fn swatch(name: String, color: Color) -> View {
+    flex_row((
+        sized_box(label(""))
+            .fixed_width(12.px())
+            .fixed_height(12.px())
+            .background_color(color),
+        prose(name).flex(1.0),
+    ))
+    .gap(4.px())
+    .boxed()
+}
+
+fn color_legend(entries: impl IntoIterator<Item = (String, Color)>, columns: usize) -> View {
+    let mut entries = entries.into_iter();
+    let mut rows = Vec::new();
+    loop {
+        let row: Vec<_> = entries
+            .by_ref()
+            .take(columns)
+            .map(|(name, color)| swatch(name, color).flex(1.0))
+            .collect();
+        if row.is_empty() {
+            break;
+        }
+        rows.push(flex_row(row).gap(6.px()).boxed());
+    }
+    flex_col(rows).gap(2.px()).boxed()
 }
 
 fn difference_footer(s: &State) -> impl WidgetView<State> + use<> {
@@ -957,12 +1019,15 @@ fn difference_footer(s: &State) -> impl WidgetView<State> + use<> {
         summary
     };
     flex_col((
-        flex_row((
-            prose("Equal").text_color(Color::from_rgb8(210, 210, 210)),
-            prose("Changed").text_color(Color::from_rgb8(255, 75, 75)),
-            prose("Before only").text_color(Color::from_rgb8(45, 115, 255)),
-            prose("After only").text_color(Color::from_rgb8(255, 145, 30)),
-        )),
+        color_legend(
+            [
+                ("Equal".to_owned(), Color::from_rgb8(210, 210, 210)),
+                ("Changed".to_owned(), Color::from_rgb8(255, 75, 75)),
+                ("Before only".to_owned(), Color::from_rgb8(45, 115, 255)),
+                ("After only".to_owned(), Color::from_rgb8(255, 145, 30)),
+            ],
+            if s.canvas_size.width >= 470.0 { 4 } else { 2 },
+        ),
         prose(summary),
     ))
 }
@@ -1003,27 +1068,45 @@ fn canvas_panel(s: &State) -> impl WidgetView<State> + use<> {
     } else {
         label(pane_title(s.active)).boxed()
     };
-    let legend = [
-        PaintKind::Vector,
-        PaintKind::Text,
-        PaintKind::Image,
-        PaintKind::Stencil,
-        PaintKind::Pattern,
-        PaintKind::InvisibleText,
-    ]
-    .into_iter()
-    .map(|kind| prose(format!("{kind:?}")).text_color(tint(kind)).boxed())
-    .collect::<Vec<_>>();
     let footer: View = if s.mode == ComparisonMode::Difference {
         difference_footer(s).boxed()
+    } else if s.colors || s.geometry_only || s.bounds {
+        color_legend(
+            [
+                PaintKind::Vector,
+                PaintKind::Text,
+                PaintKind::Image,
+                PaintKind::Stencil,
+                PaintKind::Pattern,
+                PaintKind::InvisibleText,
+            ]
+            .into_iter()
+            .map(|kind| (format!("{kind:?}"), tint(kind))),
+            if s.canvas_size.width >= 660.0 {
+                6
+            } else if s.canvas_size.width >= 360.0 {
+                3
+            } else {
+                2
+            },
+        )
     } else {
-        flex_row(legend).boxed()
+        prose("Drag to pan · Wheel to zoom · Click to inspect / cycle").boxed()
     };
     flex_col((
         heading,
-        canvas(|s: &mut State, ctx, scene, size| draw(s, scene, size, ctx.scale_factor()))
-            .on_input(State::input)
-            .flex(1.0),
+        canvas(|s: &mut State, ctx, scene, size| {
+            let device_scale = ctx.scale_factor();
+            draw(
+                s,
+                scene,
+                size,
+                device_scale,
+                Affine::scale(device_scale) * ctx.window_transform(),
+            );
+        })
+        .on_input(State::input)
+        .flex(1.0),
         footer,
     ))
     .padding(4.px())
@@ -1050,6 +1133,7 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
     let center: View = if s.show_inspector {
         split(canvas_panel(s), inspect_panel(s))
             .split_point_from_end(360.px())
+            .min_lengths(180.px(), 270.px())
             .boxed()
     } else {
         canvas_panel(s).boxed()
@@ -1057,6 +1141,7 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
     let workspace: View = if s.show_config {
         split(config_panel(s), center)
             .split_point_from_start(300.px())
+            .min_lengths(235.px(), 465.px())
             .boxed()
     } else {
         center

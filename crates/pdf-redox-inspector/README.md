@@ -16,7 +16,7 @@ The inspector never overwrites an existing file.
 
 ## Inspecting a page
 
-- Type a one-based page number and select **Go** to jump directly to it.
+- Type a one-based page number and press Enter or select **Go** to jump directly to it.
   Pane headings show loaded filenames and identify missing comparison pages.
 - Hide **Config** and/or **Inspector** to give the page canvas more room, without
   discarding optimizer settings or the active inspection.
@@ -62,6 +62,9 @@ pixel density requested by zoom and display scaling. Tiles are rendered in fixed
 Adjacent tiles in each group are prefetched and cached, independent of page
 dimensions and viewport history. Visible-contribution picking renders just the
 queried pixel with the same group extent as the displayed tile.
+Display tile ownership rectangles align to the physical pixel grid, including
+the canvas origin and DPI scale. Image sampling transforms stay unchanged,
+avoiding antialiased gaps at adjacent tile boundaries.
 Inspection overlays remain vector geometry. Paint provenance tracks nested
 content invocations and decoded operator byte ranges, including split page
 Contents streams. Select a stream location to browse operators or raw hex;

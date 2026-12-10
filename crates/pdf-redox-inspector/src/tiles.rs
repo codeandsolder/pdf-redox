@@ -70,6 +70,15 @@ impl TileKey {
     }
 }
 
+/// Assign each physical display pixel to exactly one tile. Keep the image
+/// sampling transform unchanged: only the ownership rectangle is snapped.
+pub fn display_rect(key: TileKey, page_to_canvas: Affine, canvas_to_device: Affine) -> Rect {
+    let device_rect = (canvas_to_device * page_to_canvas).transform_rect_bbox(key.rect());
+    canvas_to_device
+        .inverse()
+        .transform_rect_bbox(device_rect.round())
+}
+
 /// Visible tiles, rounded upwards to half-octave sampling levels. The page
 /// dimensions never determine the allocated raster size, only the visible area.
 pub fn visible(page: usize, pixels_per_point: f64, viewport: Rect, extent: Rect) -> Vec<TileKey> {
@@ -157,5 +166,38 @@ mod tests {
         assert_eq!(keys[1].len(), 2);
         assert_eq!(keys[0][0], keys[1][0]);
         assert_eq!(keys[0][0].rect(), Rect::new(0.0, 0.0, 512.0, 512.0));
+    }
+
+    #[test]
+    fn adjacent_tiles_partition_device_pixels_at_fractional_zoom_and_origin() {
+        let key = TileKey::at(0, 3.2, Point::new(0.0, 0.0));
+        let next = TileKey {
+            x: key.x + 1,
+            ..key
+        };
+        let below = TileKey {
+            y: key.y + 1,
+            ..key
+        };
+        let page_to_canvas = Affine::translate((17.23, -31.87)) * Affine::scale(2.4);
+        let canvas_to_device = Affine::scale(1.25) * Affine::translate((300.4, 192.7));
+        let physical = |key| {
+            canvas_to_device.transform_rect_bbox(display_rect(
+                key,
+                page_to_canvas,
+                canvas_to_device,
+            ))
+        };
+        let first = physical(key);
+        let next = physical(next);
+        let below = physical(below);
+        for coord in [first.x0, first.y0, first.x1, first.y1, next.x0, below.y0] {
+            assert!((coord - coord.round()).abs() < 1e-9);
+        }
+        assert!((first.x1 - next.x0).abs() < 1e-9);
+        assert!((first.y1 - below.y0).abs() < 1e-9);
+        let original = (canvas_to_device * page_to_canvas).transform_rect_bbox(key.rect());
+        assert!((original.x0 - first.x0).abs() <= 0.5 + 1e-9);
+        assert!((original.y1 - first.y1).abs() <= 0.5 + 1e-9);
     }
 }
