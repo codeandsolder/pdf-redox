@@ -7317,6 +7317,53 @@ mod tests {
     }
 
     #[test]
+    fn jpx_embedded_alpha_respects_pdf_alpha_mode() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+
+        // Lossless 2x2 RGBA: red, green, blue, white; opacity 0/64/128/255.
+        let encoded = include_bytes!("../tests/fixtures/rgba-test.jp2");
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 9 0 R >>")?;
+        pdf.object(9, b"<< /Type /Pages /Kids [] /Count 0 >>")?;
+        let base = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode";
+        for mode in 0..=2 {
+            pdf.stream(
+                2 + mode,
+                format!("{base} /SMaskInData {mode}").as_bytes(),
+                encoded,
+            )?;
+        }
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let handle = |number| ObjectHandle::Existing(ObjectId::new(number, 0));
+        let opaque = image_info(&document, handle(2), true)?
+            .ok_or_else(|| Error::Invalid("valid opaque JPX rejected".into()))?;
+        assert_eq!(
+            opaque.data.as_ref(),
+            &[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+        );
+        assert!(opaque.alpha.is_none());
+        assert!(image_info(&document, handle(3), false)?.is_none());
+        let transparent = image_info(&document, handle(3), true)?
+            .ok_or_else(|| Error::Invalid("valid JPX alpha rejected".into()))?;
+        assert_eq!(transparent.data, opaque.data);
+        assert_eq!(
+            transparent
+                .alpha
+                .ok_or_else(|| Error::Invalid("JPX alpha lost".into()))?
+                .data
+                .as_ref(),
+            &[0, 64, 128, 255]
+        );
+        assert!(
+            !transparent
+                .dictionary_template
+                .contains_key(b"SMaskInData".as_slice())
+        );
+        assert!(image_info(&document, handle(4), true)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn raster_does_not_bake_unrepresented_mask_semantics() -> Result<()> {
         use crate::test_support::ClassicPdfBuilder;
 
