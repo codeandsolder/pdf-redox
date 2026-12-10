@@ -2816,8 +2816,7 @@ pub fn subset_font_outlines_after_dedup(
                 table_bytes_removed: removed_decoded_bytes,
             });
         }
-        let Some((encoded, glyph_subset_removed_bytes, removed_decoded_bytes, decoded_len)) = best
-        else {
+        let Some(best) = best else {
             continue;
         };
 
