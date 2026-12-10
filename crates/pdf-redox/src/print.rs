@@ -1,18 +1,16 @@
 use crate::geometry::Matrix;
-use crate::images::ImageResizeTarget;
+use crate::images::{ImageResizeEncoding, ImageResizeTarget, dimension, resize_source_safe};
 use crate::{
     Result,
     content::{
-        object_subtype, page_user_unit, page_xobject_bindings, resolved_number,
-        resolved_number_array, resource_xobject_bindings, verified_form_content,
-        verified_page_content,
+        object_subtype, page_user_unit, page_xobject_bindings, resolved_finite_number_array,
+        resource_xobject_bindings, verified_form_content, verified_page_content,
     },
 };
 use num_traits::ToPrimitive;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_FORM_DEPTH: usize = 64;
-const MIN_PLACEMENT_POINTS: f64 = 1.0e-9;
 const MIN_DOWNSAMPLE_PIXEL_REDUCTION_PERCENT: u64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,7 +26,10 @@ impl ImagePlacement {
     pub fn target_dimensions(self, target_ppi: u32) -> (u32, u32) {
         fn target_axis(points: f64, pixels: u32, target_ppi: u32) -> u32 {
             let desired = (points * f64::from(target_ppi) / 72.0).ceil();
-            if !desired.is_finite() || desired <= 1.0 {
+            if !desired.is_finite() {
+                return pixels;
+            }
+            if desired <= 1.0 {
                 return 1.min(pixels);
             }
             if desired >= f64::from(pixels) {
@@ -54,6 +55,8 @@ pub struct PrintPlacementStats {
     pub source_pixels: u64,
     pub target_pixels: u64,
     pub geometry_complete: bool,
+    pub explicit_geometry_complete: bool,
+    pub unproven_placement_images: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +113,7 @@ impl CowPlacementScanner {
                     crate::content_stream::instruction_number_array::<6>(instruction)
                 {
                     self.ctm.concat(Matrix::from(values));
+                    self.complete &= self.ctm.is_finite();
                 } else {
                     self.complete = false;
                 }
@@ -155,38 +159,14 @@ impl CowPlacementScanner {
 fn cow_form_matrix(
     document: &crate::EditDocument,
     value: Option<crate::source::CurrentValue<'_>>,
-) -> Result<Matrix> {
+) -> Result<Option<Matrix>> {
     let Some(value) = value else {
-        return Ok(Matrix::default());
+        return Ok(Some(Matrix::default()));
     };
-    let Some(values) = resolved_number_array::<6>(document, value)? else {
-        return Ok(Matrix::default());
-    };
-    Ok(Matrix::new(
-        values[0], values[1], values[2], values[3], values[4], values[5],
-    ))
-}
-
-fn cow_image_dimensions(
-    document: &crate::EditDocument,
-    dictionary: &crate::OwnedDictionary,
-) -> Result<Option<(u32, u32)>> {
-    let Some(width) = resolved_number(document, dictionary.get(b"Width".as_slice()))? else {
-        return Ok(None);
-    };
-    let Some(height) = resolved_number(document, dictionary.get(b"Height".as_slice()))? else {
-        return Ok(None);
-    };
-    if !width.is_finite()
-        || !height.is_finite()
-        || width <= 0.0
-        || height <= 0.0
-        || width > f64::from(u32::MAX)
-        || height > f64::from(u32::MAX)
-    {
-        return Ok(None);
+    if value.is_null() {
+        return Ok(Some(Matrix::default()));
     }
-    Ok(width.to_u32().zip(height.to_u32()))
+    Ok(resolved_finite_number_array::<6>(document, value)?.map(Matrix::from))
 }
 
 fn cow_record_image(
@@ -194,31 +174,33 @@ fn cow_record_image(
     placements: &mut HashMap<crate::ObjectHandle, ImagePlacement>,
     handle: crate::ObjectHandle,
     ctm: Matrix,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(object) = document.current_owned_object(handle)? else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(dictionary) = object.as_dictionary() else {
-        return Ok(());
+        return Ok(false);
     };
-    let Some((width_px, height_px)) = cow_image_dimensions(document, dictionary)? else {
-        return Ok(());
+    let (Some(width_px), Some(height_px)) = (
+        dimension(document, dictionary, b"Width")?,
+        dimension(document, dictionary, b"Height")?,
+    ) else {
+        return Ok(false);
     };
     let width_points = ctm.a.hypot(ctm.b);
     let height_points = ctm.c.hypot(ctm.d);
-    if !width_points.is_finite()
-        || !height_points.is_finite()
-        || width_points <= MIN_PLACEMENT_POINTS
-        || height_points <= MIN_PLACEMENT_POINTS
-    {
-        return Ok(());
+    if !ctm.is_finite() || !width_points.is_finite() || !height_points.is_finite() {
+        return Ok(false);
+    }
+    if width_points <= 0.0 || height_points <= 0.0 {
+        return Ok(true);
     }
     placements
         .entry(handle)
         .and_modify(|placement| {
             placement.max_width_points = placement.max_width_points.max(width_points);
             placement.max_height_points = placement.max_height_points.max(height_points);
-            placement.uses += 1;
+            placement.uses = placement.uses.saturating_add(1);
         })
         .or_insert(ImagePlacement {
             width_px,
@@ -227,7 +209,7 @@ fn cow_record_image(
             max_height_points: height_points,
             uses: 1,
         });
-    Ok(())
+    Ok(true)
 }
 
 struct CowPlacementWalkState<'a> {
@@ -258,10 +240,15 @@ fn cow_scan_form(
             return Ok(());
         }
         let mut base_ctm = outer_ctm;
-        base_ctm.concat(cow_form_matrix(
-            document,
-            object.dictionary_entry(b"Matrix"),
-        )?);
+        let Some(matrix) = cow_form_matrix(document, object.dictionary_entry(b"Matrix"))? else {
+            *state.complete = false;
+            return Ok(());
+        };
+        base_ctm.concat(matrix);
+        if !base_ctm.is_finite() {
+            *state.complete = false;
+            return Ok(());
+        }
         let (xobjects, scope_complete) =
             if let Some(resources) = object.dictionary_entry(b"Resources") {
                 let bindings = resource_xobject_bindings(document, Some(resources))?;
@@ -284,7 +271,8 @@ fn cow_scan_form(
         for draw in scanner.draws {
             match object_subtype(document, draw.target)?.as_deref() {
                 Some(b"Image") => {
-                    cow_record_image(document, state.placements, draw.target, draw.ctm)?;
+                    *state.complete &=
+                        cow_record_image(document, state.placements, draw.target, draw.ctm)?;
                 }
                 Some(b"Form") => {
                     cow_scan_form(document, draw.target, draw.ctm, &current, state, depth + 1)?;
@@ -302,85 +290,6 @@ fn cow_scan_form(
 pub struct PrintPlanHayro {
     pub stats: PrintPlacementStats,
     pub resize_targets: HashMap<(crate::ObjectHandle, crate::ObjectHandle), ImageResizeTarget>,
-}
-
-fn cow_image_resize_safe(
-    document: &crate::EditDocument,
-    image: crate::ObjectHandle,
-    jpeg: bool,
-) -> Result<bool> {
-    let Some(object) = document.current_owned_object(image)? else {
-        return Ok(false);
-    };
-    let Some(dictionary) = object.as_dictionary() else {
-        return Ok(false);
-    };
-    // Recovered 1-bit ImageMasks are geometry-like bilevel fields, not
-    // continuous-tone images. Their native grid is intentionally preserved:
-    // generic PPI downsampling either drops subpixel features or fattens them.
-    if let Some(value) = dictionary.get(b"ImageMask".as_slice())
-        && matches!(
-            document.resolve_owned_value(value)?,
-            Some(crate::OwnedObject::Boolean(true))
-        )
-    {
-        return Ok(false);
-    }
-    for key in [
-        b"SMask".as_slice(),
-        b"Mask".as_slice(),
-        b"Decode".as_slice(),
-    ] {
-        if let Some(value) = dictionary.get(key)
-            && !matches!(
-                document.resolve_owned_value(value)?,
-                Some(crate::OwnedObject::Null) | None
-            )
-        {
-            return Ok(false);
-        }
-    }
-    if jpeg
-        && dictionary.get(b"DecodeParms".as_slice()).is_some_and(|v| {
-            !matches!(
-                document.resolve_owned_value(v),
-                Ok(Some(crate::OwnedObject::Null) | None)
-            )
-        })
-    {
-        return Ok(false);
-    }
-    if !matches!(
-        document.resolve_owned_value(
-            dictionary
-                .get(b"BitsPerComponent".as_slice())
-                .unwrap_or(&crate::OwnedObject::Null)
-        )?,
-        Some(crate::OwnedObject::Integer(8))
-    ) {
-        return Ok(false);
-    }
-    let Some(Some(crate::OwnedObject::Name(filter))) = dictionary
-        .get(b"Filter".as_slice())
-        .map(|value| document.resolve_owned_value(value))
-        .transpose()?
-    else {
-        return Ok(false);
-    };
-    if jpeg && !matches!(filter.as_slice(), b"DCTDecode" | b"DCT") {
-        return Ok(false);
-    }
-    if !jpeg && !matches!(filter.as_slice(), b"FlateDecode" | b"Fl") {
-        return Ok(false);
-    }
-    let Some(Some(crate::OwnedObject::Name(color))) = dictionary
-        .get(b"ColorSpace".as_slice())
-        .map(|value| document.resolve_owned_value(value))
-        .transpose()?
-    else {
-        return Ok(false);
-    };
-    Ok(matches!(color.as_slice(), b"DeviceGray" | b"DeviceRGB"))
 }
 
 pub fn plan_print_downsampling(
@@ -403,7 +312,10 @@ pub fn plan_print_downsampling(
             }
         }
         let mut base_ctm = Matrix::default();
-        let user_unit = page_user_unit(document, page)?.unwrap_or(1.0);
+        let Some(user_unit) = page_user_unit(document, page)? else {
+            complete = false;
+            continue;
+        };
         base_ctm.scale(user_unit, user_unit);
         let Some(content) = verified_page_content(document, page)? else {
             complete = false;
@@ -418,7 +330,7 @@ pub fn plan_print_downsampling(
         for draw in scanner.draws {
             match object_subtype(document, draw.target)?.as_deref() {
                 Some(b"Image") => {
-                    cow_record_image(document, &mut placements, draw.target, draw.ctm)?;
+                    complete &= cow_record_image(document, &mut placements, draw.target, draw.ctm)?;
                 }
                 Some(b"Form") => {
                     let mut state = CowPlacementWalkState {
@@ -433,35 +345,52 @@ pub fn plan_print_downsampling(
         }
     }
 
+    let (all_pages, nodes) = crate::preservation::preservation_page_tree_targets(document)?;
+    let scanned_pages: HashSet<_> = pages.iter().copied().collect();
+    complete &= all_pages
+        .iter()
+        .all(|page| page.path.is_empty() && scanned_pages.contains(&page.root));
+    let unproven = crate::content_scopes::ContentScopes::collect(document, &all_pages, &nodes)?
+        .implicit_image_placements(document)?;
     let mut plan = PrintPlanHayro {
         stats: PrintPlacementStats {
             images_placed: placements.len(),
-            geometry_complete: complete,
+            geometry_complete: complete && unproven.is_empty(),
+            explicit_geometry_complete: complete,
+            unproven_placement_images: unproven.len(),
             ..Default::default()
         },
         resize_targets: HashMap::new(),
     };
     for (image, placement) in placements {
-        plan.stats.image_uses += placement.uses;
+        plan.stats.image_uses = plan.stats.image_uses.saturating_add(placement.uses);
         let (target_width, target_height) = placement.target_dimensions(target_ppi);
         let source_pixels = u64::from(placement.width_px) * u64::from(placement.height_px);
         let target_pixels = u64::from(target_width) * u64::from(target_height);
         let downsample = target_width < placement.width_px || target_height < placement.height_px;
         if downsample {
-            plan.stats.downsample_candidates += 1;
+            plan.stats.downsample_candidates = plan.stats.downsample_candidates.saturating_add(1);
         }
-        plan.stats.source_pixels += source_pixels;
-        plan.stats.target_pixels += target_pixels;
-        let clears_gate = target_pixels.saturating_mul(100)
-            <= source_pixels.saturating_mul(100 - MIN_DOWNSAMPLE_PIXEL_REDUCTION_PERCENT);
-        if !downsample || !clears_gate || !complete {
+        plan.stats.source_pixels = plan.stats.source_pixels.saturating_add(source_pixels);
+        plan.stats.target_pixels = plan.stats.target_pixels.saturating_add(target_pixels);
+        let clears_gate = u128::from(target_pixels) * 100
+            <= u128::from(source_pixels) * u128::from(100 - MIN_DOWNSAMPLE_PIXEL_REDUCTION_PERCENT);
+        if !downsample || !clears_gate || !complete || unproven.contains(&image) {
             continue;
         }
-        let target = if cow_image_resize_safe(document, image, true)? {
-            plan.stats.existing_jpeg_resize_candidates += 1;
+        let Some(object) = document.current_owned_object(image)? else {
+            continue;
+        };
+        let Some(dictionary) = object.as_dictionary() else {
+            continue;
+        };
+        let target = if resize_source_safe(document, dictionary, ImageResizeEncoding::Jpeg)? {
+            plan.stats.existing_jpeg_resize_candidates =
+                plan.stats.existing_jpeg_resize_candidates.saturating_add(1);
             Some(ImageResizeTarget::jpeg(target_width, target_height))
-        } else if cow_image_resize_safe(document, image, false)? {
-            plan.stats.flate_resize_candidates += 1;
+        } else if resize_source_safe(document, dictionary, ImageResizeEncoding::Flate)? {
+            plan.stats.flate_resize_candidates =
+                plan.stats.flate_resize_candidates.saturating_add(1);
             Some(ImageResizeTarget::flate(target_width, target_height))
         } else {
             None
@@ -476,4 +405,112 @@ pub fn plan_print_downsampling(
         }
     }
     Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EditDocument, ObjectHandle, ObjectId, test_support::ClassicPdfBuilder};
+
+    fn image_fixture(kind: &[u8], invalid_matrix: bool) -> Result<Vec<u8>> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources << /XObject << /Shared 5 0 R /Safe 6 0 R /Nested 15 0 R >> /Font << /F 8 0 R >> /Pattern << /P 10 0 R >> /ExtGState << /G 12 0 R >> >> >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [7 0 R] >>")?;
+        pdf.stream(4, b"", b"q /Shared Do /Safe Do /Nested Do Q BT /F 12 Tf (A) Tj ET /Pattern cs /P scn 0 0 5 5 re f /G gs 0 0 5 5 re f")?;
+        let image = b"/Type /XObject /Subtype /Image /Width 100 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode";
+        let bytes = crate::stream_codec::encode_flate(&[127; 10_000], crate::FlateLevel::SIZE)?;
+        pdf.stream(5, image, &bytes)?;
+        pdf.stream(6, image, &bytes)?;
+        pdf.object(
+            7,
+            b"<< /Type /Annot /Subtype /Stamp /Rect [0 0 100 100] /AP << /N 9 0 R >> >>",
+        )?;
+        pdf.object(8, b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /FirstChar 65 /LastChar 65 /Widths [1] /Encoding << /Differences [65 /A] >> /CharProcs << /A 11 0 R >> >>")?;
+        let paint = b"q 100 0 0 100 0 0 cm /Shared Do Q";
+        let empty = b"0 0 1 1 re f";
+        pdf.stream(
+            9,
+            b"/Type /XObject /Subtype /Form /BBox [0 0 1 1]",
+            if kind == b"appearance" {
+                paint.as_slice()
+            } else {
+                empty.as_slice()
+            },
+        )?;
+        pdf.stream(10, b"/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /XObject << /Shared 5 0 R /Other 6 0 R >> >>", if kind == b"pattern" { paint.as_slice() } else { empty.as_slice() })?;
+        pdf.stream(
+            11,
+            b"",
+            if kind == b"glyph" {
+                b"1 0 d0 /Shared Do".as_slice()
+            } else {
+                b"1 0 d0".as_slice()
+            },
+        )?;
+        pdf.object(
+            12,
+            b"<< /Type /ExtGState /SMask << /S /Alpha /G 13 0 R >> >>",
+        )?;
+        pdf.stream(13, b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Group << /S /Transparency >> /Resources << /XObject << /Inner 14 0 R >> >>", if kind == b"mask" { b"/Inner Do".as_slice() } else { empty.as_slice() })?;
+        pdf.stream(14, b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Shared 5 0 R >> >>", paint)?;
+        pdf.stream(15, if invalid_matrix { b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [1 0] /Resources << /XObject << /Shared 5 0 R >> >>".as_slice() } else { b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Shared 5 0 R >> >>".as_slice() }, empty)?;
+        pdf.finish(1)
+    }
+
+    #[test]
+    fn print_preserves_only_images_with_unbounded_implicit_placements() -> Result<()> {
+        for kind in [
+            b"appearance".as_slice(),
+            b"glyph",
+            b"pattern",
+            b"mask",
+            b"none",
+        ] {
+            let document = EditDocument::from_bytes(image_fixture(kind, false)?)?;
+            let pages = document.page_handles()?;
+            let plan = plan_print_downsampling(&document, &pages, 72)?;
+            assert!(plan.stats.explicit_geometry_complete, "{kind:?}");
+            let implicit = kind != b"none";
+            assert_eq!(plan.stats.geometry_complete, !implicit, "{kind:?}");
+            assert_eq!(
+                plan.stats.unproven_placement_images,
+                usize::from(implicit),
+                "{kind:?}"
+            );
+            let shared = ObjectHandle::Existing(ObjectId::new(5, 0));
+            let safe = ObjectHandle::Existing(ObjectId::new(6, 0));
+            assert_eq!(
+                plan.resize_targets.contains_key(&(pages[0], shared)),
+                !implicit,
+                "{kind:?}"
+            );
+            assert!(
+                plan.resize_targets.contains_key(&(pages[0], safe)),
+                "{kind:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_form_matrix_cannot_establish_a_print_bound() -> Result<()> {
+        let document = EditDocument::from_bytes(image_fixture(b"none", true)?)?;
+        let plan = plan_print_downsampling(&document, &document.page_handles()?, 72)?;
+        assert!(!plan.stats.explicit_geometry_complete);
+        assert!(plan.resize_targets.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_cannot_reduce_print_target_to_one_pixel() {
+        let placement = ImagePlacement {
+            width_px: 2000,
+            height_px: 3000,
+            max_width_points: f64::MAX,
+            max_height_points: 72.0,
+            uses: 1,
+        };
+        assert_eq!(placement.target_dimensions(600), (2000, 600));
+    }
 }

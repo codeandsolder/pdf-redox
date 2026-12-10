@@ -948,6 +948,10 @@ pub struct OptimizationReport {
     pub print_image_uses: usize,
     /// Whether print geometry complete.
     pub print_geometry_complete: bool,
+    /// Whether every explicit page and Form placement was verified.
+    pub print_explicit_geometry_complete: bool,
+    /// Images protected from resizing because of unbounded implicit placements.
+    pub print_unproven_placement_images: usize,
     /// Number of print downsample candidates.
     pub print_downsample_candidates: usize,
     /// Number of print existing JPEG resize candidates.

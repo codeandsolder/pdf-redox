@@ -69,7 +69,7 @@ impl OptimizationRunStats {
                 notes.push(format!(
                     "Print placement analysis failed ({error}); resolution-aware raster resizing was disabled for this document."
                 ));
-            } else if self.print_plan.stats.geometry_complete {
+            } else if self.print_plan.stats.explicit_geometry_complete {
                 let images_placed = self.print_plan.stats.images_placed;
                 let image_uses = self.print_plan.stats.image_uses;
                 let downsample_candidates = self.print_plan.stats.downsample_candidates;
@@ -82,6 +82,12 @@ impl OptimizationRunStats {
                 notes.push(format!(
                     "Print placement analysis found {images_placed} raster image object(s) across {image_uses} use(s); {downsample_candidates} exceed the {target_ppi} PPI target, {existing_jpeg_candidates} are conservative existing-JPEG candidates, {flate_candidates} are conservative Flate-encoded resize candidates, and {images_resized} were resized ({jpeg_images_resized} JPEG, {flate_images_resized} Flate-encoded)."
                 ));
+                if self.print_plan.stats.unproven_placement_images != 0 {
+                    notes.push(format!(
+                        "Preserved {} image object(s) whose implicit glyph, pattern, appearance or soft-mask placements lack a verified size bound.",
+                        self.print_plan.stats.unproven_placement_images
+                    ));
+                }
             } else {
                 notes.push(format!(
                     "Print placement analysis was incomplete after finding {} raster image object(s) across {} use(s); resolution-aware raster resizing was disabled for this document.",
@@ -819,6 +825,8 @@ impl OptimizationRunStats {
             print_images_placed: self.print_plan.stats.images_placed,
             print_image_uses: self.print_plan.stats.image_uses,
             print_geometry_complete: self.print_plan.stats.geometry_complete,
+            print_explicit_geometry_complete: self.print_plan.stats.explicit_geometry_complete,
+            print_unproven_placement_images: self.print_plan.stats.unproven_placement_images,
             print_downsample_candidates: self.print_plan.stats.downsample_candidates,
             print_existing_jpeg_resize_candidates: self
                 .print_plan

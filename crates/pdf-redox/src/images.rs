@@ -279,7 +279,7 @@ fn image_binding_counts(
     Ok(counts)
 }
 
-fn dimension(
+pub(crate) fn dimension(
     document: &EditDocument,
     dictionary: &OwnedDictionary,
     key: &[u8],
@@ -1365,12 +1365,16 @@ fn transcode_image(
     )
 }
 
-fn resize_source_safe(
+pub(crate) fn resize_source_safe(
     document: &EditDocument,
     dictionary: &OwnedDictionary,
     encoding: ImageResizeEncoding,
 ) -> Result<bool> {
-    if !bpc_is_8(document, dictionary)? {
+    if !bpc_is_8(document, dictionary)?
+        || resolved_bool(document, dictionary.get(b"ImageMask".as_slice()))?.unwrap_or(false)
+        || (resolved_non_null(document, dictionary.get(b"SMaskInData".as_slice()))?
+            && resolved_integer(document, dictionary.get(b"SMaskInData".as_slice()))? != Some(0))
+    {
         return Ok(false);
     }
     for key in [
