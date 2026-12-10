@@ -143,7 +143,7 @@ fn collect_page_tree_targets<'a>(
     Ok(())
 }
 
-fn preservation_page_tree_targets(
+pub fn preservation_page_tree_targets(
     document: &EditDocument,
 ) -> Result<(Vec<DirectObjectTarget>, Vec<DirectObjectTarget>)> {
     let catalog_handle = CowObjectHandle::Existing(document.source().catalog_id());

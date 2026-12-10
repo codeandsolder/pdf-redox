@@ -317,6 +317,30 @@ impl<'a> InlineFilterConfiguration<'a> {
         Self::from_lookup(|key| dictionary.get(key).map(CurrentValue::Owned))
     }
 
+    /// Inline image /F and /DP are filter abbreviations, not the
+    /// external-file stream keys of an indirect stream dictionary.
+    pub fn from_inline_image(dictionary: &hayro_syntax::object::Dict<'a>) -> Option<Self> {
+        fn entry<'a>(
+            dictionary: &hayro_syntax::object::Dict<'a>,
+            full: &[u8],
+            short: &[u8],
+        ) -> Option<Option<CurrentValue<'a>>> {
+            let full = dictionary.get_raw(full);
+            let short = dictionary.get_raw(short);
+            match (full, short) {
+                (Some(_), Some(_)) => None,
+                (full, short) => Some(
+                    full.or(short)
+                        .map(|value| CurrentValue::Source(value, None)),
+                ),
+            }
+        }
+        Some(Self {
+            filter: entry(dictionary, b"Filter", b"F")?,
+            parameters: entry(dictionary, b"DecodeParms", b"DP")?,
+        })
+    }
+
     pub const fn is_unfiltered(&self) -> bool {
         self.filter.is_none()
     }

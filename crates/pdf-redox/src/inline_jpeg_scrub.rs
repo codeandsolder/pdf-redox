@@ -2,7 +2,7 @@
 
 use crate::{
     EditDocument, ObjectHandle, OwnedDictionary, OwnedObject, Result, StreamData,
-    content::{page_content_if_present, replace_page_content},
+    content::decoded_content_value,
     content_stream::apply_replacements,
     direct_object::{
         DirectDictionaryView, DirectObjectTarget, DirectObjectVisitor, DirectPathStep,
@@ -79,20 +79,6 @@ fn header_filters(header: &[u8]) -> Option<Vec<Range<usize>>> {
     }
 }
 
-fn inline_filter_dictionary(
-    dictionary: &hayro_syntax::object::Dict<'_>,
-) -> Option<OwnedDictionary> {
-    let mut filters = OwnedDictionary::new();
-    for (name, value) in crate::source::owned_stream_dictionary(dictionary) {
-        if let Some(key) = filter_key(&name)
-            && filters.insert(key.to_vec(), value).is_some()
-        {
-            return None;
-        }
-    }
-    Some(filters)
-}
-
 fn rewrite_instruction(
     document: &EditDocument,
     content: &[u8],
@@ -131,17 +117,16 @@ fn rewrite_instruction(
     {
         return Ok(None);
     }
+    let Some(config) = InlineFilterConfiguration::from_inline_image(stream.dict()) else {
+        return Ok(None);
+    };
+    let Ok(Some(jpeg)) = config.dct_payload(document, Cow::Borrowed(raw)) else {
+        return Ok(None);
+    };
     let Some(header) = content.get(operator.end..start) else {
         return Ok(None);
     };
     let Some(filter_spans) = header_filters(header) else {
-        return Ok(None);
-    };
-    let Some(filters) = inline_filter_dictionary(stream.dict()) else {
-        return Ok(None);
-    };
-    let config = InlineFilterConfiguration::from_dictionary(&filters)?;
-    let Ok(Some(jpeg)) = config.dct_payload(document, Cow::Borrowed(raw)) else {
         return Ok(None);
     };
     let Some((clean, removed)) = strip_jpeg_metadata(jpeg.bytes.as_ref(), aggressive) else {
@@ -382,10 +367,38 @@ fn collect_appearances(
     Ok(())
 }
 
-fn content_stream_slots(document: &EditDocument) -> Result<StreamSlots> {
+fn annotation_targets(
+    document: &EditDocument,
+    pages: &[DirectObjectTarget],
+) -> Result<BTreeSet<DirectObjectTarget>> {
+    let mut annotations = BTreeSet::new();
+    for page in pages {
+        let Some((array, value)) = child(page, b"Annots").resolve(document)? else {
+            continue;
+        };
+        if let Some(items) = value.array_items() {
+            for (index, _) in items.enumerate() {
+                let mut target = array.clone();
+                target.path.push(DirectPathStep::ArrayIndex(index));
+                if let Some((target, value)) = target.resolve(document)?
+                    && value.is_dictionary()
+                {
+                    annotations.insert(target);
+                }
+            }
+        }
+    }
+    Ok(annotations)
+}
+
+fn content_stream_slots(
+    document: &EditDocument,
+    pages: &[DirectObjectTarget],
+) -> Result<StreamSlots> {
     let mut inventory = ContentInventory::default();
     walk_direct_output_objects(document, &mut inventory)?;
     let maps = inventory.maps.finish(document)?;
+    let annotations = annotation_targets(document, pages)?;
     let mut streams = StreamSlots::new();
     for owner in inventory.owners {
         if maps.contains(&owner) {
@@ -416,7 +429,11 @@ fn content_stream_slots(document: &EditDocument) -> Result<StreamSlots> {
                 &mut streams,
             )?;
         }
-        if value.dictionary_entry(b"AP").is_some() {
+        if value.dictionary_entry(b"AP").is_some()
+            && (annotations.contains(&owner)
+                || value.resolved_name_is(document, b"Type", b"Annot")?
+                || value.resolved_name_is(document, b"Subtype", b"Widget")?)
+        {
             collect_appearances(document, &owner, &mut streams)?;
         }
         if value.resolved_name_is(document, b"S", b"Alpha")?
@@ -448,17 +465,24 @@ pub fn scrub_inline_jpegs(
     aggressive: bool,
 ) -> Result<InlineJpegStats> {
     let mut stats = InlineJpegStats::default();
+    let (page_targets, _) = crate::preservation::preservation_page_tree_targets(document)?;
     let mut pages = Vec::new();
-    for page in document.page_handles()? {
-        let Ok(Some(content)) = page_content_if_present(document, page) else {
+    for page in &page_targets {
+        let Some(value) = page.current(document)? else {
+            continue;
+        };
+        let Some(contents) = value.dictionary_entry(b"Contents") else {
+            continue;
+        };
+        let Ok(content) = decoded_content_value(document, contents) else {
             continue;
         };
         if let Some((output, delta)) = scrub_content(document, &content, aggressive)? {
-            pages.push((page, output, delta));
+            pages.push((page.clone(), output, delta));
         }
     }
     let mut plans = Vec::new();
-    for (target, slots) in content_stream_slots(document)? {
+    for (target, slots) in content_stream_slots(document, &page_targets)? {
         let Some(value) = target.current(document)? else {
             continue;
         };
@@ -506,7 +530,14 @@ pub fn scrub_inline_jpegs(
         *value = OwnedObject::Reference(replacement);
     }
     for (page, output, delta) in pages {
-        replace_page_content(document, page, output)?;
+        let stream = ObjectHandle::New(document.add_object(OwnedObject::Stream {
+            dictionary: OwnedDictionary::new(),
+            data: StreamData::Owned(output.into()),
+        }));
+        let Some(dictionary) = page.dictionary_mut(document)? else {
+            return Err(crate::Error::Invalid("inline JPEG page disappeared".into()));
+        };
+        dictionary.insert(b"Contents".to_vec(), OwnedObject::Reference(stream));
         stats.add(delta);
     }
     Ok(stats)
@@ -526,15 +557,13 @@ mod tests {
     ];
     const CLEAN: &[u8] = &[0xff, 0xd8, 0xff, 0xda, 0, 2, 0x11, 0x22, 0xff, 0xd9];
 
+    fn inline_with_size(header: &[u8], jpeg: &[u8], size: u32) -> Vec<u8> {
+        let prefix = format!("q {size} 0 0 {size} 0 0 cm\nBI /W {size} /H {size} /BPC 8 /CS /RGB ");
+        [prefix.as_bytes(), header, b" ID\n", jpeg, b"\nEI\nQ\n"].concat()
+    }
+
     fn inline(header: &[u8], jpeg: &[u8]) -> Vec<u8> {
-        [
-            b"q 1 0 0 1 0 0 cm\nBI /W 1 /H 1 /BPC 8 /CS /RGB ".as_slice(),
-            header,
-            b" ID\n",
-            jpeg,
-            b"\nEI\nQ\n",
-        ]
-        .concat()
+        inline_with_size(header, jpeg, 1)
     }
 
     fn fixture(content: &[u8]) -> Result<EditDocument> {
@@ -543,7 +572,7 @@ mod tests {
         pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
         pdf.object(
             3,
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>",
         )?;
         pdf.stream(4, b"", content)?;
         EditDocument::from_bytes(pdf.finish(1)?)
@@ -610,9 +639,9 @@ mod tests {
                 let Some(Object::Stream(stream)) = instruction.operands().next() else {
                     return Err(Error::Invalid("inline image missing".into()));
                 };
-                let filters = inline_filter_dictionary(stream.dict())
+                let config = InlineFilterConfiguration::from_inline_image(stream.dict())
                     .ok_or_else(|| Error::Invalid("missing filters".into()))?;
-                let jpeg = InlineFilterConfiguration::from_dictionary(&filters)?
+                let jpeg = config
                     .dct_payload(&document, stream.raw_data())?
                     .ok_or_else(|| Error::Invalid("missing JPEG".into()))?;
                 assert!(jpeg.has_parameters());
@@ -622,6 +651,109 @@ mod tests {
             }
         }
         Err(Error::Invalid("inline image missing".into()))
+    }
+
+    #[test]
+    fn inline_scrub_covers_direct_page_and_split_content_array() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 5 0 R >>] /Count 1 >>")?;
+        pdf.stream(3, b"", b"q 1 0 0 1 0 0 cm")?;
+        let image = inline(b"/F /DCT", JPEG);
+        let begin = image
+            .windows(2)
+            .position(|bytes| bytes == b"BI")
+            .ok_or_else(|| Error::Invalid("missing fixture image".into()))?;
+        pdf.stream(4, b"", &image[begin..])?;
+        pdf.object(5, b"[3 0 R 4 0 R]")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        assert_eq!(scrub(&mut document)?.jpeg_metadata_bytes_removed, 8);
+        let rewritten = EditDocument::from_bytes(document.write_compact()?)?;
+        let (pages, _) = crate::preservation::preservation_page_tree_targets(&rewritten)?;
+        assert_eq!(pages.len(), 1);
+        let page = pages[0]
+            .current(&rewritten)?
+            .ok_or_else(|| Error::Invalid("direct page missing".into()))?;
+        let contents = page
+            .dictionary_entry(b"Contents")
+            .ok_or_else(|| Error::Invalid("direct page contents missing".into()))?;
+        let actual = decoded_content_value(&rewritten, contents)?;
+        assert_eq!(actual.as_slice(), inline(b"/F /DCT", CLEAN));
+        Ok(())
+    }
+
+    #[test]
+    fn progressive_inline_metadata_is_removed_before_duplicate_externalization() -> Result<()> {
+        use libjpeg_turbo_rs::{
+            Encoder, PixelFormat,
+            decode::boundary::{MarkerBoundary, find_first_sos, scan_next_boundary},
+            decompress,
+        };
+        // A sufficiently large genuine JPEG to exercise the optimizer's
+        // normal duplicate-image externalization threshold.
+        let mut state = 0x1234_5678_u32;
+        let pixels: Vec<u8> = (0..64 * 64 * 3)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state.to_le_bytes()[0]
+            })
+            .collect();
+        let jpeg = Encoder::new(&pixels, 64, 64, PixelFormat::Rgb)
+            .progressive(true)
+            .encode()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        assert!(jpeg.len() > 1024);
+        let first =
+            find_first_sos(&jpeg).ok_or_else(|| Error::Invalid("missing first scan".into()))?;
+        let MarkerBoundary::Sos(second) = scan_next_boundary(&jpeg, first) else {
+            return Err(Error::Invalid("missing second scan".into()));
+        };
+        let second = jpeg[first..second]
+            .windows(2)
+            .rposition(|window| window == [0xff, 0xda])
+            .map(|index| first + index)
+            .ok_or_else(|| Error::Invalid("missing scan boundary".into()))?;
+        let private = b"\xff\xfe\x00\x08secret";
+        let with_metadata = [&jpeg[..second], private, &jpeg[second..]].concat();
+        let image = inline_with_size(b"/F /DCT", &with_metadata, 64);
+        let mut document = fixture(&image)?;
+        let before =
+            decompress(&with_metadata).map_err(|error| Error::Invalid(error.to_string()))?;
+        assert_eq!(
+            scrub(&mut document)?.jpeg_metadata_bytes_removed,
+            private.len()
+        );
+        let content = crate::content::page_content(&document, document.page_handles()?[0])?;
+        assert_eq!(content.as_slice(), inline_with_size(b"/F /DCT", &jpeg, 64));
+
+        let mut cfg = crate::Config::optimize_only();
+        cfg.privacy.strip_jpeg_metadata = true;
+        let duplicated = fixture(&[image.as_slice(), &image].concat())?.write_compact()?;
+        let (output, report) = crate::optimize_pdf(&duplicated, &cfg)?;
+        assert_eq!(report.jpeg_metadata_bytes_removed, private.len() * 2);
+        assert_eq!(report.inline_image_occurrences_externalized, 2);
+        let document = EditDocument::from_bytes(output)?;
+        let mut found = 0;
+        for handle in document.reachable_streams_with_subtype(b"Image")? {
+            let Some(stream) = document.current_value(handle)? else {
+                continue;
+            };
+            let config = InlineFilterConfiguration::from_stream(&stream)?;
+            let Some(jpeg) =
+                config.dct_payload(&document, stream.stream_bytes(document.source())?)?
+            else {
+                continue;
+            };
+            assert!(strip_jpeg_metadata(jpeg.bytes.as_ref(), false).is_none());
+            let after = decompress(jpeg.bytes.as_ref())
+                .map_err(|error| Error::Invalid(error.to_string()))?;
+            assert_eq!(before.data, after.data);
+            found += 1;
+        }
+        assert_eq!(found, 1);
+        Ok(())
     }
 
     #[test]
@@ -662,7 +794,8 @@ mod tests {
             .ok_or_else(|| Error::Invalid("private stream missing".into()))?;
         assert_eq!(document.content_snapshot(&original)?.as_slice(), content);
         let mut rewritten = EditDocument::from_bytes(document.write_compact()?)?;
-        for (target, _) in content_stream_slots(&rewritten)? {
+        let (pages, _) = crate::preservation::preservation_page_tree_targets(&rewritten)?;
+        for (target, _) in content_stream_slots(&rewritten, &pages)? {
             let stream = target
                 .current(&rewritten)?
                 .ok_or_else(|| Error::Invalid("content stream missing".into()))?;
