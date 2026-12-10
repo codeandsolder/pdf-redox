@@ -9,17 +9,6 @@ use std::{borrow::Cow, collections::HashSet};
 
 const EXTERNAL_STREAM_KEYS: [&[u8]; 3] = [b"F", b"FFilter", b"FDecodeParms"];
 
-/// Whether the stream dictionary declares payload from an external file.
-///
-/// `/F` supplies an external file specification and `/FFilter` plus
-/// `/FDecodeParms` describe its independent filter chain. The inline bytes
-/// cannot be treated as the authoritative decoded stream in this case.
-pub fn has_external_file_stream_entries(dictionary: &OwnedDictionary) -> bool {
-    EXTERNAL_STREAM_KEYS
-        .iter()
-        .any(|key| dictionary.contains_key(*key))
-}
-
 /// Canonical PDF filter names, including the inline-image abbreviations.
 pub fn canonical_filter_name(name: &[u8]) -> Option<&'static [u8]> {
     Some(match name {
@@ -64,6 +53,154 @@ impl FilterStage<'_> {
         }
         output.extend_from_slice(b" >>");
         Ok(output)
+    }
+}
+
+/// Decode a complete RFC 1950 stream, including its checksum. Hayro's
+/// renderer deliberately recovers truncated/raw DEFLATE and partial output;
+/// that is useful for display but not evidence for a lossless rewrite.
+fn inflate_verified(encoded: &[u8]) -> Result<Vec<u8>> {
+    use zlib_rs::{Inflate, InflateFlush, Status};
+    let limit = hayro_syntax::Limits::DEFAULT.max_decoded_stream_size;
+    let mut decoder = Inflate::new(true, 15);
+    let mut decoded = Vec::new();
+    let mut chunk = vec![0_u8; 32 * 1024];
+    let mut consumed = 0;
+    loop {
+        let before_out = decoder.total_out();
+        let status = decoder
+            .decompress(&encoded[consumed..], &mut chunk, InflateFlush::NoFlush)
+            .map_err(|error| Error::Invalid(format!("invalid zlib stream: {error:?}")))?;
+        let next = usize::try_from(decoder.total_in())
+            .map_err(|_| Error::Invalid("zlib input count overflow".into()))?;
+        let produced = usize::try_from(decoder.total_out() - before_out)
+            .map_err(|_| Error::Invalid("zlib output count overflow".into()))?;
+        let total = decoded
+            .len()
+            .checked_add(produced)
+            .ok_or_else(|| Error::Invalid("zlib output size overflow".into()))?;
+        if !limit.permits(total) {
+            return Err(Error::Invalid(
+                "zlib stream exceeds decoder byte limit".into(),
+            ));
+        }
+        decoded.extend_from_slice(&chunk[..produced]);
+        if status == Status::StreamEnd {
+            if next != encoded.len() {
+                return Err(Error::Invalid("trailing bytes after zlib stream".into()));
+            }
+            return Ok(decoded);
+        }
+        if consumed == next && produced == 0 {
+            return Err(Error::Invalid("incomplete zlib stream".into()));
+        }
+        consumed = next;
+    }
+}
+
+/// Parse an optional integral predictor setting using the same PDF null
+/// semantics as the filter resolver. Invalid values are not defaulted.
+fn predictor_parameter(
+    document: &EditDocument,
+    parameters: Option<&CurrentValue<'_>>,
+    key: &[u8],
+    default: usize,
+) -> Result<usize> {
+    let value = parameters
+        .and_then(|params| params.dictionary_entry(key))
+        .map(|value| resolve_filter_reference(document, value))
+        .transpose()?
+        .flatten();
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(default);
+    };
+    if let Some(crate::source::NumericValue::Integer(value)) = value.number()
+        && let Ok(value) = usize::try_from(value)
+    {
+        return Ok(value);
+    }
+    Err(Error::Invalid("invalid Flate predictor parameter".into()))
+}
+
+/// Check the shape of the complete predictor input before passing it to the
+/// shared renderer implementation. A partial row or invalid PNG filter tag
+/// is recoverable for display, but not a proven lossless transformation.
+fn validate_predictor_rows(
+    document: &EditDocument,
+    parameters: Option<&CurrentValue<'_>>,
+    predictor: usize,
+    decoded: &[u8],
+) -> Result<()> {
+    let colors = predictor_parameter(document, parameters, b"Colors", 1)?;
+    let columns = predictor_parameter(document, parameters, b"Columns", 1)?;
+    let bpc = predictor_parameter(document, parameters, b"BitsPerComponent", 8)?;
+    if colors == 0 || columns == 0 || !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
+        return Err(Error::Invalid("invalid Flate predictor dimensions".into()));
+    }
+    let row_len = colors
+        .checked_mul(bpc)
+        .and_then(|bits| bits.checked_mul(columns))
+        .map(|bits| bits.div_ceil(8))
+        .ok_or_else(|| Error::Invalid("Flate predictor row size overflow".into()))?;
+    if predictor == 2 {
+        if decoded.len().is_multiple_of(row_len) {
+            return Ok(());
+        }
+    } else {
+        let row_len = row_len
+            .checked_add(1)
+            .ok_or_else(|| Error::Invalid("PNG predictor row size overflow".into()))?;
+        if decoded.len().is_multiple_of(row_len)
+            && decoded.chunks_exact(row_len).all(|row| row[0] <= 4)
+        {
+            return Ok(());
+        }
+    }
+    Err(Error::Invalid(
+        "incomplete or invalid Flate predictor rows".into(),
+    ))
+}
+
+impl FilterStage<'_> {
+    /// Verify the Flate member independently of the tolerant rendering
+    /// decoder. For non-default predictors, use Hayro's existing predictor
+    /// implementation after framing verification rather than duplicate it.
+    fn decode_verified(
+        &self,
+        document: &EditDocument,
+        encoded: &[u8],
+        image: Option<&hayro_syntax::object::stream::ImageDecodeParams>,
+    ) -> Result<Vec<u8>> {
+        let dictionary = self.serialize(document)?;
+        if self.name == b"FlateDecode" {
+            let decoded = inflate_verified(encoded)?;
+            let predictor =
+                predictor_parameter(document, self.parameters.as_ref(), b"Predictor", 1)?;
+            match predictor {
+                1 => return Ok(decoded),
+                2 | 10..=15 => validate_predictor_rows(
+                    document,
+                    self.parameters.as_ref(),
+                    predictor,
+                    &decoded,
+                )?,
+                _ => return Err(Error::Invalid("invalid Flate predictor".into())),
+            }
+            // Avoid retaining the first decoded allocation while Hayro
+            // applies the predictor to the independently verified payload.
+            drop(decoded);
+        }
+        let decoded = if let Some(params) = image {
+            hayro_syntax::object::stream::decode_standalone_image_stream(
+                &dictionary,
+                encoded,
+                params,
+            )
+        } else {
+            hayro_syntax::object::stream::decode_standalone_stream(&dictionary, encoded)
+        };
+        decoded
+            .map_err(|error| Error::Invalid(format!("failed to decode stream filter: {error:?}")))
     }
 }
 
@@ -156,6 +293,20 @@ impl<'a> FilterPipeline<'a> {
             .map_err(|error| Error::Invalid(format!("failed to decode stream filters: {error:?}")))
     }
 
+    /// Decode rewrite inputs with complete Flate framing verification.
+    /// Other codecs retain Hayro's existing decoding semantics.
+    pub fn decode_with_verified_flate<'b>(
+        self,
+        document: &EditDocument,
+        mut bytes: Cow<'b, [u8]>,
+        image: Option<&hayro_syntax::object::stream::ImageDecodeParams>,
+    ) -> Result<Cow<'b, [u8]>> {
+        for stage in self.stages {
+            bytes = Cow::Owned(stage.decode_verified(document, bytes.as_ref(), image)?);
+        }
+        Ok(bytes)
+    }
+
     pub fn contains_dct(&self) -> bool {
         self.stages.iter().any(|stage| stage.name == b"DCTDecode")
     }
@@ -184,10 +335,7 @@ impl<'a> FilterPipeline<'a> {
         }
         let wrapped = !self.stages.is_empty();
         for stage in self.stages {
-            let dictionary = stage.serialize(document)?;
-            let Ok(decoded) =
-                hayro_syntax::object::stream::decode_standalone_stream(&dictionary, bytes.as_ref())
-            else {
+            let Ok(decoded) = stage.decode_verified(document, bytes.as_ref(), None) else {
                 return Ok(None);
             };
             bytes = Cow::Owned(decoded);
@@ -552,14 +700,6 @@ impl<'a> InlineFilterConfiguration<'a> {
             .all(|value| !value.contains_indirect_reference())
     }
 
-    fn serialize(self, document: &'a EditDocument) -> Result<Option<Vec<u8>>> {
-        self.pipeline(document)?
-            .ok_or_else(|| {
-                Error::Invalid("invalid or unsupported stream filter pipeline".to_owned())
-            })?
-            .serialize(document)
-    }
-
     pub fn decode(self, document: &EditDocument, encoded: Cow<'_, [u8]>) -> Result<Vec<u8>> {
         Ok(self
             .pipeline(document)?
@@ -577,7 +717,11 @@ pub fn decode_stream(
     dictionary: &OwnedDictionary,
     encoded: &[u8],
 ) -> Result<Vec<u8>> {
-    InlineFilterConfiguration::from_dictionary(dictionary)?.decode(document, Cow::Borrowed(encoded))
+    Ok(InlineFilterConfiguration::from_dictionary(dictionary)?
+        .pipeline(document)?
+        .ok_or_else(|| Error::Invalid("invalid or unsupported stream filter pipeline".into()))?
+        .decode_with_verified_flate(document, Cow::Borrowed(encoded), None)?
+        .into_owned())
 }
 
 /// Decode image-stream bytes with the image metadata required by DCT/JPX/etc.
@@ -590,11 +734,6 @@ pub fn decode_image_stream(
     bits_per_component: u8,
     components: u8,
 ) -> Result<Vec<u8>> {
-    let Some(filter_dictionary) =
-        InlineFilterConfiguration::from_dictionary(dictionary)?.serialize(document)?
-    else {
-        return Ok(encoded.to_vec());
-    };
     let params = hayro_syntax::object::stream::ImageDecodeParams {
         is_indexed: false,
         bpc: Some(bits_per_component),
@@ -603,12 +742,11 @@ pub fn decode_image_stream(
         width,
         height,
     };
-    hayro_syntax::object::stream::decode_standalone_image_stream(
-        &filter_dictionary,
-        encoded,
-        &params,
-    )
-    .map_err(|error| Error::Invalid(format!("failed to decode image stream filters: {error:?}")))
+    Ok(InlineFilterConfiguration::from_dictionary(dictionary)?
+        .pipeline(document)?
+        .ok_or_else(|| Error::Invalid("invalid or unsupported image filter pipeline".into()))?
+        .decode_with_verified_flate(document, Cow::Borrowed(encoded), Some(&params))?
+        .into_owned())
 }
 
 fn flate_config(level: crate::FlateLevel) -> zlib_rs::DeflateConfig {
@@ -1022,6 +1160,78 @@ mod tests {
         }
         let unknown = OwnedDictionary::from([(b"Filter".to_vec(), name(b"UnknownFilter"))]);
         assert!(decode_stream(&document, &unknown, b"not decoded").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verified_flate_rejects_recovered_or_unconsumed_payloads() -> Result<()> {
+        let input = b"BT (complete stream) Tj ET\n".repeat(8192);
+        let encoded = encode_flate(&input, crate::FlateLevel::SIZE)?;
+        assert_eq!(inflate_verified(&encoded)?, input);
+        assert!(inflate_verified(&encoded[..encoded.len() - 1]).is_err());
+        assert!(inflate_verified(&encoded[2..encoded.len() - 4]).is_err());
+        let mut bad_checksum = encoded.clone();
+        let last = bad_checksum.len() - 1;
+        bad_checksum[last] ^= 1;
+        assert!(inflate_verified(&bad_checksum).is_err());
+        let mut trailing = encoded;
+        trailing.extend_from_slice(b"trailing data");
+        assert!(inflate_verified(&trailing).is_err());
+        assert!(inflate_verified(b"").is_err());
+        assert!(inflate_verified(&encode_flate(b"", crate::FlateLevel::SIZE)?)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn verified_flate_requires_complete_predictor_rows() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        )?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let mut dictionary = OwnedDictionary::from([
+            (
+                b"Filter".to_vec(),
+                OwnedObject::Name(b"FlateDecode".to_vec()),
+            ),
+            (
+                b"DecodeParms".to_vec(),
+                OwnedObject::Dictionary(OwnedDictionary::from([
+                    (b"Predictor".to_vec(), OwnedObject::Integer(12)),
+                    (b"Columns".to_vec(), OwnedObject::Integer(3)),
+                ])),
+            ),
+        ]);
+        let valid = encode_flate(&[2, 10, 20, 30, 2, 5, 6, 7], crate::FlateLevel::SIZE)?;
+        assert_eq!(
+            decode_stream(&document, &dictionary, &valid)?,
+            [10, 20, 30, 15, 26, 37]
+        );
+        for raw in [
+            &[2, 10, 20][..],
+            &[5, 10, 20, 30][..],
+            &[2, 10, 20, 30, 2][..],
+        ] {
+            let encoded = encode_flate(raw, crate::FlateLevel::SIZE)?;
+            assert!(decode_stream(&document, &dictionary, &encoded).is_err());
+            assert!(decode_image_stream(&document, &dictionary, &encoded, 3, 1, 8, 1).is_err());
+        }
+        let params = dictionary
+            .get_mut(b"DecodeParms".as_slice())
+            .and_then(OwnedObject::as_dictionary_mut)
+            .ok_or_else(|| Error::Invalid("fixture predictor dictionary missing".into()))?;
+        params.insert(b"Predictor".to_vec(), OwnedObject::Integer(2));
+        let valid = encode_flate(&[10, 10, 10, 15, 11, 11], crate::FlateLevel::SIZE)?;
+        assert_eq!(
+            decode_stream(&document, &dictionary, &valid)?,
+            [10, 20, 30, 15, 26, 37]
+        );
+        let partial = encode_flate(&[1, 2, 3, 4], crate::FlateLevel::SIZE)?;
+        assert!(decode_stream(&document, &dictionary, &partial).is_err());
         Ok(())
     }
 

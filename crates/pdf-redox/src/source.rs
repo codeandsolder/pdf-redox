@@ -1355,6 +1355,16 @@ impl EditDocument {
         configuration.decode(self, stream.stream_bytes(self.source())?)
     }
 
+    /// Decode a stream used as lossless rewrite evidence, checking Flate
+    /// framing and predictor rows rather than accepting recovered output.
+    pub(crate) fn verified_flate_stream_value(&self, stream: &CurrentValue<'_>) -> Result<Vec<u8>> {
+        Ok(InlineFilterConfiguration::from_stream(stream)?
+            .pipeline(self)?
+            .ok_or_else(|| Error::Invalid("invalid or unsupported stream filter pipeline".into()))?
+            .decode_with_verified_flate(self, stream.stream_bytes(self.source())?, None)?
+            .into_owned())
+    }
+
     /// Decode a current indirect stream through the standalone filter-codec bridge.
     pub(crate) fn decoded_stream_data(&self, handle: ObjectHandle) -> Result<Vec<u8>> {
         let Some(stream) = self.current_value(handle)? else {

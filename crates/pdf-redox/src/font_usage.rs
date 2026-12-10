@@ -81,7 +81,7 @@ fn cid_to_gid_mapping(
     if value.is_name(b"Identity") {
         return Ok(Some(CidToGidMapping::Identity));
     }
-    let Ok(decoded) = document.decoded_stream_value(&value) else {
+    let Ok(decoded) = document.verified_flate_stream_value(&value) else {
         return Ok(None);
     };
     let (pairs, remainder) = decoded.as_chunks::<2>();

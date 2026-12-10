@@ -500,7 +500,7 @@ fn optimize_flate_streams_bounded(
             continue;
         }
         let Ok(decoded) = pipeline
-            .decode(document, raw)
+            .decode_with_verified_flate(document, raw, None)
             .map(std::borrow::Cow::into_owned)
         else {
             continue;
@@ -1120,6 +1120,49 @@ mod tests {
                 assert_eq!(document.current_owned_object(handle)?, before);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn recompression_does_not_replace_recovered_zlib_payloads() -> crate::Result<()> {
+        let decoded = vec![b'Q'; 64 * 1024];
+        let mut source = vec![0_u8; zlib_rs::compress_bound(decoded.len())];
+        let (encoded, code) =
+            zlib_rs::compress_slice(&mut source, &decoded, zlib_rs::DeflateConfig::new(0));
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        let length = encoded.len();
+        source.truncate(length);
+        let mut checksum = source.clone();
+        checksum[length - 1] ^= 1;
+        let mut trailing = source.clone();
+        trailing.extend_from_slice(b"opaque trailer");
+        let batcher = FlateBatchEncoder::new(std::num::NonZeroUsize::MIN)?;
+        for malformed in [
+            &source[..length - 4],
+            checksum.as_slice(),
+            trailing.as_slice(),
+        ] {
+            let (mut document, handle) = external_stream_fixture(&[], true, malformed)?;
+            let before = document.current_owned_object(handle)?;
+            let stats = optimize_flate_streams_with_cache(
+                &mut document,
+                crate::FlateLevel::SIZE,
+                &mut FlateReuseCache::default(),
+                &batcher,
+            )?;
+            assert_eq!(stats.streams_selected, 0);
+            assert_eq!(document.current_owned_object(handle)?, before);
+        }
+        // The equivalent complete stream is still an eligible optimization.
+        let (mut document, handle) = external_stream_fixture(&[], true, &source)?;
+        let stats = optimize_flate_streams_with_cache(
+            &mut document,
+            crate::FlateLevel::SIZE,
+            &mut FlateReuseCache::default(),
+            &batcher,
+        )?;
+        assert_eq!(stats.streams_selected, 1);
+        assert_eq!(document.decoded_stream_data(handle)?, decoded);
         Ok(())
     }
 

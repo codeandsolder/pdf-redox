@@ -199,7 +199,7 @@ pub fn visit_compression_sample_candidates(
         let encoded = stream.stream_bytes(document.source())?;
         let encoded_bytes = encoded.len();
         let Ok(decoded) = pipeline
-            .decode(&document, encoded)
+            .decode_with_verified_flate(&document, encoded, None)
             .map(std::borrow::Cow::into_owned)
         else {
             stats.decode_failures += 1;
