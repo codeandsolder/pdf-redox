@@ -142,9 +142,7 @@ fn cached_resource_dictionary<'a>(
     value: Option<&'a OwnedObject>,
 ) -> Result<Option<&'a OwnedDictionary>> {
     match value {
-        Some(OwnedObject::Dictionary(dictionary) | OwnedObject::Stream { dictionary, .. }) => {
-            Ok(Some(dictionary))
-        }
+        Some(OwnedObject::Dictionary(dictionary)) => Ok(Some(dictionary)),
         Some(OwnedObject::Reference(handle)) => {
             if !cache.contains_key(handle) {
                 cache.insert(*handle, resolved_dictionary(document, value)?);

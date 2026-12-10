@@ -524,9 +524,9 @@ pub fn repeated_page_objects_prefix_possible(
         let Some(content) = verified_page_content(document, page)? else {
             continue;
         };
-        let xobjects = page_xobject_bindings(document, page)?.handles;
-        let mut scanner = PageScanner::new(page_index, &xobjects);
-        if scanner.scan(&content).is_ok() {
+        let bindings = page_xobject_bindings(document, page)?;
+        let mut scanner = PageScanner::new(page_index, &bindings.handles);
+        if bindings.complete && scanner.scan(&content).is_ok() {
             candidates.extend(scanner.candidates);
         }
     }
@@ -550,9 +550,9 @@ pub fn remove_repeated_page_objects(
             contents.push(std::sync::Arc::default());
             continue;
         };
-        let xobjects = page_xobject_bindings(document, page)?.handles;
-        let mut scanner = PageScanner::new(page_index, &xobjects);
-        if scanner.scan(&content).is_ok() {
+        let bindings = page_xobject_bindings(document, page)?;
+        let mut scanner = PageScanner::new(page_index, &bindings.handles);
+        if bindings.complete && scanner.scan(&content).is_ok() {
             candidates.extend(scanner.candidates);
         }
         contents.push(content);
@@ -569,9 +569,9 @@ pub fn remove_repeated_page_objects(
             contents.push(std::sync::Arc::default());
             continue;
         };
-        let xobjects = page_xobject_bindings(document, page)?.handles;
-        let mut scanner = PageScanner::new(page_index, &xobjects);
-        if scanner.scan(&content).is_ok() {
+        let bindings = page_xobject_bindings(document, page)?;
+        let mut scanner = PageScanner::new(page_index, &bindings.handles);
+        if bindings.complete && scanner.scan(&content).is_ok() {
             candidates.extend(scanner.candidates);
         }
         contents.push(content);

@@ -18,6 +18,44 @@ pub fn visit_instructions(
     Ok(!iter.is_at_end())
 }
 
+/// A byte-exact replacement in a verified content snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentEdit {
+    pub start: usize,
+    pub end: usize,
+    pub replacement: &'static [u8],
+}
+
+impl ContentEdit {
+    pub const fn remove(start: usize, end: usize) -> Self {
+        Self {
+            start,
+            end,
+            replacement: b" ",
+        }
+    }
+}
+
+/// Apply disjoint edits against their original snapshot, never clamping an
+/// invalid range or silently dropping an overlapping replacement.
+pub fn apply_content_edits(input: &[u8], mut edits: Vec<ContentEdit>) -> Result<Vec<u8>> {
+    edits.sort_unstable_by_key(|edit| (edit.start, edit.end));
+    let mut output = Vec::with_capacity(input.len());
+    let mut cursor = 0;
+    for edit in edits {
+        if edit.start < cursor || edit.end < edit.start || edit.end > input.len() {
+            return Err(crate::Error::Invalid(
+                "invalid or overlapping content edit".into(),
+            ));
+        }
+        output.extend_from_slice(&input[cursor..edit.start]);
+        output.extend_from_slice(edit.replacement);
+        cursor = edit.end;
+    }
+    output.extend_from_slice(&input[cursor..]);
+    Ok(output)
+}
+
 /// An operator/name token ends before PDF whitespace or a delimiter.
 pub const fn token_boundary(byte: u8) -> bool {
     matches!(

@@ -10,11 +10,11 @@ use crate::{
     content::{
         form_resources, page_box_numbers_matching, page_resources, page_user_unit, resolved_bool,
         resolved_dictionary, resolved_integer, resolved_name, resolved_non_null, resolved_number,
-        verified_form_content, verified_page_content, xobject_handles,
+        verified_form_content, verified_page_content,
     },
     content_stream::{
-        InstructionOperand, instruction_operands_into, normalize_content_stream, operand_numbers,
-        resource_type_for_operator,
+        ContentEdit, InstructionOperand, apply_content_edits, instruction_operands_into,
+        normalize_content_stream, operand_numbers, resource_type_for_operator,
     },
     cos_fingerprint::exact_projected_dictionary_fingerprint,
     hidden_text::{HiddenTextSharedContext, PhysicalHiddenTextScanner, hidden_text_shared_context},
@@ -1252,14 +1252,17 @@ fn new_raster_scanner(
     document: &EditDocument,
     resources: &OwnedDictionary,
 ) -> Result<RasterScanner> {
-    let xobjects = xobject_handles(document, resources)?;
+    let bindings = crate::content::owned_resource_xobject_bindings(document, resources)?;
+    let xobjects = bindings.handles;
     let mut image_names = HashSet::new();
     for (name, handle) in &xobjects {
         if document.stream_subtype_is(*handle, b"Image")? {
             image_names.insert(name.clone());
         }
     }
-    Ok(RasterScanner::new(xobjects, image_names))
+    let mut scanner = RasterScanner::new(xobjects, image_names);
+    scanner.complete = bindings.complete;
+    Ok(scanner)
 }
 
 fn scan_target(
@@ -1278,14 +1281,14 @@ fn scan_target(
 struct TargetScanResult {
     scanner: RasterScanner,
     vector_analysis: Option<ProcessingVectorAnalysis>,
-    hidden_ranges: Option<Vec<(usize, usize)>>,
+    hidden_ranges: Option<Vec<ContentEdit>>,
 }
 
 struct ScannedTarget {
     resources: OwnedDictionary,
     content: std::sync::Arc<Vec<u8>>,
     scanner: RasterScanner,
-    hidden_ranges: Option<Vec<(usize, usize)>>,
+    hidden_ranges: Option<Vec<ContentEdit>>,
 }
 
 enum TargetLoadResult {
@@ -1396,7 +1399,7 @@ impl TargetScanContext<'_> {
                 if scanner.scan_with_hidden(content, &mut hidden)? {
                     return Ok(None);
                 }
-                Some(hidden.finish())
+                Some(hidden.finish(content)?)
             } else {
                 let stopped_on_container_eof = scanner.scan(content)?;
                 if stopped_on_container_eof {
@@ -1428,7 +1431,7 @@ impl TargetScanContext<'_> {
             if incomplete {
                 return Ok(None);
             }
-            Some(hidden.finish())
+            Some(hidden.finish(content)?)
         } else {
             let stopped_on_container_eof = scanner.scan(content)?;
             if stopped_on_container_eof {
@@ -2645,6 +2648,46 @@ fn image_fully_transparent(image: &SampleImage) -> bool {
         .alpha
         .as_ref()
         .is_some_and(|alpha| alpha.data.iter().all(|&sample| sample == 0))
+}
+
+/// Complete sample evidence for an ordinary, unmasked image paint.
+/// The same decoder and sample-layout checks used for reconstruction apply
+/// to opacity claims; a recovered or malformed image is not opaque evidence.
+pub fn verified_opaque_image(document: &EditDocument, handle: ObjectHandle) -> Result<bool> {
+    let Some(value) = document.current_value(handle)? else {
+        return Ok(false);
+    };
+    if !value.is_stream() || !value.resolved_name_is(document, b"Subtype", b"Image")? {
+        return Ok(false);
+    }
+    for key in [
+        b"Mask".as_slice(),
+        b"SMask",
+        b"SMaskInData",
+        b"OC",
+        b"Alternates",
+        b"OPI",
+        b"Matte",
+    ] {
+        if value.dictionary_entry(key).is_some() {
+            return Ok(false);
+        }
+    }
+    for key in [b"ImageMask".as_slice(), b"IM"] {
+        if let Some(flag) = value.dictionary_entry(key)
+            && document
+                .resolve_current_value(flag)?
+                .and_then(|value| value.boolean())
+                != Some(false)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(
+        crate::content::content_evidence(image_info(document, handle, false))?
+            .flatten()
+            .is_some_and(|image| image_fully_opaque(&image)),
+    )
 }
 
 fn image_fully_opaque(image: &SampleImage) -> bool {
@@ -6308,7 +6351,7 @@ struct RasterNoPlanTarget<'a> {
     resources: OwnedDictionary,
     content: std::sync::Arc<Vec<u8>>,
     pruned_draws: HashSet<usize>,
-    shared_hidden_ranges: Option<Vec<(usize, usize)>>,
+    shared_hidden_ranges: Option<Vec<ContentEdit>>,
 }
 
 impl RasterNoPlanTarget<'_> {
@@ -6330,7 +6373,7 @@ impl RasterNoPlanTarget<'_> {
             .iter()
             .map(|&index| {
                 let draw = &scanner.draws[index];
-                (draw.range_start, draw.range_end)
+                ContentEdit::remove(draw.range_start, draw.range_end)
             })
             .collect::<Vec<_>>();
         // The inventory counts all operators observed in the original scan,
@@ -6350,7 +6393,7 @@ impl RasterNoPlanTarget<'_> {
         if !removal_ranges.is_empty() {
             page_state.invalidate_vector(target);
             stats.invalidate_page_vector_scan(target);
-            let rewritten = remove_content_ranges(&content, removal_ranges)?;
+            let rewritten = apply_content_edits(&content, removal_ranges)?;
             install_target(document, target, resources, rewritten.into())?;
         }
         Ok(())
@@ -8055,7 +8098,7 @@ mod tests {
             resources,
             content,
             pruned_draws: HashSet::from([0]),
-            shared_hidden_ranges: Some(vec![(start, end)]),
+            shared_hidden_ranges: Some(vec![ContentEdit::remove(start, end)]),
         }
         .finish(&mut document, &mut page_state, &mut stats)?;
 

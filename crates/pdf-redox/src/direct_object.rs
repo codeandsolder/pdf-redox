@@ -88,22 +88,19 @@ impl DirectObjectTarget {
     /// Follow an indirect reference chain, retaining the actual editable
     /// location of the final value rather than the location of its alias.
     pub fn resolve(mut self, document: &EditDocument) -> Result<Option<(Self, CurrentValue<'_>)>> {
-        let Some(mut value) = self.current(document)? else {
+        let Some(value) = self.current(document)? else {
             return Ok(None);
         };
-        let mut seen = BTreeSet::new();
-        while let Some(handle) = value.reference() {
-            if !seen.insert(handle) {
-                return Ok(None);
-            }
-            let Some(next) = document.current_value(handle)? else {
+        if let Some(handle) = value.reference() {
+            let Some((handle, value)) = document.resolve_current_handle(handle)? else {
                 return Ok(None);
             };
             self.root = handle;
             self.path.clear();
-            value = next;
+            Ok(Some((self, value)))
+        } else {
+            Ok(Some((self, value)))
         }
-        Ok(Some((self, value)))
     }
 
     pub fn dictionary<'a>(&self, document: &'a EditDocument) -> Result<Option<CurrentValue<'a>>> {

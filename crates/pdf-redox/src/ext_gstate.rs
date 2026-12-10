@@ -10,24 +10,41 @@ const STENCIL_RASTER_SUPPORTED_KEYS: &[&[u8]] = &[
     b"Type", b"CA", b"ca", b"BM", b"SMask", b"OP", b"op", b"OPM", b"AIS", b"SA",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaintAlpha {
+    Zero,
+    Opaque,
+    Other,
+}
+
+impl PaintAlpha {
+    pub const fn is_opaque(self) -> bool {
+        matches!(self, Self::Opaque)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExtGStateSemantics {
     pub stencil_raster_supported: bool,
-    pub stroke_alpha_opaque: Option<bool>,
-    pub fill_alpha_opaque: Option<bool>,
+    pub stroke_alpha: Option<PaintAlpha>,
+    pub fill_alpha: Option<PaintAlpha>,
+    pub font_override: bool,
     pub normal_blend: Option<bool>,
     pub no_soft_mask: Option<bool>,
     pub stroke_overprint_disabled: Option<bool>,
     pub fill_overprint_disabled: Option<bool>,
 }
 
-fn opaque_number(document: &EditDocument, value: Option<&OwnedObject>) -> Result<Option<bool>> {
+fn paint_alpha(document: &EditDocument, value: Option<&OwnedObject>) -> Result<Option<PaintAlpha>> {
     let Some(value) = value else {
         return Ok(None);
     };
     Ok(Some(
-        resolved_number_value(document, crate::source::CurrentValue::Owned(value))?
-            .is_some_and(|value| value.is_finite() && (value - 1.0).abs() <= 1.0e-12),
+        match resolved_number_value(document, crate::source::CurrentValue::Owned(value))? {
+            Some(0.0) => PaintAlpha::Zero,
+            Some(1.0) => PaintAlpha::Opaque,
+            _ => PaintAlpha::Other,
+        },
     ))
 }
 
@@ -85,8 +102,9 @@ pub fn ext_gstate_semantics(
                 stencil_raster_supported: supported_keys
                     && alpha_is_shape_safe
                     && stroke_adjust_supported,
-                stroke_alpha_opaque: opaque_number(document, state.get(b"CA".as_slice()))?,
-                fill_alpha_opaque: opaque_number(document, state.get(b"ca".as_slice()))?,
+                stroke_alpha: paint_alpha(document, state.get(b"CA".as_slice()))?,
+                fill_alpha: paint_alpha(document, state.get(b"ca".as_slice()))?,
+                font_override: state.contains_key(b"Font".as_slice()),
                 normal_blend,
                 no_soft_mask,
                 stroke_overprint_disabled: disabled_bool(document, state.get(b"OP".as_slice()))?,
