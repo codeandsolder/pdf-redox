@@ -1,18 +1,16 @@
-use crate::content::{page_content_if_present, page_resources};
 use crate::stream_codec::{
     decode_stream, encode_flate, is_unfiltered_or_lone_flate, set_plain_flate,
 };
 use crate::{
     EditDocument, Error, ObjectHandle as CowObjectHandle, OwnedDictionary, OwnedObject, Result,
     StreamData,
-    content::{resolved_dictionary, resolved_name},
+    content::resolved_name,
     direct_object::{
         DirectDictionaryView, DirectObjectVisitor, DirectPathStep, DirectWalkControl,
         walk_direct_output_objects,
     },
     source::CurrentValue,
 };
-use hayro_syntax::object::{MaybeRef as HayroMaybeRef, Object as HayroObject};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -91,6 +89,11 @@ fn sfnt_for_pdf_rendering(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
 fn composite_components(glyph: &[u8]) -> Option<Vec<u16>> {
     use write_fonts::read::{FontData, FontRead, tables::glyf::Glyph};
 
+    // Empty glyphs are a valid loca interval, including an empty .notdef.
+    // They have no component edges and must not invalidate sparse union.
+    if glyph.is_empty() {
+        return Some(Vec::new());
+    }
     let glyph = Glyph::read(FontData::new(glyph)).ok()?;
     match glyph {
         Glyph::Simple(_) => Some(Vec::new()),
@@ -126,7 +129,7 @@ fn descriptor_base_font_name(
 }
 
 pub fn sparse_cid_union_skeleton_hash(bytes: &[u8]) -> Option<[u8; 32]> {
-    use write_fonts::read::{FontRef, TableProvider};
+    use write_fonts::read::FontRef;
 
     let font = FontRef::new(bytes).ok()?;
     if font.table_directory().sfnt_version() != 0x0001_0000 {
@@ -134,9 +137,7 @@ pub fn sparse_cid_union_skeleton_hash(bytes: &[u8]) -> Option<[u8; 32]> {
     }
     let mut tables = Vec::new();
     let mut required = [false; 6];
-    for record in font.table_directory().table_records() {
-        let tag = record.tag();
-        let mut data = font.data_for_tag(tag)?.as_bytes().to_vec();
+    for (tag, data) in crate::font_subset::validated_tables(&font)? {
         match &tag.to_be_bytes() {
             b"glyf" => {
                 required[0] = true;
@@ -151,7 +152,6 @@ pub fn sparse_cid_union_skeleton_hash(bytes: &[u8]) -> Option<[u8; 32]> {
                 if data.len() < 54 {
                     return None;
                 }
-                data[8..12].fill(0);
             }
             b"maxp" => required[3] = true,
             b"hhea" => required[4] = true,
@@ -170,7 +170,13 @@ pub fn sparse_cid_union_skeleton_hash(bytes: &[u8]) -> Option<[u8; 32]> {
     for (tag, data) in tables {
         hasher.update(tag.to_be_bytes());
         hasher.update((data.len() as u64).to_le_bytes());
-        hasher.update(data);
+        if tag.to_be_bytes() == *b"head" {
+            hasher.update(&data[..8]);
+            hasher.update([0; 4]);
+            hasher.update(&data[12..]);
+        } else {
+            hasher.update(data);
+        }
     }
     Some(hasher.finalize().into())
 }
@@ -296,7 +302,7 @@ fn sfnt_union_sparse_glyphs(fonts: &[(&[u8], &BTreeSet<u16>)]) -> Option<Vec<u8>
         _ => return None,
     };
 
-    let mut union_glyphs = vec![None::<Vec<u8>>; glyph_count];
+    let mut union_glyphs = vec![None::<&[u8]>; glyph_count];
     for (font, _) in fonts {
         if sparse_cid_union_skeleton_hash(font)? != base_hash {
             return None;
@@ -313,9 +319,9 @@ fn sfnt_union_sparse_glyphs(fonts: &[(&[u8], &BTreeSet<u16>)]) -> Option<Vec<u8>
                 continue;
             }
             match &union_glyphs[gid] {
-                Some(existing) if existing.as_slice() != glyph => return None,
+                Some(existing) if *existing != glyph => return None,
                 Some(_) => {}
-                None => union_glyphs[gid] = Some(glyph.to_vec()),
+                None => union_glyphs[gid] = Some(glyph),
             }
         }
     }
@@ -342,7 +348,7 @@ fn sfnt_union_sparse_glyphs(fonts: &[(&[u8], &BTreeSet<u16>)]) -> Option<Vec<u8>
                 continue;
             }
             let source_glyph = glyf.get(offsets[gid]..offsets[gid + 1])?;
-            let union_glyph = union_glyphs[gid].as_deref().unwrap_or_default();
+            let union_glyph = union_glyphs[gid].unwrap_or_default();
             if source_glyph != union_glyph {
                 return None;
             }
@@ -633,19 +639,14 @@ fn union_sparse_cid_font_programs(
 
         let encoded_len = encoded.len();
         drop(object);
-        replace_current_stream_data(document, canonical.program, encoded, true)?;
-        // Keep Length1 truthful for the newly synthesized program. Existing
-        // single-program table stripping intentionally preserves candidate-32
-        // behavior; this only applies to the union stream.
-        let object = document.edit_handle(canonical.program)?;
-        if let Some(dictionary) = object.as_dictionary_mut() {
-            dictionary.insert(
-                b"Length1".to_vec(),
-                OwnedObject::Integer(i64::try_from(union_font.len()).map_err(|_| {
-                    Error::Invalid("union font Length1 exceeds PDF integer range".to_owned())
-                })?),
-            );
-        }
+        replace_font_program_data(
+            document,
+            canonical.program,
+            encoded,
+            true,
+            union_font.len(),
+            true,
+        )?;
 
         let expected_redirects = indices
             .iter()
@@ -711,35 +712,24 @@ const fn direct_owned_reference(value: Option<&OwnedObject>) -> Option<CowObject
     }
 }
 
-fn descriptor_program_ref_for(
+fn resolved_descriptor_program_ref(
     document: &EditDocument,
-    descriptor: Option<&OwnedObject>,
+    descriptor: CurrentValue<'_>,
     key: &[u8],
 ) -> Result<Option<CowObjectHandle>> {
-    let Some(descriptor) = resolved_dictionary(document, descriptor)? else {
+    let Some(descriptor) = document.resolve_current_value(descriptor)? else {
         return Ok(None);
     };
-    Ok(direct_owned_reference(descriptor.get(key)))
-}
-
-fn descriptor_program_ref(
-    document: &EditDocument,
-    descriptor: Option<&OwnedObject>,
-) -> Result<Option<CowObjectHandle>> {
-    descriptor_program_ref_for(document, descriptor, b"FontFile2")
+    Ok(descriptor
+        .dictionary_entry(key)
+        .and_then(|value| value.reference()))
 }
 
 fn is_cidfont_type0c_program(document: &EditDocument, program: CowObjectHandle) -> Result<bool> {
-    let Some(object) = document.current_owned_object_cow(program)? else {
+    let Some(object) = document.current_value(program)? else {
         return Ok(false);
     };
-    let OwnedObject::Stream { dictionary, .. } = object.as_ref() else {
-        return Ok(false);
-    };
-    Ok(
-        resolved_name(document, dictionary.get(b"Subtype".as_slice()))?.as_deref()
-            == Some(b"CIDFontType0C"),
-    )
+    Ok(object.is_stream() && object.resolved_name_is(document, b"Subtype", b"CIDFontType0C")?)
 }
 
 fn union_fontfile2_program(
@@ -762,1005 +752,13 @@ fn union_fontfile2_program(
     Ok(font_file2)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CidToGidMapping {
-    Identity,
-    Explicit(Vec<u16>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CidFontGlyphSpec {
-    program: CowObjectHandle,
-    mapping: CidToGidMapping,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PageCidFontProgram {
-    Eligible(CidFontGlyphSpec),
-    Unsafe(CowObjectHandle),
-}
-
-fn cid_to_gid_mapping(
-    document: &EditDocument,
-    value: Option<&OwnedObject>,
-) -> Result<Option<CidToGidMapping>> {
-    let Some(value) = value else {
-        return Ok(Some(CidToGidMapping::Identity));
-    };
-    if resolved_name(document, Some(value))?.as_deref() == Some(b"Identity") {
-        return Ok(Some(CidToGidMapping::Identity));
-    }
-
-    let decoded = match value {
-        OwnedObject::Reference(handle) => document.decoded_stream_data(*handle),
-        OwnedObject::Stream { .. } => {
-            document.decoded_stream_value(&crate::source::CurrentValue::Owned(value))
-        }
-        _ => return Ok(None),
-    };
-    let Ok(decoded) = decoded else {
-        return Ok(None);
-    };
-    if decoded.len() % 2 != 0 {
-        return Ok(None);
-    }
-    Ok(Some(CidToGidMapping::Explicit(
-        decoded
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_be_bytes(*pair))
-            .collect(),
-    )))
-}
-
-/// Return the embedded TrueType program and the CID-to-GID mapping required
-/// for retain-GID subsetting. Unsupported mappings remain explicitly unsafe so
-/// a program shared through another eligible font resource cannot be subset.
-fn page_font_program(
-    document: &EditDocument,
-    value: &OwnedObject,
-) -> Result<Option<PageCidFontProgram>> {
-    let Some(font) = resolved_dictionary(document, Some(value))? else {
-        return Ok(None);
-    };
-    let subtype = resolved_name(document, font.get(b"Subtype".as_slice()))?;
-    if subtype.as_deref() == Some(b"TrueType") {
-        return Ok(
-            descriptor_program_ref(document, font.get(b"FontDescriptor".as_slice()))?
-                .map(PageCidFontProgram::Unsafe),
-        );
-    }
-    if subtype.as_deref() != Some(b"Type0") {
-        return Ok(None);
-    }
-
-    let encoding = resolved_name(document, font.get(b"Encoding".as_slice()))?;
-    let identity_encoding = matches!(encoding.as_deref(), Some(b"Identity-H" | b"Identity-V"));
-    let Some(descendants) = font.get(b"DescendantFonts".as_slice()) else {
-        return Ok(None);
-    };
-    let Some(OwnedObject::Array(descendants)) = document.resolve_owned_value(descendants)? else {
-        return Ok(None);
-    };
-    if descendants.len() != 1 {
-        return Ok(None);
-    }
-    let Some(cid_font) = resolved_dictionary(document, descendants.first())? else {
-        return Ok(None);
-    };
-    let cid_subtype = resolved_name(document, cid_font.get(b"Subtype".as_slice()))?;
-
-    match cid_subtype.as_deref() {
-        Some(b"CIDFontType2") => {
-            let Some(program) =
-                descriptor_program_ref(document, cid_font.get(b"FontDescriptor".as_slice()))?
-            else {
-                return Ok(None);
-            };
-            if !identity_encoding {
-                return Ok(Some(PageCidFontProgram::Unsafe(program)));
-            }
-            let Some(mapping) =
-                cid_to_gid_mapping(document, cid_font.get(b"CIDToGIDMap".as_slice()))?
-            else {
-                return Ok(Some(PageCidFontProgram::Unsafe(program)));
-            };
-            Ok(Some(PageCidFontProgram::Eligible(CidFontGlyphSpec {
-                program,
-                mapping,
-            })))
-        }
-        Some(b"CIDFontType0") => {
-            let Some(program) = descriptor_program_ref_for(
-                document,
-                cid_font.get(b"FontDescriptor".as_slice()),
-                b"FontFile3",
-            )?
-            else {
-                return Ok(None);
-            };
-            if !identity_encoding || !is_cidfont_type0c_program(document, program)? {
-                return Ok(Some(PageCidFontProgram::Unsafe(program)));
-            }
-            Ok(Some(PageCidFontProgram::Eligible(CidFontGlyphSpec {
-                program,
-                mapping: CidToGidMapping::Identity,
-            })))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn font_neutral_ext_gstates(
-    document: &EditDocument,
-    resources: &OwnedDictionary,
-) -> Result<BTreeSet<Vec<u8>>> {
-    let Some(ext_gstates) = resolved_dictionary(document, resources.get(b"ExtGState".as_slice()))?
-    else {
-        return Ok(BTreeSet::new());
-    };
-    let mut neutral = BTreeSet::new();
-    for (name, value) in &ext_gstates {
-        let Some(dictionary) = resolved_dictionary(document, Some(value))? else {
-            continue;
-        };
-        if !dictionary.contains_key(b"Font".as_slice()) {
-            neutral.insert(name.clone());
-        }
-    }
-    Ok(neutral)
-}
-
-struct FontSelectionState<T: Copy> {
-    current: Option<T>,
-    known: bool,
-    stack: Vec<(Option<T>, bool)>,
-}
-
-impl<T: Copy> Default for FontSelectionState<T> {
-    fn default() -> Self {
-        Self {
-            current: None,
-            known: false,
-            stack: Vec::new(),
-        }
-    }
-}
-
-impl<T: Copy> FontSelectionState<T> {
-    const fn select(&mut self, current: Option<T>) {
-        self.current = current;
-        self.known = true;
-    }
-
-    const fn invalidate(&mut self) {
-        self.current = None;
-        self.known = false;
-    }
-
-    fn save(&mut self) {
-        self.stack.push((self.current, self.known));
-    }
-
-    fn restore(&mut self) {
-        if let Some((current, known)) = self.stack.pop() {
-            self.current = current;
-            self.known = known;
-        } else {
-            self.invalidate();
-        }
-    }
-}
-
-const fn raw_operand_contains_unescaped_literal_cr(raw: &[u8]) -> bool {
-    let mut index = 0_usize;
-    let mut literal_depth = 0_usize;
-    let mut in_comment = false;
-    while index < raw.len() {
-        let byte = raw[index];
-        if literal_depth == 0 {
-            if in_comment {
-                if matches!(byte, b'\r' | b'\n') {
-                    in_comment = false;
-                }
-                index += 1;
-                continue;
-            }
-            match byte {
-                b'%' => in_comment = true,
-                b'(' => literal_depth = 1,
-                _ => {}
-            }
-            index += 1;
-            continue;
-        }
-
-        match byte {
-            b'\\' => {
-                index += 1;
-                if index >= raw.len() {
-                    break;
-                }
-                if raw[index] == b'\r' {
-                    index += 1;
-                    if index < raw.len() && raw[index] == b'\n' {
-                        index += 1;
-                    }
-                } else {
-                    index += 1;
-                }
-            }
-            b'(' => {
-                literal_depth += 1;
-                index += 1;
-            }
-            b')' => {
-                literal_depth -= 1;
-                index += 1;
-            }
-            b'\r' => return true,
-            _ => index += 1,
-        }
-    }
-    false
-}
-
-fn decode_raw_literal_string_preserving_cr(raw: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
-    if raw.get(start) != Some(&b'(') {
-        return None;
-    }
-    let mut output = Vec::new();
-    let mut depth = 1_usize;
-    let mut index = start + 1;
-    while index < raw.len() {
-        match raw[index] {
-            b'\\' => {
-                index += 1;
-                let escaped = *raw.get(index)?;
-                match escaped {
-                    b'n' => output.push(b'\n'),
-                    b'r' => output.push(b'\r'),
-                    b't' => output.push(b'\t'),
-                    b'b' => output.push(0x08),
-                    b'f' => output.push(0x0c),
-                    b'\r' => {
-                        index += 1;
-                        if raw.get(index) == Some(&b'\n') {
-                            index += 1;
-                        }
-                        continue;
-                    }
-                    b'\n' => {
-                        index += 1;
-                        continue;
-                    }
-                    b'0'..=b'7' => {
-                        let mut value = u16::from(escaped - b'0');
-                        let mut digits = 1_u8;
-                        while digits < 3 {
-                            let Some(next) = raw.get(index + 1).copied() else {
-                                break;
-                            };
-                            if !(b'0'..=b'7').contains(&next) {
-                                break;
-                            }
-                            index += 1;
-                            value = value * 8 + u16::from(next - b'0');
-                            digits += 1;
-                        }
-                        output.push(u8::try_from(value).ok()?);
-                    }
-                    other => output.push(other),
-                }
-                index += 1;
-            }
-            b'(' => {
-                depth += 1;
-                output.push(b'(');
-                index += 1;
-            }
-            b')' => {
-                depth -= 1;
-                index += 1;
-                if depth == 0 {
-                    return Some((output, index));
-                }
-                output.push(b')');
-            }
-            b'\r' => {
-                // A raw CR is the producer ambiguity we are preserving. CRLF is
-                // a different-width ambiguity; fail closed instead of guessing
-                // how a renderer pairs the following byte in an Identity code.
-                if raw.get(index + 1) == Some(&b'\n') {
-                    return None;
-                }
-                output.push(b'\r');
-                index += 1;
-            }
-            other => {
-                output.push(other);
-                index += 1;
-            }
-        }
-    }
-    None
-}
-
-fn decode_raw_literal_strings_preserving_cr(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut strings = Vec::new();
-    let mut index = 0_usize;
-    let mut in_comment = false;
-    while index < raw.len() {
-        let byte = raw[index];
-        if in_comment {
-            if matches!(byte, b'\r' | b'\n') {
-                in_comment = false;
-            }
-            index += 1;
-            continue;
-        }
-        match byte {
-            b'%' => {
-                in_comment = true;
-                index += 1;
-            }
-            b'(' => {
-                let (decoded, next) = decode_raw_literal_string_preserving_cr(raw, index)?;
-                strings.push(decoded);
-                index = next;
-            }
-            _ => index += 1,
-        }
-    }
-    Some(strings)
-}
-
-struct IdentityCidGlyphScanner<'a> {
-    fonts: &'a HashMap<Vec<u8>, CidFontGlyphSpec>,
-    font_neutral_ext_gstates: &'a BTreeSet<Vec<u8>>,
-    selection: FontSelectionState<&'a CidFontGlyphSpec>,
-    used: HashMap<CowObjectHandle, BTreeSet<u16>>,
-    unsafe_programs: BTreeSet<CowObjectHandle>,
-    unknown_font_text: bool,
-}
-
-impl IdentityCidGlyphScanner<'_> {
-    fn mark_current_program_unsafe(&mut self) {
-        if !self.selection.known {
-            self.unknown_font_text = true;
-        } else if let Some(font) = self.selection.current {
-            self.unsafe_programs.insert(font.program);
-        }
-    }
-
-    fn record_raw_cr_variants(
-        &mut self,
-        content: &[u8],
-        instruction: &hayro_syntax::content::Instruction<'_, '_>,
-        operand_index: usize,
-    ) -> bool {
-        let Some(raw) = instruction
-            .operand_spans()
-            .nth(operand_index)
-            .and_then(|span| content.get(span))
-        else {
-            self.mark_current_program_unsafe();
-            return false;
-        };
-        if !raw_operand_contains_unescaped_literal_cr(raw) {
-            return true;
-        }
-        let Some(strings) = decode_raw_literal_strings_preserving_cr(raw) else {
-            self.mark_current_program_unsafe();
-            return false;
-        };
-        if strings.is_empty() {
-            self.mark_current_program_unsafe();
-            return false;
-        }
-        for bytes in strings {
-            self.record_string(&bytes);
-        }
-        true
-    }
-
-    fn record_string(&mut self, bytes: &[u8]) {
-        if !self.selection.known {
-            self.unknown_font_text = true;
-            return;
-        }
-        let Some(font) = self.selection.current else {
-            return;
-        };
-        let (pairs, remainder) = bytes.as_chunks::<2>();
-        if !remainder.is_empty() {
-            self.unsafe_programs.insert(font.program);
-            return;
-        }
-        for pair in pairs {
-            let cid = u16::from_be_bytes(*pair);
-            let gid = match &font.mapping {
-                CidToGidMapping::Identity => cid,
-                CidToGidMapping::Explicit(mapping) => {
-                    let Some(&gid) = mapping.get(usize::from(cid)) else {
-                        self.unsafe_programs.insert(font.program);
-                        return;
-                    };
-                    gid
-                }
-            };
-            self.used.entry(font.program).or_default().insert(gid);
-        }
-    }
-
-    fn instruction(
-        &mut self,
-        content: &[u8],
-        instruction: &hayro_syntax::content::Instruction<'_, '_>,
-    ) {
-        let mut operands = instruction.operands();
-        match &instruction.operator[..] {
-            b"q" => self.selection.save(),
-            b"Q" => self.selection.restore(),
-            b"gs" => {
-                let neutral = operands
-                    .next()
-                    .and_then(crate::content_stream::operand_name)
-                    .is_some_and(|name| self.font_neutral_ext_gstates.contains(name));
-                if !neutral {
-                    self.selection.invalidate();
-                }
-            }
-            b"Tf" => {
-                if let Some(name) = operands
-                    .next()
-                    .and_then(crate::content_stream::operand_name)
-                {
-                    self.selection.select(self.fonts.get(name));
-                } else {
-                    self.selection.invalidate();
-                }
-            }
-            b"Tj" | b"'" => {
-                if !self.record_raw_cr_variants(content, instruction, 0) {
-                    return;
-                }
-                if let Some(bytes) = operands
-                    .next()
-                    .and_then(crate::content_stream::operand_string)
-                {
-                    self.record_string(bytes);
-                }
-            }
-            b"\"" => {
-                if !self.record_raw_cr_variants(content, instruction, 2) {
-                    return;
-                }
-                if let Some(bytes) = operands
-                    .nth(2)
-                    .and_then(crate::content_stream::operand_string)
-                {
-                    self.record_string(bytes);
-                }
-            }
-            b"TJ" => {
-                if !self.record_raw_cr_variants(content, instruction, 0) {
-                    return;
-                }
-                if let Some(HayroObject::Array(array)) = operands.next() {
-                    for item in array.raw_iter() {
-                        if let HayroMaybeRef::NotRef(HayroObject::String(value)) = item {
-                            self.record_string(value.as_bytes());
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn page_simple_truetype_program(
-    document: &EditDocument,
-    value: &OwnedObject,
-) -> Result<Option<(CowObjectHandle, bool)>> {
-    let Some(font) = resolved_dictionary(document, Some(value))? else {
-        return Ok(None);
-    };
-    if resolved_name(document, font.get(b"Subtype".as_slice()))?.as_deref() != Some(b"TrueType") {
-        return Ok(None);
-    }
-    let Some(program) = descriptor_program_ref(document, font.get(b"FontDescriptor".as_slice()))?
-    else {
-        return Ok(None);
-    };
-    let winansi = resolved_name(document, font.get(b"Encoding".as_slice()))?.as_deref()
-        == Some(b"WinAnsiEncoding");
-    Ok(Some((program, winansi)))
-}
-
-struct WinAnsiCodeScanner<'a> {
-    fonts: &'a HashMap<Vec<u8>, CowObjectHandle>,
-    font_neutral_ext_gstates: &'a BTreeSet<Vec<u8>>,
-    selection: FontSelectionState<CowObjectHandle>,
-    used: HashMap<CowObjectHandle, BTreeSet<u8>>,
-    unsafe_programs: BTreeSet<CowObjectHandle>,
-    unknown_font_text: bool,
-}
-
-impl WinAnsiCodeScanner<'_> {
-    fn record_string(&mut self, bytes: &[u8]) {
-        if !self.selection.known {
-            self.unknown_font_text = true;
-            return;
-        }
-        let Some(program) = self.selection.current else {
-            return;
-        };
-        if bytes.iter().any(|byte| !(0x20..=0x7e).contains(byte)) {
-            self.unsafe_programs.insert(program);
-            return;
-        }
-        self.used
-            .entry(program)
-            .or_default()
-            .extend(bytes.iter().copied());
-    }
-
-    fn instruction(&mut self, instruction: &hayro_syntax::content::Instruction<'_, '_>) {
-        let mut operands = instruction.operands();
-        match &instruction.operator[..] {
-            b"q" => self.selection.save(),
-            b"Q" => self.selection.restore(),
-            b"gs" => {
-                let neutral = operands
-                    .next()
-                    .and_then(crate::content_stream::operand_name)
-                    .is_some_and(|name| self.font_neutral_ext_gstates.contains(name));
-                if !neutral {
-                    self.selection.invalidate();
-                }
-            }
-            b"Tf" => {
-                if let Some(name) = operands
-                    .next()
-                    .and_then(crate::content_stream::operand_name)
-                {
-                    self.selection.select(self.fonts.get(name).copied());
-                } else {
-                    self.selection.invalidate();
-                }
-            }
-            b"Tj" | b"'" => {
-                if let Some(bytes) = operands
-                    .next()
-                    .and_then(crate::content_stream::operand_string)
-                {
-                    self.record_string(bytes);
-                }
-            }
-            b"\"" => {
-                if let Some(bytes) = operands
-                    .nth(2)
-                    .and_then(crate::content_stream::operand_string)
-                {
-                    self.record_string(bytes);
-                }
-            }
-            b"TJ" => {
-                if let Some(HayroObject::Array(array)) = operands.next() {
-                    for item in array.raw_iter() {
-                        if let HayroMaybeRef::NotRef(HayroObject::String(value)) = item {
-                            self.record_string(value.as_bytes());
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn eligible_winansi_fonts(
-    document: &EditDocument,
-    resources: &OwnedDictionary,
-    unsafe_programs: &mut BTreeSet<CowObjectHandle>,
-) -> Result<HashMap<Vec<u8>, CowObjectHandle>> {
-    let Some(font_resources) = resolved_dictionary(document, resources.get(b"Font".as_slice()))?
-    else {
-        return Ok(HashMap::new());
-    };
-    let mut eligible = HashMap::new();
-    for (name, value) in &font_resources {
-        let Some((program, winansi)) = page_simple_truetype_program(document, value)? else {
-            continue;
-        };
-        if winansi {
-            eligible.insert(name.clone(), program);
-        } else {
-            unsafe_programs.insert(program);
-        }
-    }
-    Ok(eligible)
-}
-
-fn eligible_identity_fonts(
-    document: &EditDocument,
-    resources: &OwnedDictionary,
-    unsafe_programs: &mut BTreeSet<CowObjectHandle>,
-) -> Result<HashMap<Vec<u8>, CidFontGlyphSpec>> {
-    let Some(font_resources) = resolved_dictionary(document, resources.get(b"Font".as_slice()))?
-    else {
-        return Ok(HashMap::new());
-    };
-    let mut eligible = HashMap::new();
-    for (name, value) in &font_resources {
-        let Some(program) = page_font_program(document, value)? else {
-            continue;
-        };
-        match program {
-            PageCidFontProgram::Eligible(spec) => {
-                eligible.insert(name.clone(), spec);
-            }
-            PageCidFontProgram::Unsafe(program) => {
-                // One embedded program can be referenced through multiple font
-                // dictionaries. Any unsupported use makes retain-GID subsetting
-                // unsafe for the shared program.
-                unsafe_programs.insert(program);
-            }
-        }
-    }
-    Ok(eligible)
-}
-
-#[derive(Default)]
-struct FontUsageAccumulator {
-    identity_used: HashMap<CowObjectHandle, BTreeSet<u16>>,
-    identity_unsafe: BTreeSet<CowObjectHandle>,
-    winansi_used: HashMap<CowObjectHandle, BTreeSet<u8>>,
-    winansi_unsafe: BTreeSet<CowObjectHandle>,
-}
-
-impl FontUsageAccumulator {
-    fn scan_scope(
-        &mut self,
-        content: &[u8],
-        identity_eligible: &HashMap<Vec<u8>, CidFontGlyphSpec>,
-        winansi_eligible: &HashMap<Vec<u8>, CowObjectHandle>,
-        font_neutral_ext_gstates: &BTreeSet<Vec<u8>>,
-    ) -> bool {
-        if identity_eligible.is_empty() && winansi_eligible.is_empty() {
-            return false;
-        }
-
-        let mut identity = IdentityCidGlyphScanner {
-            fonts: identity_eligible,
-            font_neutral_ext_gstates,
-            selection: FontSelectionState::default(),
-            used: HashMap::new(),
-            unsafe_programs: BTreeSet::new(),
-            unknown_font_text: false,
-        };
-        let mut winansi = WinAnsiCodeScanner {
-            fonts: winansi_eligible,
-            font_neutral_ext_gstates,
-            selection: FontSelectionState::default(),
-            used: HashMap::new(),
-            unsafe_programs: BTreeSet::new(),
-            unknown_font_text: false,
-        };
-
-        let parsed = crate::content_stream::visit_instructions(content, |instruction| {
-            if !identity_eligible.is_empty() {
-                identity.instruction(content, instruction);
-            }
-            if !winansi_eligible.is_empty() {
-                winansi.instruction(instruction);
-            }
-            Ok(())
-        });
-        if !matches!(parsed, Ok(false)) {
-            self.identity_unsafe
-                .extend(identity_eligible.values().map(|spec| spec.program));
-            self.winansi_unsafe
-                .extend(winansi_eligible.values().copied());
-            return true;
-        }
-
-        let unknown_font_text = identity.unknown_font_text || winansi.unknown_font_text;
-        self.identity_unsafe.extend(identity.unsafe_programs);
-        for (program, gids) in identity.used {
-            self.identity_used.entry(program).or_default().extend(gids);
-        }
-        self.winansi_unsafe.extend(winansi.unsafe_programs);
-        for (program, codes) in winansi.used {
-            self.winansi_used.entry(program).or_default().extend(codes);
-        }
-        unknown_font_text
-    }
-}
-
-fn form_xobject_handles(document: &EditDocument) -> Result<Vec<CowObjectHandle>> {
-    document.reachable_streams_with_subtype(b"Form")
-}
-
-fn tiling_pattern_handles(document: &EditDocument) -> Result<Vec<CowObjectHandle>> {
-    let mut patterns = Vec::new();
-    for handle in document.reachable_streams()? {
-        let Some(object) = document.current_value(handle)? else {
-            continue;
-        };
-        if object.is_stream()
-            && matches!(
-                object
-                    .resolved_entry(document, b"PatternType")?
-                    .map(CurrentValue::into_cow)
-                    .as_deref(),
-                Some(OwnedObject::Integer(1))
-            )
-        {
-            patterns.push(handle);
-        }
-    }
-    Ok(patterns)
-}
-
-fn collect_type3_font_dictionaries(
-    document: &EditDocument,
-    object: &OwnedObject,
-    fonts: &mut Vec<OwnedDictionary>,
-) -> Result<()> {
-    match object {
-        OwnedObject::Dictionary(dictionary) | OwnedObject::Stream { dictionary, .. } => {
-            if resolved_name(document, dictionary.get(b"Subtype".as_slice()))?.as_deref()
-                == Some(b"Type3")
-            {
-                fonts.push(dictionary.clone());
-            }
-            for value in dictionary.values() {
-                if !matches!(value, OwnedObject::Reference(_)) {
-                    collect_type3_font_dictionaries(document, value, fonts)?;
-                }
-            }
-        }
-        OwnedObject::Array(values) => {
-            for value in values {
-                if !matches!(value, OwnedObject::Reference(_)) {
-                    collect_type3_font_dictionaries(document, value, fonts)?;
-                }
-            }
-        }
-        OwnedObject::Reference(_)
-        | OwnedObject::Null
-        | OwnedObject::Boolean(_)
-        | OwnedObject::Integer(_)
-        | OwnedObject::Real(_)
-        | OwnedObject::Name(_)
-        | OwnedObject::String(_) => {}
-    }
-    Ok(())
-}
-
-fn type3_font_dictionaries(document: &EditDocument) -> Result<Vec<OwnedDictionary>> {
-    let mut fonts = Vec::new();
-    for handle in document.reachable_output_objects()? {
-        let Some(object) = document.current_owned_object_cow(handle)? else {
-            continue;
-        };
-        collect_type3_font_dictionaries(document, &object, &mut fonts)?;
-    }
-    Ok(fonts)
-}
-
-fn poison_font_usage_scope(
-    identity_eligible: &HashMap<Vec<u8>, CidFontGlyphSpec>,
-    winansi_eligible: &HashMap<Vec<u8>, CowObjectHandle>,
-    usage: &mut FontUsageAccumulator,
-) {
-    usage
-        .identity_unsafe
-        .extend(identity_eligible.values().map(|spec| spec.program));
-    usage
-        .winansi_unsafe
-        .extend(winansi_eligible.values().copied());
-}
-
-fn scan_tiling_pattern_font_usage(
-    document: &EditDocument,
-    usage: &mut FontUsageAccumulator,
-) -> Result<bool> {
-    for pattern in tiling_pattern_handles(document)? {
-        let Some(object) = document.current_owned_object_cow(pattern)? else {
-            continue;
-        };
-        let OwnedObject::Stream { dictionary, .. } = object.as_ref() else {
-            continue;
-        };
-        let Some(resources_value) = dictionary.get(b"Resources".as_slice()) else {
-            return Ok(true);
-        };
-        let Some(resources) = resolved_dictionary(document, Some(resources_value))? else {
-            return Ok(true);
-        };
-        let identity_eligible =
-            eligible_identity_fonts(document, &resources, &mut usage.identity_unsafe)?;
-        let winansi_eligible =
-            eligible_winansi_fonts(document, &resources, &mut usage.winansi_unsafe)?;
-        if identity_eligible.is_empty() && winansi_eligible.is_empty() {
-            continue;
-        }
-        let font_neutral_ext_gstates = font_neutral_ext_gstates(document, &resources)?;
-        let Ok(content) = document.decoded_content_stream_data(pattern) else {
-            poison_font_usage_scope(&identity_eligible, &winansi_eligible, usage);
-            continue;
-        };
-        if usage.scan_scope(
-            &content,
-            &identity_eligible,
-            &winansi_eligible,
-            &font_neutral_ext_gstates,
-        ) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn scan_type3_charproc_font_usage(
-    document: &EditDocument,
-    usage: &mut FontUsageAccumulator,
-) -> Result<bool> {
-    for font in type3_font_dictionaries(document)? {
-        let Some(resources_value) = font.get(b"Resources".as_slice()) else {
-            // PDF 1.x permits legacy Type 3 fonts without /Resources to use
-            // the resource dictionary of the page on which the font is used.
-            // Without a call graph, we cannot attribute that inherited scope.
-            return Ok(true);
-        };
-        let Some(resources) = resolved_dictionary(document, Some(resources_value))? else {
-            return Ok(true);
-        };
-        let identity_eligible =
-            eligible_identity_fonts(document, &resources, &mut usage.identity_unsafe)?;
-        let winansi_eligible =
-            eligible_winansi_fonts(document, &resources, &mut usage.winansi_unsafe)?;
-        if identity_eligible.is_empty() && winansi_eligible.is_empty() {
-            continue;
-        }
-        let font_neutral_ext_gstates = font_neutral_ext_gstates(document, &resources)?;
-        let Some(char_procs_value) = font.get(b"CharProcs".as_slice()) else {
-            poison_font_usage_scope(&identity_eligible, &winansi_eligible, usage);
-            continue;
-        };
-        let Some(char_procs) = resolved_dictionary(document, Some(char_procs_value))? else {
-            poison_font_usage_scope(&identity_eligible, &winansi_eligible, usage);
-            continue;
-        };
-        for value in char_procs.values() {
-            let Some(stream) = document.resolve_owned_value(value)? else {
-                poison_font_usage_scope(&identity_eligible, &winansi_eligible, usage);
-                break;
-            };
-            let Ok(content) =
-                document.decoded_stream_value(&crate::source::CurrentValue::Owned(&stream))
-            else {
-                poison_font_usage_scope(&identity_eligible, &winansi_eligible, usage);
-                break;
-            };
-            if usage.scan_scope(
-                &content,
-                &identity_eligible,
-                &winansi_eligible,
-                &font_neutral_ext_gstates,
-            ) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-type IdentityGlyphUsage = HashMap<CowObjectHandle, BTreeSet<u16>>;
-type WinAnsiCodeUsage = HashMap<CowObjectHandle, BTreeSet<u8>>;
-type FontGlyphUsage = (IdentityGlyphUsage, WinAnsiCodeUsage);
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FontGlyphUsageHints {
-    pub no_tiling_pattern_scopes: bool,
-    pub no_type3_font_scopes: bool,
-}
-
-fn font_glyph_usage_with_hints(
-    document: &EditDocument,
-    pages: &[CowObjectHandle],
-    hints: FontGlyphUsageHints,
-) -> Result<FontGlyphUsage> {
-    let mut usage = FontUsageAccumulator::default();
-
-    for &page in pages {
-        let Some(resources) = page_resources(document, page)? else {
-            continue;
-        };
-        let identity_eligible =
-            eligible_identity_fonts(document, &resources, &mut usage.identity_unsafe)?;
-        let winansi_eligible =
-            eligible_winansi_fonts(document, &resources, &mut usage.winansi_unsafe)?;
-        let font_neutral_ext_gstates = font_neutral_ext_gstates(document, &resources)?;
-        if identity_eligible.is_empty() && winansi_eligible.is_empty() {
-            continue;
-        }
-        let Some(content) = page_content_if_present(document, page)? else {
-            continue;
-        };
-        if usage.scan_scope(
-            &content,
-            &identity_eligible,
-            &winansi_eligible,
-            &font_neutral_ext_gstates,
-        ) {
-            return Ok((HashMap::new(), HashMap::new()));
-        }
-    }
-
-    for form in form_xobject_handles(document)? {
-        let Some(form_object) = document.current_owned_object_cow(form)? else {
-            continue;
-        };
-        let OwnedObject::Stream { dictionary, .. } = form_object.as_ref() else {
-            continue;
-        };
-        let Some(resources) =
-            resolved_dictionary(document, dictionary.get(b"Resources".as_slice()))?
-        else {
-            // A resource-less Form borrows its caller's scope. Until usage scanning
-            // is call-graph-aware, it poisons both retain-GID proofs.
-            return Ok((HashMap::new(), HashMap::new()));
-        };
-        let identity_eligible =
-            eligible_identity_fonts(document, &resources, &mut usage.identity_unsafe)?;
-        let winansi_eligible =
-            eligible_winansi_fonts(document, &resources, &mut usage.winansi_unsafe)?;
-        let font_neutral_ext_gstates = font_neutral_ext_gstates(document, &resources)?;
-        if identity_eligible.is_empty() && winansi_eligible.is_empty() {
-            continue;
-        }
-        let Ok(content) = document.decoded_content_stream_data(form) else {
-            usage
-                .identity_unsafe
-                .extend(identity_eligible.values().map(|spec| spec.program));
-            usage
-                .winansi_unsafe
-                .extend(winansi_eligible.values().copied());
-            continue;
-        };
-        if usage.scan_scope(
-            &content,
-            &identity_eligible,
-            &winansi_eligible,
-            &font_neutral_ext_gstates,
-        ) {
-            return Ok((HashMap::new(), HashMap::new()));
-        }
-    }
-
-    if !hints.no_tiling_pattern_scopes && scan_tiling_pattern_font_usage(document, &mut usage)?
-        || !hints.no_type3_font_scopes && scan_type3_charproc_font_usage(document, &mut usage)?
-    {
-        return Ok((HashMap::new(), HashMap::new()));
-    }
-
-    for program in &usage.identity_unsafe {
-        usage.identity_used.remove(program);
-    }
-    for program in &usage.winansi_unsafe {
-        usage.winansi_used.remove(program);
-    }
-    Ok((usage.identity_used, usage.winansi_used))
-}
+#[path = "font_usage.rs"]
+mod glyph_usage;
+pub use glyph_usage::FontGlyphUsageHints;
+use glyph_usage::{IdentityGlyphUsage, font_glyph_usage_with_hints};
 
 #[cfg(test)]
-fn font_glyph_usage(document: &EditDocument) -> Result<FontGlyphUsage> {
+fn font_glyph_usage(document: &EditDocument) -> Result<glyph_usage::FontGlyphUsage> {
     let pages = document.page_handles()?;
     font_glyph_usage_with_hints(document, &pages, FontGlyphUsageHints::default())
 }
@@ -1786,11 +784,66 @@ fn direct_dictionary_descriptor_program_ref(
     dictionary: DirectDictionaryView<'_, '_>,
     key: &[u8],
 ) -> Result<Option<CowObjectHandle>> {
-    if let Some(descriptor) = dictionary.reference(b"FontDescriptor") {
-        let descriptor = OwnedObject::Reference(descriptor);
-        return descriptor_program_ref_for(document, Some(&descriptor), key);
+    let Some(descriptor) = dictionary.raw_value(b"FontDescriptor") else {
+        return Ok(None);
+    };
+    resolved_descriptor_program_ref(document, descriptor, key)
+}
+
+/// Font program rewrites require all incoming edges to be recognized font
+/// uses. Dense GID remapping additionally requires explicit `CIDFontType2`
+/// `FontFile2` and map edges. Counting edges (rather than distinct owners)
+/// detects a second, non-font reference even within the same dictionary.
+#[derive(Default)]
+struct FontReferenceInventory {
+    incoming: HashMap<CowObjectHandle, usize>,
+    font_descriptors: HashMap<CowObjectHandle, usize>,
+    cid_descriptors: HashMap<CowObjectHandle, usize>,
+    descriptor_programs: Vec<(CowObjectHandle, CowObjectHandle, bool)>,
+    direct_programs: HashMap<CowObjectHandle, usize>,
+    dense_programs: HashMap<CowObjectHandle, usize>,
+    cid_maps: HashMap<CowObjectHandle, usize>,
+}
+
+impl FontReferenceInventory {
+    fn exclusive(
+        incoming: &HashMap<CowObjectHandle, usize>,
+        recognized: &HashMap<CowObjectHandle, usize>,
+        handle: CowObjectHandle,
+    ) -> bool {
+        recognized
+            .get(&handle)
+            .is_some_and(|count| incoming.get(&handle) == Some(count))
     }
-    Ok(dictionary.direct_dictionary_reference(b"FontDescriptor", key))
+
+    fn validate(
+        mut self,
+        users: &mut HashMap<CowObjectHandle, DenseCidProgramUsers>,
+    ) -> BTreeSet<CowObjectHandle> {
+        for (descriptor, program, fontfile2) in self.descriptor_programs {
+            if Self::exclusive(&self.incoming, &self.font_descriptors, descriptor) {
+                *self.direct_programs.entry(program).or_default() += 1;
+                if fontfile2 && Self::exclusive(&self.incoming, &self.cid_descriptors, descriptor) {
+                    *self.dense_programs.entry(program).or_default() += 1;
+                }
+            }
+        }
+        for (&program, usage) in users {
+            if !Self::exclusive(&self.incoming, &self.dense_programs, program)
+                || usage
+                    .maps
+                    .iter()
+                    .any(|&map| !Self::exclusive(&self.incoming, &self.cid_maps, map))
+            {
+                usage.unsafe_mapping = true;
+            }
+        }
+        self.direct_programs
+            .keys()
+            .copied()
+            .filter(|&program| Self::exclusive(&self.incoming, &self.direct_programs, program))
+            .collect()
+    }
 }
 
 struct FontUsageGraphVisitor<'a> {
@@ -1798,6 +851,8 @@ struct FontUsageGraphVisitor<'a> {
     descriptor_usage_edges: &'a mut Vec<(CowObjectHandle, FontProgramUsage)>,
     descriptor_program_edges: &'a mut Vec<(CowObjectHandle, CowObjectHandle)>,
     dense_users: &'a mut HashMap<CowObjectHandle, DenseCidProgramUsers>,
+    references: &'a mut FontReferenceInventory,
+    fontfile2_programs: &'a mut BTreeSet<CowObjectHandle>,
 }
 
 impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
@@ -1814,12 +869,50 @@ impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
         if path.is_empty() {
             for key in FONT_FILE_KEYS {
                 if let Some(program) = dictionary.reference(key) {
+                    self.references
+                        .descriptor_programs
+                        .push((root, program, key == b"FontFile2"));
                     self.descriptor_program_edges.push((root, program));
+                    if key == b"FontFile2" {
+                        self.fontfile2_programs.insert(program);
+                    }
                 }
             }
         }
 
         let usage = direct_dictionary_font_usage(document, dictionary)?;
+        if usage != FontProgramUsage::default() {
+            if let Some(descriptor) = dictionary.reference(b"FontDescriptor") {
+                self.descriptor_usage_edges.push((descriptor, usage));
+                *self
+                    .references
+                    .font_descriptors
+                    .entry(descriptor)
+                    .or_default() += 1;
+                if usage.cidfont_type2 {
+                    *self
+                        .references
+                        .cid_descriptors
+                        .entry(descriptor)
+                        .or_default() += 1;
+                }
+            } else {
+                for key in FONT_FILE_KEYS {
+                    if let Some(program) =
+                        dictionary.direct_dictionary_reference(b"FontDescriptor", key)
+                    {
+                        merge_program_usage(self.program_usage, program, usage);
+                        if key == b"FontFile2" {
+                            self.fontfile2_programs.insert(program);
+                        }
+                        *self.references.direct_programs.entry(program).or_default() += 1;
+                        if usage.cidfont_type2 && key == b"FontFile2" {
+                            *self.references.dense_programs.entry(program).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
         if usage.cidfont_type2
             && let Some(program) =
                 direct_dictionary_descriptor_program_ref(document, dictionary, b"FontFile2")?
@@ -1832,26 +925,27 @@ impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
                         .is_some_and(|object| object.is_stream()) =>
                 {
                     entry.maps.insert(map);
+                    *self.references.cid_maps.entry(map).or_default() += 1;
                 }
                 _ => entry.unsafe_mapping = true,
             }
         }
 
-        if usage != FontProgramUsage::default() {
-            if let Some(descriptor) = dictionary.reference(b"FontDescriptor") {
-                self.descriptor_usage_edges.push((descriptor, usage));
-            } else {
-                for key in FONT_FILE_KEYS {
-                    if let Some(program) =
-                        dictionary.direct_dictionary_reference(b"FontDescriptor", key)
-                    {
-                        merge_program_usage(self.program_usage, program, usage);
-                    }
-                }
-            }
-        }
-
         Ok(DirectWalkControl::Descend)
+    }
+
+    fn visit_reference(
+        &mut self,
+        _: CowObjectHandle,
+        _: &[DirectPathStep],
+        target: CowObjectHandle,
+    ) -> Result<()> {
+        *self.references.incoming.entry(target).or_default() += 1;
+        Ok(())
+    }
+
+    fn visit_source_stream_length(&self) -> bool {
+        false
     }
 }
 
@@ -1861,6 +955,8 @@ pub struct FontUsageGraph {
     descriptor_program_edges: Vec<(CowObjectHandle, CowObjectHandle)>,
     direct_program_usage: HashMap<CowObjectHandle, FontProgramUsage>,
     dense_cid_program_users: HashMap<CowObjectHandle, DenseCidProgramUsers>,
+    exclusive_programs: BTreeSet<CowObjectHandle>,
+    fontfile2_programs: BTreeSet<CowObjectHandle>,
 }
 
 impl FontUsageGraph {
@@ -1887,6 +983,10 @@ impl FontUsageGraph {
 pub fn collect_font_usage_graph(document: &EditDocument) -> Result<FontUsageGraph> {
     let mut descriptor_usage_edges = Vec::new();
     let mut graph = FontUsageGraph::default();
+    let mut references = FontReferenceInventory::default();
+    for root in document.output_roots() {
+        *references.incoming.entry(root).or_default() += 1;
+    }
     walk_direct_output_objects(
         document,
         &mut FontUsageGraphVisitor {
@@ -1894,8 +994,11 @@ pub fn collect_font_usage_graph(document: &EditDocument) -> Result<FontUsageGrap
             descriptor_usage_edges: &mut descriptor_usage_edges,
             descriptor_program_edges: &mut graph.descriptor_program_edges,
             dense_users: &mut graph.dense_cid_program_users,
+            references: &mut references,
+            fontfile2_programs: &mut graph.fontfile2_programs,
         },
     )?;
+    graph.exclusive_programs = references.validate(&mut graph.dense_cid_program_users);
     for (descriptor, usage) in descriptor_usage_edges {
         graph
             .descriptor_usage
@@ -1912,92 +1015,64 @@ fn replace_current_stream_data(
     encoded: Vec<u8>,
     plain_flate: bool,
 ) -> Result<()> {
-    let object = document.edit_handle(handle)?;
-    match object {
-        OwnedObject::Stream { dictionary, data } => {
-            if plain_flate {
-                set_plain_flate(dictionary);
-            }
-            *data = StreamData::Owned(encoded.into());
-            Ok(())
-        }
-        _ => Err(Error::Invalid(
-            "font program reference does not resolve to a stream".to_owned(),
-        )),
+    replace_encoded_stream(document, handle, encoded, plain_flate, None)
+}
+
+struct FontProgramLength {
+    decoded: i64,
+    required: bool,
+}
+
+fn replace_font_program_data(
+    document: &mut EditDocument,
+    handle: CowObjectHandle,
+    encoded: Vec<u8>,
+    plain_flate: bool,
+    decoded_len: usize,
+    require_length1: bool,
+) -> Result<()> {
+    let length1 = i64::try_from(decoded_len)
+        .map_err(|_| Error::Invalid("font program Length1 exceeds PDF integer range".to_owned()))?;
+    replace_encoded_stream(
+        document,
+        handle,
+        encoded,
+        plain_flate,
+        Some(FontProgramLength {
+            decoded: length1,
+            required: require_length1,
+        }),
+    )
+}
+
+fn replace_encoded_stream(
+    document: &mut EditDocument,
+    handle: CowObjectHandle,
+    encoded: Vec<u8>,
+    plain_flate: bool,
+    font_length1: Option<FontProgramLength>,
+) -> Result<()> {
+    let OwnedObject::Stream { dictionary, data } = document.edit_handle(handle)? else {
+        return Err(Error::Invalid(
+            "font program or map reference does not resolve to a stream".to_owned(),
+        ));
+    };
+    if plain_flate {
+        set_plain_flate(dictionary);
     }
+    if let Some(length1) = font_length1
+        && (length1.required || dictionary.contains_key(b"Length1".as_slice()))
+    {
+        dictionary.insert(b"Length1".to_vec(), OwnedObject::Integer(length1.decoded));
+    }
+    *data = StreamData::Owned(encoded.into());
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
 struct DenseCidProgramUsers {
     maps: BTreeSet<CowObjectHandle>,
     unsafe_mapping: bool,
-}
-
-fn collect_dense_cidfont_users_from_object(
-    document: &EditDocument,
-    object: &OwnedObject,
-    users: &mut HashMap<CowObjectHandle, DenseCidProgramUsers>,
-) -> Result<()> {
-    match object {
-        OwnedObject::Dictionary(dictionary) | OwnedObject::Stream { dictionary, .. } => {
-            if resolved_name(document, dictionary.get(b"Subtype".as_slice()))?.as_deref()
-                == Some(b"CIDFontType2")
-                && let Some(program) =
-                    descriptor_program_ref(document, dictionary.get(b"FontDescriptor".as_slice()))?
-            {
-                let entry = users.entry(program).or_default();
-                match dictionary.get(b"CIDToGIDMap".as_slice()) {
-                    Some(OwnedObject::Reference(map))
-                        if document
-                            .current_value(*map)?
-                            .is_some_and(|object| object.is_stream()) =>
-                    {
-                        entry.maps.insert(*map);
-                    }
-                    _ => entry.unsafe_mapping = true,
-                }
-            }
-            for value in dictionary.values() {
-                if !matches!(value, OwnedObject::Reference(_)) {
-                    collect_dense_cidfont_users_from_object(document, value, users)?;
-                }
-            }
-        }
-        OwnedObject::Array(values) => {
-            for value in values {
-                if !matches!(value, OwnedObject::Reference(_)) {
-                    collect_dense_cidfont_users_from_object(document, value, users)?;
-                }
-            }
-        }
-        OwnedObject::Null
-        | OwnedObject::Boolean(_)
-        | OwnedObject::Integer(_)
-        | OwnedObject::Real(_)
-        | OwnedObject::Name(_)
-        | OwnedObject::String(_)
-        | OwnedObject::Reference(_) => {}
-    }
-    Ok(())
-}
-
-fn dense_cid_program_users(
-    document: &EditDocument,
-) -> Result<HashMap<CowObjectHandle, DenseCidProgramUsers>> {
-    let mut users = HashMap::new();
-    for handle in document.reachable_output_objects()? {
-        let Some(object) = document.current_owned_object_cow(handle)? else {
-            continue;
-        };
-        collect_dense_cidfont_users_from_object(document, &object, &mut users)?;
-    }
-    Ok(users)
-}
-
-fn current_font_program_usage(
-    document: &EditDocument,
-) -> Result<HashMap<CowObjectHandle, FontProgramUsage>> {
-    Ok(collect_font_usage_graph(document)?.program_usage())
 }
 
 fn decoded_u16_mapping(
@@ -2010,11 +1085,11 @@ fn decoded_u16_mapping(
     let OwnedObject::Stream { dictionary, data } = object.as_ref() else {
         return Ok(None);
     };
+    if !is_unfiltered_or_lone_flate(document, dictionary)? {
+        return Ok(None);
+    }
     let raw = data.bytes(document.source())?;
     let decoded = if dictionary.contains_key(b"Filter".as_slice()) {
-        if !is_unfiltered_or_lone_flate(document, dictionary)? {
-            return Ok(None);
-        }
         let Ok(decoded) = decode_stream(document, dictionary, raw.as_ref()) else {
             return Ok(None);
         };
@@ -2041,32 +1116,15 @@ fn encode_like_stream(
     decoded: &[u8],
     flate_level: crate::FlateLevel,
 ) -> Result<Option<(Vec<u8>, bool)>> {
-    if !dictionary.contains_key(b"Filter".as_slice()) {
-        return Ok(Some((decoded.to_vec(), false)));
-    }
     if !is_unfiltered_or_lone_flate(document, dictionary)? {
         return Ok(None);
+    }
+    if !dictionary.contains_key(b"Filter".as_slice()) {
+        return Ok(Some((decoded.to_vec(), false)));
     }
     Ok(encode_flate(decoded, flate_level)
         .ok()
         .map(|encoded| (encoded, true)))
-}
-
-fn set_font_program_length1(
-    document: &mut EditDocument,
-    handle: CowObjectHandle,
-    decoded_len: usize,
-) -> Result<()> {
-    let decoded_len = i64::try_from(decoded_len)
-        .map_err(|_| Error::Invalid("dense font program length exceeds i64".to_owned()))?;
-    let object = document.edit_handle(handle)?;
-    let OwnedObject::Stream { dictionary, .. } = object else {
-        return Err(Error::Invalid(
-            "dense font program reference does not resolve to a stream".to_owned(),
-        ));
-    };
-    dictionary.insert(b"Length1".to_vec(), OwnedObject::Integer(decoded_len));
-    Ok(())
 }
 
 /// Densely renumber TrueType GIDs for `CIDFontType2` programs whose every PDF
@@ -2077,8 +1135,8 @@ pub fn dense_compact_cidfont_type2_programs(
     document: &mut EditDocument,
     flate_level: crate::FlateLevel,
 ) -> Result<FontOptimizationStats> {
-    let program_usage = current_font_program_usage(document)?;
-    dense_compact_cidfont_type2_programs_with_usage(document, flate_level, &program_usage, None)
+    let graph = collect_font_usage_graph(document)?;
+    dense_compact_cidfont_type2_programs_with_graph(document, flate_level, &graph)
 }
 
 pub fn dense_compact_cidfont_type2_programs_with_graph(
@@ -2091,7 +1149,7 @@ pub fn dense_compact_cidfont_type2_programs_with_graph(
         document,
         flate_level,
         &program_usage,
-        Some(&graph.dense_cid_program_users),
+        &graph.dense_cid_program_users,
     )
 }
 
@@ -2103,15 +1161,8 @@ fn dense_compact_cidfont_type2_programs_with_usage(
     document: &mut EditDocument,
     flate_level: crate::FlateLevel,
     program_usage: &HashMap<CowObjectHandle, FontProgramUsage>,
-    users_hint: Option<&HashMap<CowObjectHandle, DenseCidProgramUsers>>,
+    users: &HashMap<CowObjectHandle, DenseCidProgramUsers>,
 ) -> Result<FontOptimizationStats> {
-    let fresh_users;
-    let users = if let Some(users) = users_hint {
-        users
-    } else {
-        fresh_users = dense_cid_program_users(document)?;
-        &fresh_users
-    };
     if users.is_empty() {
         return Ok(FontOptimizationStats::default());
     }
@@ -2168,11 +1219,11 @@ fn dense_compact_cidfont_type2_programs_with_usage(
         else {
             continue;
         };
+        if !is_unfiltered_or_lone_flate(document, program_dictionary)? {
+            continue;
+        }
         let program_raw = program_data.bytes(document.source())?;
         let program_decoded = if program_dictionary.contains_key(b"Filter".as_slice()) {
-            if !is_unfiltered_or_lone_flate(document, program_dictionary)? {
-                continue;
-            }
             let Ok(decoded) = decode_stream(document, program_dictionary, program_raw.as_ref())
             else {
                 continue;
@@ -2236,8 +1287,14 @@ fn dense_compact_cidfont_type2_programs_with_usage(
         drop(program_decoded);
         drop(program_raw);
         drop(program_object);
-        replace_current_stream_data(document, program, encoded_program, program_plain_flate)?;
-        set_font_program_length1(document, program, dense.bytes.len())?;
+        replace_font_program_data(
+            document,
+            program,
+            encoded_program,
+            program_plain_flate,
+            dense.bytes.len(),
+            true,
+        )?;
         for (map, encoded, _, plain_flate) in encoded_maps {
             replace_current_stream_data(document, map, encoded, plain_flate)?;
         }
@@ -2290,6 +1347,12 @@ pub fn union_sparse_cid_font_programs_after_dedup(
     }
 
     union_unsafe_programs.extend(graph.direct_program_usage.keys().copied());
+    union_unsafe_programs.extend(
+        program_usage
+            .keys()
+            .copied()
+            .filter(|program| !graph.exclusive_programs.contains(program)),
+    );
     for (&program, &usage) in &graph.direct_program_usage {
         merge_program_usage(&mut program_usage, program, usage);
     }
@@ -2328,6 +1391,9 @@ pub fn strip_font_editing_tables(
     ordered_programs.sort_unstable();
     let mut stats = FontOptimizationStats::default();
     for program in ordered_programs {
+        if !graph.exclusive_programs.contains(&program) {
+            continue;
+        }
         let Some((decoded, raw_len)) = editable_font_program(document, program)? else {
             continue;
         };
@@ -2359,7 +1425,14 @@ pub fn strip_font_editing_tables(
         stats.original_encoded_bytes += raw_len;
         stats.optimized_encoded_bytes += encoded.len();
         stats.decoded_table_bytes_removed += removed_decoded_bytes;
-        replace_current_stream_data(document, program, encoded, true)?;
+        replace_font_program_data(
+            document,
+            program,
+            encoded,
+            true,
+            candidate.len(),
+            graph.fontfile2_programs.contains(&program),
+        )?;
     }
 
     Ok(stats)
@@ -2368,45 +1441,11 @@ pub fn strip_font_editing_tables(
 pub const MIN_CID_CMAP_DECODED_BYTES_PER_PROGRAM: usize = 1024;
 pub const MIN_CID_CMAP_DECODED_BYTES_PER_DOCUMENT: usize = 4 * 1024;
 
-fn cid_cmap_program_has_proven_owners(
-    graph: &FontUsageGraph,
-    incoming_references: &IncomingReferenceOwners,
-    program_descriptors: &HashMap<CowObjectHandle, BTreeSet<CowObjectHandle>>,
-    program: CowObjectHandle,
-) -> bool {
-    if graph.direct_program_usage.contains_key(&program)
-        || incoming_references.roots.contains(&program)
-    {
-        return false;
-    }
-    let Some(descriptors) = program_descriptors.get(&program) else {
-        return false;
-    };
-    descriptors.iter().all(|descriptor| {
-        graph
-            .descriptor_usage
-            .get(descriptor)
-            .copied()
-            .is_some_and(FontProgramUsage::cidfont_type2_only)
-    }) && incoming_references.owners.get(&program) == Some(descriptors)
-}
-
-fn cid_cmap_program_descriptors(
-    graph: &FontUsageGraph,
-) -> HashMap<CowObjectHandle, BTreeSet<CowObjectHandle>> {
-    let mut descriptors = HashMap::<CowObjectHandle, BTreeSet<CowObjectHandle>>::new();
-    for &(descriptor, program) in &graph.descriptor_program_edges {
-        descriptors.entry(program).or_default().insert(descriptor);
-    }
-    descriptors
-}
-
 struct CidCmapStripCandidate {
     program: CowObjectHandle,
     dictionary: OwnedDictionary,
     raw_len: usize,
     cmap_len: usize,
-    had_length1: bool,
 }
 
 fn cid_cmap_hint_has_material_opportunity(
@@ -2423,6 +1462,7 @@ fn cid_cmap_hint_has_material_opportunity(
         .descriptor_program_edges
         .iter()
         .map(|&(_, program)| program)
+        .chain(hint.direct_program_usage.keys().copied())
         .collect::<BTreeSet<_>>();
     let mut total_cmap_len = 0_usize;
     for program in programs {
@@ -2456,15 +1496,12 @@ fn cid_cmap_hint_has_material_opportunity(
 fn cid_cmap_candidate_usage(
     graph: &FontUsageGraph,
 ) -> Option<Vec<(CowObjectHandle, FontProgramUsage)>> {
-    let mut ordered = graph
-        .indirect_program_usage()
-        .into_iter()
-        .collect::<Vec<_>>();
+    let mut ordered = graph.program_usage().into_iter().collect::<Vec<_>>();
     ordered.sort_unstable_by_key(|(program, _)| *program);
     ordered
         .iter()
         .any(|(program, usage)| {
-            usage.cidfont_type2_only() && !graph.direct_program_usage.contains_key(program)
+            usage.cidfont_type2_only() && graph.exclusive_programs.contains(program)
         })
         .then_some(ordered)
 }
@@ -2497,7 +1534,6 @@ fn cid_cmap_strip_candidate(
         dictionary: dictionary.clone(),
         raw_len: raw.len(),
         cmap_len,
-        had_length1: dictionary.contains_key(b"Length1".as_slice()),
     }))
 }
 
@@ -2519,19 +1555,10 @@ pub fn strip_cidfont_type2_cmaps_after_dedup(
         return Ok(FontOptimizationStats::default());
     };
 
-    let incoming_references = incoming_reference_owners(document)?;
-    let program_descriptors = cid_cmap_program_descriptors(&graph);
     let mut candidates = Vec::<CidCmapStripCandidate>::new();
     let mut total_cmap_len = 0_usize;
     for (program, usage) in ordered_programs {
-        if !usage.cidfont_type2_only()
-            || !cid_cmap_program_has_proven_owners(
-                &graph,
-                &incoming_references,
-                &program_descriptors,
-                program,
-            )
-        {
+        if !usage.cidfont_type2_only() || !graph.exclusive_programs.contains(&program) {
             continue;
         }
         let Some(candidate) = cid_cmap_strip_candidate(document, program)? else {
@@ -2586,10 +1613,14 @@ pub fn strip_cidfont_type2_cmaps_after_dedup(
         stats.optimized_encoded_bytes += encoded.len();
         drop(raw);
         drop(program_object);
-        replace_current_stream_data(document, info.program, encoded, plain_flate)?;
-        if info.had_length1 {
-            set_font_program_length1(document, info.program, candidate.len())?;
-        }
+        replace_font_program_data(
+            document,
+            info.program,
+            encoded,
+            plain_flate,
+            candidate.len(),
+            graph.fontfile2_programs.contains(&info.program),
+        )?;
     }
     Ok(stats)
 }
@@ -2698,6 +1729,13 @@ pub fn probe_profitable_font_outline_subset(
     }))
 }
 
+struct FontOutlineCandidate {
+    encoded: Vec<u8>,
+    decoded_len: usize,
+    glyph_bytes_removed: usize,
+    table_bytes_removed: usize,
+}
+
 pub fn subset_font_outlines_after_dedup(
     document: &mut EditDocument,
     pages: &[CowObjectHandle],
@@ -2706,7 +1744,7 @@ pub fn subset_font_outlines_after_dedup(
     pre_scanned: Option<FontOutlineSubsetProbe>,
     glyph_usage_hints: FontGlyphUsageHints,
 ) -> Result<FontOptimizationStats> {
-    let program_usage = graph.indirect_program_usage();
+    let program_usage = graph.program_usage();
     if program_usage.is_empty() {
         return Ok(FontOptimizationStats::default());
     }
@@ -2725,6 +1763,9 @@ pub fn subset_font_outlines_after_dedup(
     let mut stats = FontOptimizationStats::default();
 
     for (program, usage) in ordered_programs {
+        if !graph.exclusive_programs.contains(&program) {
+            continue;
+        }
         let Some(gids) = identity_glyph_usage.get(&program) else {
             continue;
         };
@@ -2742,7 +1783,7 @@ pub fn subset_font_outlines_after_dedup(
             usage.cidfont_type0_only(),
             usage.cidfont_type2_only(),
         );
-        let mut best = None::<(Vec<u8>, usize, usize)>;
+        let mut best = None::<FontOutlineCandidate>;
         for (mut subset, glyph_subset_removed_bytes) in variants {
             let removed_decoded_bytes =
                 if let Some((trimmed, removed)) = sfnt_for_pdf_rendering(&subset) {
@@ -2757,23 +1798,35 @@ pub fn subset_font_outlines_after_dedup(
             if encoded.len() >= raw_len
                 || best
                     .as_ref()
-                    .is_some_and(|(bytes, _, _)| bytes.len() <= encoded.len())
+                    .is_some_and(|current| current.encoded.len() <= encoded.len())
             {
                 continue;
             }
-            best = Some((encoded, glyph_subset_removed_bytes, removed_decoded_bytes));
+            best = Some(FontOutlineCandidate {
+                encoded,
+                decoded_len: subset.len(),
+                glyph_bytes_removed: glyph_subset_removed_bytes,
+                table_bytes_removed: removed_decoded_bytes,
+            });
         }
-        let Some((encoded, glyph_subset_removed_bytes, removed_decoded_bytes)) = best else {
+        let Some(best) = best else {
             continue;
         };
 
         stats.programs_optimized += 1;
         stats.programs_glyph_subset += 1;
         stats.original_encoded_bytes += raw_len;
-        stats.optimized_encoded_bytes += encoded.len();
-        stats.decoded_table_bytes_removed += removed_decoded_bytes;
-        stats.glyph_subset_decoded_bytes_removed += glyph_subset_removed_bytes;
-        replace_current_stream_data(document, program, encoded, true)?;
+        stats.optimized_encoded_bytes += best.encoded.len();
+        stats.decoded_table_bytes_removed += best.table_bytes_removed;
+        stats.glyph_subset_decoded_bytes_removed += best.glyph_bytes_removed;
+        replace_font_program_data(
+            document,
+            program,
+            best.encoded,
+            true,
+            best.decoded_len,
+            graph.fontfile2_programs.contains(&program),
+        )?;
     }
 
     Ok(stats)
@@ -2883,14 +1936,6 @@ mod tests {
         ] {
             let source = EditDocument::from_bytes(input.clone())?;
             let overlay = overlay_with_owned_font_streams(&input, &streams)?;
-            assert_eq!(
-                tiling_pattern_handles(&source)?,
-                tiling_pattern_handles(&overlay)?
-            );
-            assert_eq!(
-                type3_font_dictionaries(&source)?,
-                type3_font_dictionaries(&overlay)?
-            );
             assert_eq!(font_glyph_usage(&source)?, font_glyph_usage(&overlay)?);
             assert_eq!(source.write_compact()?, overlay.write_compact()?);
         }
@@ -3306,6 +2351,60 @@ mod tests {
     }
 
     #[test]
+    fn dense_cidfont_never_rewrites_streams_or_descriptors_with_other_consumers() -> Result<()> {
+        let input = dense_cidfont_fixture()?;
+        for (owner, target) in [
+            (1, 5), // independent use of the font program
+            (1, 8), // independent use of its descriptor
+            (1, 9), // independent use of the mapping stream
+            (7, 9), // a distinct reference within the same font dictionary
+            (8, 5), // a distinct reference within the same descriptor
+        ] {
+            let mut document = EditDocument::from_bytes(input.clone())?;
+            let dictionary = document
+                .edit_object(ObjectId::new(owner, 0))?
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("fixture dictionary missing".into()))?;
+            dictionary.insert(
+                b"Private".to_vec(),
+                OwnedObject::array(vec![OwnedObject::Reference(CowObjectHandle::Existing(
+                    ObjectId::new(target, 0),
+                ))]),
+            );
+            let original = document.write_compact()?;
+            let stats =
+                dense_compact_cidfont_type2_programs(&mut document, crate::FlateLevel::SIZE)?;
+            assert_eq!(
+                stats.programs_dense_remapped, 0,
+                "owner {owner}, target {target}"
+            );
+            assert_eq!(stats.cid_to_gid_maps_rewritten, 0);
+            assert_eq!(document.write_compact()?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_cidfont_preserves_externally_stored_programs_and_maps() -> Result<()> {
+        let input = dense_cidfont_fixture()?;
+        for object in [5, 9] {
+            let mut document = EditDocument::from_bytes(input.clone())?;
+            let dictionary = document
+                .edit_object(ObjectId::new(object, 0))?
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("fixture dictionary missing".to_owned()))?;
+            dictionary.insert(b"F".to_vec(), OwnedObject::String(b"external.bin".to_vec()));
+            let original = document.write_compact()?;
+            let stats =
+                dense_compact_cidfont_type2_programs(&mut document, crate::FlateLevel::SIZE)?;
+            assert_eq!(stats.programs_dense_remapped, 0);
+            assert_eq!(stats.cid_to_gid_maps_rewritten, 0);
+            assert_eq!(document.write_compact()?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dense_cidfont_rewrites_explicit_map_and_is_idempotent() -> Result<()> {
         let mut document = EditDocument::from_bytes(dense_cidfont_fixture()?)?;
         let first = dense_compact_cidfont_type2_programs(&mut document, crate::FlateLevel::SIZE)?;
@@ -3542,6 +2641,50 @@ mod tests {
     }
 
     #[test]
+    fn cmap_cleanup_accepts_exclusive_direct_descriptors_but_not_unrelated_edges() -> Result<()> {
+        let input = cid_cmap_fixture(false, false, 8192)?;
+        let program = CowObjectHandle::Existing(ObjectId::new(10, 0));
+        for (owner, target) in [(7, 10), (1, 7)] {
+            let mut document = EditDocument::from_bytes(input.clone())?;
+            document
+                .edit_object(ObjectId::new(owner, 0))?
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("fixture dictionary missing".into()))?
+                .insert(
+                    b"Private".to_vec(),
+                    OwnedObject::Reference(CowObjectHandle::Existing(ObjectId::new(target, 0))),
+                );
+            let original = document.write_compact()?;
+            assert_eq!(
+                strip_cidfont_type2_cmaps_after_dedup(
+                    &mut document,
+                    crate::FlateLevel::SIZE,
+                    None
+                )?
+                .cid_cmaps_removed,
+                0
+            );
+            assert_eq!(document.write_compact()?, original);
+        }
+        let mut document = EditDocument::from_bytes(input)?;
+        let descriptor = document
+            .current_owned_object(CowObjectHandle::Existing(ObjectId::new(7, 0)))?
+            .ok_or_else(|| Error::Invalid("fixture descriptor missing".into()))?;
+        document
+            .edit_object(ObjectId::new(6, 0))?
+            .as_dictionary_mut()
+            .ok_or_else(|| Error::Invalid("fixture font missing".into()))?
+            .insert(b"FontDescriptor".to_vec(), descriptor);
+        assert_eq!(
+            strip_cidfont_type2_cmaps_after_dedup(&mut document, crate::FlateLevel::SIZE, None)?
+                .cid_cmaps_removed,
+            1
+        );
+        assert!(!tags(document.decoded_stream_data(program)?.as_ref()).contains(b"cmap"));
+        Ok(())
+    }
+
+    #[test]
     fn hayro_direct_cid_descriptor_font_is_optimized() -> Result<()> {
         let input = hayro_direct_cid_font_fixture()?;
         let mut document = EditDocument::from_bytes(input)?;
@@ -3555,6 +2698,55 @@ mod tests {
         let mut reparsed = EditDocument::from_bytes(output)?;
         let second = strip_font_editing_tables(&mut reparsed, crate::FlateLevel::SIZE)?;
         assert_eq!(second.programs_optimized, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn font_table_rewrite_updates_decoded_length_and_preserves_non_font_consumers() -> Result<()> {
+        let input = hayro_font_fixture_with_filter_array(true)?;
+        let mut document = EditDocument::from_bytes(input.clone())?;
+        let graph = collect_font_usage_graph(&document)?;
+        let program = graph
+            .fontfile2_programs
+            .iter()
+            .copied()
+            .next()
+            .ok_or_else(|| Error::Invalid("fixture font program missing".into()))?;
+        document
+            .edit_handle(program)?
+            .as_dictionary_mut()
+            .ok_or_else(|| Error::Invalid("fixture stream missing".into()))?
+            .insert(b"Length1".to_vec(), OwnedObject::Integer(1));
+        assert_eq!(
+            strip_font_editing_tables(&mut document, crate::FlateLevel::SIZE)?.programs_optimized,
+            1
+        );
+        let decoded = document.decoded_stream_data(program)?;
+        let stream = document
+            .current_value(program)?
+            .ok_or_else(|| Error::Invalid("rewritten font missing".into()))?;
+        assert_eq!(
+            stream
+                .resolved_entry(&document, b"Length1")?
+                .and_then(|value| value.number()),
+            Some(crate::source::NumericValue::Integer(
+                i64::try_from(decoded.len())
+                    .map_err(|_| Error::Invalid("fixture length overflow".into()))?
+            ))
+        );
+        let mut document = EditDocument::from_bytes(input)?;
+        let catalog = document.source().catalog_id();
+        document
+            .edit_object(catalog)?
+            .as_dictionary_mut()
+            .ok_or_else(|| Error::Invalid("fixture catalog missing".into()))?
+            .insert(b"Private".to_vec(), OwnedObject::Reference(program));
+        let before = document.write_compact()?;
+        assert_eq!(
+            strip_font_editing_tables(&mut document, crate::FlateLevel::SIZE)?.programs_optimized,
+            0
+        );
+        assert_eq!(document.write_compact()?, before);
         Ok(())
     }
 
@@ -3689,6 +2881,40 @@ mod tests {
     }
 
     #[test]
+    fn sparse_cid_union_preserves_empty_notdef_and_addressable_empty_glyphs() -> Result<()> {
+        use write_fonts::read::{FontRef, TableProvider};
+        let bbox = [0_i16, 0, 100, 100];
+        let glyph1 = simple_test_glyph(1);
+        let glyph2 = simple_test_glyph(2);
+        let left = sparse_union_test_font(&[None, Some(glyph1.clone()), None, None], bbox)?;
+        let right = sparse_union_test_font(&[None, None, Some(glyph2.clone()), None], bbox)?;
+        let left_used = BTreeSet::from([1_u16, 3]);
+        let right_used = BTreeSet::from([2_u16, 3]);
+        let union = sfnt_union_sparse_glyphs(&[(&left, &left_used), (&right, &right_used)])
+            .ok_or_else(|| Error::Invalid("empty glyphs must not block union".into()))?;
+        let offsets = sfnt_glyph_offsets(&union)
+            .ok_or_else(|| Error::Invalid("invalid union loca".into()))?;
+        let font = FontRef::new(&union).map_err(|error| Error::Invalid(error.to_string()))?;
+        let glyf = font
+            .glyf()
+            .map_err(|error| Error::Invalid(error.to_string()))?
+            .offset_data()
+            .as_bytes();
+        assert_eq!(offsets[0], offsets[1]);
+        assert_eq!(&glyf[offsets[1]..offsets[2]], glyph1);
+        assert_eq!(&glyf[offsets[2]..offsets[3]], glyph2);
+        assert_eq!(offsets[3], offsets[4]);
+
+        // If a glyph is empty in a program that actually addresses it, it
+        // must not acquire another program's nonempty outline.
+        let conflicting = BTreeSet::from([1_u16, 2]);
+        assert!(
+            sfnt_union_sparse_glyphs(&[(&left, &conflicting), (&right, &right_used)]).is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn sparse_cid_union_rejects_same_gid_outline_conflict() -> Result<()> {
         let bbox = [0_i16, 0, 100, 100];
         let a = sparse_union_test_font(
@@ -3755,312 +2981,226 @@ mod tests {
     }
 
     #[test]
-    fn resource_less_type3_font_fails_glyph_usage_closed() -> Result<()> {
+    fn type3_charproc_uses_its_own_resources_before_font_or_page_resources() -> Result<()> {
+        for local_resources in [true, false] {
+            let mut document = EditDocument::from_bytes(type3_font_usage_fixture(local_resources))?;
+            let font_handle = CowObjectHandle::Existing(ObjectId::new(5, 0));
+            let original_program = CowObjectHandle::Existing(ObjectId::new(9, 0));
+            let new_program = CowObjectHandle::New(document.add_object(OwnedObject::Stream {
+                dictionary: OwnedDictionary::new(),
+                data: StreamData::Owned(vec![42].into()),
+            }));
+            // The font's local /F1 (when present) and the CharProc's local
+            // /F1 must be distinct. The same glyph code selects different
+            // programs depending on which scope is active.
+            let mut descriptor = document
+                .current_owned_object(CowObjectHandle::Existing(ObjectId::new(8, 0)))?
+                .ok_or_else(|| Error::Invalid("fixture descriptor missing".into()))?;
+            descriptor
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("invalid descriptor".into()))?
+                .insert(b"FontFile2".to_vec(), OwnedObject::Reference(new_program));
+            let descriptor = CowObjectHandle::New(document.add_object(descriptor));
+            let mut descendant = document
+                .current_owned_object(CowObjectHandle::Existing(ObjectId::new(7, 0)))?
+                .ok_or_else(|| Error::Invalid("fixture descendant missing".into()))?;
+            descendant
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("invalid descendant".into()))?
+                .insert(
+                    b"FontDescriptor".to_vec(),
+                    OwnedObject::Reference(descriptor),
+                );
+            let descendant = CowObjectHandle::New(document.add_object(descendant));
+            let mut font = document
+                .current_owned_object(CowObjectHandle::Existing(ObjectId::new(6, 0)))?
+                .ok_or_else(|| Error::Invalid("fixture font missing".into()))?;
+            font.as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("invalid font".into()))?
+                .insert(
+                    b"DescendantFonts".to_vec(),
+                    OwnedObject::array(vec![OwnedObject::Reference(descendant)]),
+                );
+            let font = CowObjectHandle::New(document.add_object(font));
+            let local_scope = OwnedObject::Dictionary(OwnedDictionary::from([(
+                b"Font".to_vec(),
+                OwnedObject::Dictionary(OwnedDictionary::from([(
+                    b"F1".to_vec(),
+                    OwnedObject::Reference(font),
+                )])),
+            )]));
+            document
+                .edit_object(ObjectId::new(10, 0))?
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("fixture CharProc missing".into()))?
+                .insert(b"Resources".to_vec(), local_scope);
+            let (identity, _) = font_glyph_usage(&document)?;
+            assert_eq!(identity.get(&new_program), Some(&BTreeSet::from([3])));
+            assert!(!identity.contains_key(&original_program));
+            // A second glyph, with no override, inherits the font's resource
+            // dictionary. Both usages have to be retained.
+            if local_resources {
+                let inherited_glyph =
+                    CowObjectHandle::New(document.add_object(OwnedObject::Stream {
+                        dictionary: OwnedDictionary::new(),
+                        data: StreamData::Owned(
+                            b"500 0 d0 BT /F1 10 Tf <0004> Tj ET".to_vec().into(),
+                        ),
+                    }));
+                let font_dict = document
+                    .edit_handle(font_handle)?
+                    .as_dictionary_mut()
+                    .ok_or_else(|| Error::Invalid("fixture Type3 font missing".into()))?;
+                let char_procs = font_dict
+                    .get_mut(b"CharProcs".as_slice())
+                    .and_then(OwnedObject::as_dictionary_mut)
+                    .ok_or_else(|| Error::Invalid("fixture CharProcs missing".into()))?;
+                char_procs.insert(b"B".to_vec(), OwnedObject::Reference(inherited_glyph));
+                let (identity, _) = font_glyph_usage(&document)?;
+                assert_eq!(identity.get(&new_program), Some(&BTreeSet::from([3])));
+                assert_eq!(identity.get(&original_program), Some(&BTreeSet::from([4])));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_forms_preserve_inherited_font_state_and_all_resource_bindings() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F 7 0 R >> /XObject << /Nested 15 0 R /Empty 16 0 R >> /ExtGState << /GS << /Font [8 0 R 10] >> >> >> /Contents 5 0 R >>")?;
+        pdf.object(4, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F 8 0 R >> /XObject << /Nested 15 0 R /Empty 16 0 R >> >> /Contents 6 0 R >>")?;
+        pdf.stream(
+            5,
+            b"",
+            b"BT /F 10 Tf <0001> Tj q /GS gs <0005> Tj Q <0006> Tj ET /Nested Do /Empty Do",
+        )?;
+        pdf.stream(6, b"", b"BT /F 10 Tf <0001> Tj ET /Nested Do /Empty Do")?;
+        pdf.object(
+            7,
+            b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [9 0 R] >>",
+        )?;
+        pdf.object(
+            8,
+            b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [10 0 R] >>",
+        )?;
+        pdf.object(
+            9,
+            b"<< /Type /Font /Subtype /CIDFontType2 /FontDescriptor 11 0 R >>",
+        )?;
+        pdf.object(
+            10,
+            b"<< /Type /Font /Subtype /CIDFontType2 /FontDescriptor 12 0 R >>",
+        )?;
+        pdf.object(11, b"<< /Type /FontDescriptor /FontFile2 13 0 R >>")?;
+        pdf.object(12, b"<< /Type /FontDescriptor /FontFile2 14 0 R >>")?;
+        pdf.stream(13, b"", b"font A")?;
+        pdf.stream(14, b"", b"font B")?;
+        pdf.stream(
+            15,
+            b"/Type /XObject /Subtype /Form /BBox [0 0 100 100]",
+            b"BT <0002> Tj /F 10 Tf <0003> Tj ET",
+        )?;
+        pdf.stream(
+            16,
+            b"/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>",
+            b"BT <0004> Tj ET",
+        )?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let (identity, _) = font_glyph_usage(&document)?;
+        let first = CowObjectHandle::Existing(ObjectId::new(13, 0));
+        let second = CowObjectHandle::Existing(ObjectId::new(14, 0));
+        assert_eq!(identity.get(&first), Some(&BTreeSet::from([1, 2, 3, 4, 6])));
+        assert_eq!(
+            identity.get(&second),
+            Some(&BTreeSet::from([1, 2, 3, 4, 5]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn appearance_states_and_soft_mask_groups_without_form_subtypes_preserve_glyphs() -> Result<()>
+    {
+        use crate::test_support::ClassicPdfBuilder;
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F 5 0 R >> /ExtGState << /GS 12 0 R >> >> /Annots [8 0 R] /Contents 4 0 R >>")?;
+        pdf.stream(4, b"", b"BT /F 10 Tf <0001> Tj ET /GS gs")?;
+        pdf.object(
+            5,
+            b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [6 0 R] >>",
+        )?;
+        pdf.object(
+            6,
+            b"<< /Type /Font /Subtype /CIDFontType2 /FontDescriptor 7 0 R >>",
+        )?;
+        pdf.object(7, b"<< /Type /FontDescriptor /FontFile2 14 0 R >>")?;
+        pdf.object(8, b"<< /Type /Annot /Subtype /Widget /Rect [0 0 10 10] /AS /On /AP << /N 9 0 R /R 11 0 R >> >>")?;
+        pdf.object(9, b"<< /On 10 0 R /Off 11 0 R >>")?;
+        pdf.stream(10, b"/BBox [0 0 10 10]", b"BT /F 10 Tf <0002> Tj ET")?;
+        pdf.stream(11, b"/BBox [0 0 10 10]", b"BT /F 10 Tf <0003> Tj ET")?;
+        pdf.object(12, b"<< /SMask << /S /Alpha /G 13 0 R >> >>")?;
+        pdf.stream(
+            13,
+            b"/BBox [0 0 100 100] /Group << /S /Transparency >>",
+            b"BT /F 10 Tf <0004> Tj ET",
+        )?;
+        pdf.stream(14, b"", b"font")?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let (identity, _) = font_glyph_usage(&document)?;
+        let program = CowObjectHandle::Existing(ObjectId::new(14, 0));
+        assert_eq!(identity.get(&program), Some(&BTreeSet::from([1, 2, 3, 4])));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_multiple_descendants_do_not_supply_a_false_glyph_proof() -> Result<()> {
+        let mut document = EditDocument::from_bytes(dense_cidfont_fixture()?)?;
+        let program = CowObjectHandle::Existing(ObjectId::new(5, 0));
+        let (before, _) = font_glyph_usage(&document)?;
+        assert_eq!(before.get(&program), Some(&BTreeSet::from([3])));
+
+        let descendant = OwnedObject::Reference(CowObjectHandle::Existing(ObjectId::new(7, 0)));
+        let malformed = CowObjectHandle::New(document.add_object(OwnedObject::Dictionary(
+            OwnedDictionary::from([
+                (b"Type".to_vec(), OwnedObject::Name(b"Font".to_vec())),
+                (b"Subtype".to_vec(), OwnedObject::Name(b"Type0".to_vec())),
+                (
+                    b"Encoding".to_vec(),
+                    OwnedObject::Name(b"Identity-H".to_vec()),
+                ),
+                (
+                    b"DescendantFonts".to_vec(),
+                    OwnedObject::array(vec![descendant.clone(), descendant]),
+                ),
+            ]),
+        )));
+        let fonts = document
+            .edit_object(ObjectId::new(3, 0))?
+            .as_dictionary_mut()
+            .and_then(|page| page.get_mut(b"Resources".as_slice()))
+            .and_then(OwnedObject::as_dictionary_mut)
+            .and_then(|resources| resources.get_mut(b"Font".as_slice()))
+            .and_then(OwnedObject::as_dictionary_mut)
+            .ok_or_else(|| Error::Invalid("fixture font resources missing".into()))?;
+        fonts.insert(b"Malformed".to_vec(), OwnedObject::Reference(malformed));
+        let (identity, _) = font_glyph_usage(&document)?;
+        assert!(identity.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn resource_less_type3_font_resolves_possible_caller_resources() -> Result<()> {
         let document = EditDocument::from_bytes(type3_font_usage_fixture(false))?;
         let (identity, winansi) = font_glyph_usage(&document)?;
-        assert!(identity.is_empty());
+        assert_eq!(
+            identity.get(&CowObjectHandle::Existing(ObjectId::new(9, 0))),
+            Some(&BTreeSet::from([3]))
+        );
         assert!(winansi.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn identity_usage_scanner_restores_font_across_graphics_state() -> Result<()> {
-        let first = CowObjectHandle::Existing(ObjectId::new(20, 0));
-        let second = CowObjectHandle::Existing(ObjectId::new(21, 0));
-        let fonts = HashMap::from([
-            (
-                b"F1".to_vec(),
-                CidFontGlyphSpec {
-                    program: first,
-                    mapping: CidToGidMapping::Identity,
-                },
-            ),
-            (
-                b"F2".to_vec(),
-                CidFontGlyphSpec {
-                    program: second,
-                    mapping: CidToGidMapping::Identity,
-                },
-            ),
-        ]);
-        let neutral_ext_gstates = BTreeSet::new();
-        let mut scanner = IdentityCidGlyphScanner {
-            fonts: &fonts,
-            font_neutral_ext_gstates: &neutral_ext_gstates,
-            selection: FontSelectionState::default(),
-            used: HashMap::new(),
-            unsafe_programs: BTreeSet::new(),
-            unknown_font_text: false,
-        };
-        let content = b"/F1 10 Tf <0001> Tj q /F2 10 Tf <0002> Tj Q <0003> Tj";
-        let stopped = crate::content_stream::visit_instructions(content, |instruction| {
-            scanner.instruction(content, instruction);
-            Ok(())
-        })?;
-        assert!(!stopped);
-        assert_eq!(scanner.used.get(&first), Some(&BTreeSet::from([1_u16, 3])));
-        assert_eq!(scanner.used.get(&second), Some(&BTreeSet::from([2_u16])));
-        assert!(!scanner.unknown_font_text);
-        Ok(())
-    }
-
-    #[test]
-    fn identity_usage_scanner_keeps_font_across_font_neutral_ext_gstate() -> Result<()> {
-        let program = CowObjectHandle::Existing(ObjectId::new(20, 0));
-        let fonts = HashMap::from([(
-            b"F1".to_vec(),
-            CidFontGlyphSpec {
-                program,
-                mapping: CidToGidMapping::Identity,
-            },
-        )]);
-        let neutral_ext_gstates = BTreeSet::from([b"GS1".to_vec()]);
-        let mut scanner = IdentityCidGlyphScanner {
-            fonts: &fonts,
-            font_neutral_ext_gstates: &neutral_ext_gstates,
-            selection: FontSelectionState::default(),
-            used: HashMap::new(),
-            unsafe_programs: BTreeSet::new(),
-            unknown_font_text: false,
-        };
-        let content = b"/F1 10 Tf <0001> Tj /GS1 gs <0002> Tj";
-        let stopped = crate::content_stream::visit_instructions(content, |instruction| {
-            scanner.instruction(content, instruction);
-            Ok(())
-        })?;
-        assert!(!stopped);
-        assert!(!scanner.unknown_font_text);
-        assert_eq!(
-            scanner.used.get(&program),
-            Some(&BTreeSet::from([1_u16, 2]))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn identity_usage_scanner_fails_closed_after_unknown_ext_gstate_font() -> Result<()> {
-        let program = CowObjectHandle::Existing(ObjectId::new(20, 0));
-        let fonts = HashMap::from([(
-            b"F1".to_vec(),
-            CidFontGlyphSpec {
-                program,
-                mapping: CidToGidMapping::Identity,
-            },
-        )]);
-        let neutral_ext_gstates = BTreeSet::new();
-        let mut scanner = IdentityCidGlyphScanner {
-            fonts: &fonts,
-            font_neutral_ext_gstates: &neutral_ext_gstates,
-            selection: FontSelectionState::default(),
-            used: HashMap::new(),
-            unsafe_programs: BTreeSet::new(),
-            unknown_font_text: false,
-        };
-        let content = b"/F1 10 Tf <0001> Tj /GS1 gs <0002> Tj";
-        let stopped = crate::content_stream::visit_instructions(content, |instruction| {
-            scanner.instruction(content, instruction);
-            Ok(())
-        })?;
-        assert!(!stopped);
-        assert!(scanner.unknown_font_text);
-        assert_eq!(scanner.used.get(&program), Some(&BTreeSet::from([1_u16])));
-        Ok(())
-    }
-
-    #[test]
-    fn identity_usage_scanner_unions_raw_and_normalized_carriage_return_codes() -> Result<()> {
-        let program = CowObjectHandle::Existing(ObjectId::new(20, 0));
-        let fonts = HashMap::from([(
-            b"F1".to_vec(),
-            CidFontGlyphSpec {
-                program,
-                mapping: CidToGidMapping::Identity,
-            },
-        )]);
-        let neutral_ext_gstates = BTreeSet::new();
-        let mut scanner = IdentityCidGlyphScanner {
-            fonts: &fonts,
-            font_neutral_ext_gstates: &neutral_ext_gstates,
-            selection: FontSelectionState::default(),
-            used: HashMap::new(),
-            unsafe_programs: BTreeSet::new(),
-            unknown_font_text: false,
-        };
-        let content = b"/F1 10 Tf <0001> Tj (\x02\r) Tj <0002> Tj";
-        let stopped = crate::content_stream::visit_instructions(content, |instruction| {
-            scanner.instruction(content, instruction);
-            Ok(())
-        })?;
-        assert!(!stopped);
-        assert_eq!(
-            scanner.used.get(&program),
-            Some(&BTreeSet::from([1_u16, 2, 0x020a, 0x020d]))
-        );
-        assert!(!scanner.unsafe_programs.contains(&program));
-        Ok(())
-    }
-
-    #[test]
-    fn identity_usage_scanner_unions_raw_cr_codes_inside_tj_array() -> Result<()> {
-        let program = CowObjectHandle::Existing(ObjectId::new(20, 0));
-        let fonts = HashMap::from([(
-            b"F1".to_vec(),
-            CidFontGlyphSpec {
-                program,
-                mapping: CidToGidMapping::Identity,
-            },
-        )]);
-        let neutral_ext_gstates = BTreeSet::new();
-        let mut scanner = IdentityCidGlyphScanner {
-            fonts: &fonts,
-            font_neutral_ext_gstates: &neutral_ext_gstates,
-            selection: FontSelectionState::default(),
-            used: HashMap::new(),
-            unsafe_programs: BTreeSet::new(),
-            unknown_font_text: false,
-        };
-        let content = b"/F1 10 Tf [<0001> 20 (\x02\r) -10 <0002>] TJ";
-        let stopped = crate::content_stream::visit_instructions(content, |instruction| {
-            scanner.instruction(content, instruction);
-            Ok(())
-        })?;
-        assert!(!stopped);
-        assert_eq!(
-            scanner.used.get(&program),
-            Some(&BTreeSet::from([1_u16, 2, 0x020a, 0x020d]))
-        );
-        assert!(!scanner.unsafe_programs.contains(&program));
-        Ok(())
-    }
-
-    #[test]
-    fn identity_usage_scanner_unions_raw_cr_codes_in_double_quote_operator() -> Result<()> {
-        let program = CowObjectHandle::Existing(ObjectId::new(20, 0));
-        let fonts = HashMap::from([(
-            b"F1".to_vec(),
-            CidFontGlyphSpec {
-                program,
-                mapping: CidToGidMapping::Identity,
-            },
-        )]);
-        let neutral_ext_gstates = BTreeSet::new();
-        let mut scanner = IdentityCidGlyphScanner {
-            fonts: &fonts,
-            font_neutral_ext_gstates: &neutral_ext_gstates,
-            selection: FontSelectionState::default(),
-            used: HashMap::new(),
-            unsafe_programs: BTreeSet::new(),
-            unknown_font_text: false,
-        };
-        let content = b"/F1 10 Tf 0 0 (\x02\r) \"";
-        let stopped = crate::content_stream::visit_instructions(content, |instruction| {
-            scanner.instruction(content, instruction);
-            Ok(())
-        })?;
-        assert!(!stopped);
-        assert_eq!(
-            scanner.used.get(&program),
-            Some(&BTreeSet::from([0x020a_u16, 0x020d]))
-        );
-        assert!(!scanner.unsafe_programs.contains(&program));
-        Ok(())
-    }
-
-    #[test]
-    fn identity_usage_scanner_fails_closed_on_raw_crlf_literal() -> Result<()> {
-        let program = CowObjectHandle::Existing(ObjectId::new(20, 0));
-        let fonts = HashMap::from([(
-            b"F1".to_vec(),
-            CidFontGlyphSpec {
-                program,
-                mapping: CidToGidMapping::Identity,
-            },
-        )]);
-        let neutral_ext_gstates = BTreeSet::new();
-        let mut scanner = IdentityCidGlyphScanner {
-            fonts: &fonts,
-            font_neutral_ext_gstates: &neutral_ext_gstates,
-            selection: FontSelectionState::default(),
-            used: HashMap::new(),
-            unsafe_programs: BTreeSet::new(),
-            unknown_font_text: false,
-        };
-        let content = b"/F1 10 Tf (\x02\r\n\x03) Tj";
-        let stopped = crate::content_stream::visit_instructions(content, |instruction| {
-            scanner.instruction(content, instruction);
-            Ok(())
-        })?;
-        assert!(!stopped);
-        assert!(scanner.unsafe_programs.contains(&program));
-        Ok(())
-    }
-
-    #[test]
-    fn raw_literal_cr_decoder_preserves_raw_bytes_and_pdf_escapes() {
-        let raw = b"[(A\\(B\\)) 10 (\x02\r) (\\101\\n)]";
-        assert!(raw_operand_contains_unescaped_literal_cr(raw));
-        assert_eq!(
-            decode_raw_literal_strings_preserving_cr(raw),
-            Some(vec![b"A(B)".to_vec(), b"\x02\r".to_vec(), b"A\n".to_vec()])
-        );
-        assert!(!raw_operand_contains_unescaped_literal_cr(b"(\\rB)"));
-        assert!(!raw_operand_contains_unescaped_literal_cr(b"(A)\r(B)"));
-        assert!(!raw_operand_contains_unescaped_literal_cr(b"(A\\\rB)"));
-        assert_eq!(decode_raw_literal_strings_preserving_cr(b"(A\r\nB)"), None);
-        assert_eq!(decode_raw_literal_strings_preserving_cr(b"(\\777)"), None);
-    }
-
-    #[test]
-    fn winansi_usage_scanner_restores_font_across_graphics_state() -> Result<()> {
-        let first = CowObjectHandle::Existing(ObjectId::new(20, 0));
-        let second = CowObjectHandle::Existing(ObjectId::new(21, 0));
-        let fonts = HashMap::from([(b"F1".to_vec(), first), (b"F2".to_vec(), second)]);
-        let neutral_ext_gstates = BTreeSet::new();
-        let mut scanner = WinAnsiCodeScanner {
-            fonts: &fonts,
-            font_neutral_ext_gstates: &neutral_ext_gstates,
-            selection: FontSelectionState::default(),
-            used: HashMap::new(),
-            unsafe_programs: BTreeSet::new(),
-            unknown_font_text: false,
-        };
-        let stopped = crate::content_stream::visit_instructions(
-            b"/F1 10 Tf (A) Tj q /F2 10 Tf (B) Tj Q (C) Tj",
-            |instruction| {
-                scanner.instruction(instruction);
-                Ok(())
-            },
-        )?;
-        assert!(!stopped);
-        assert_eq!(scanner.used.get(&first), Some(&BTreeSet::from(*b"AC")));
-        assert_eq!(scanner.used.get(&second), Some(&BTreeSet::from(*b"B")));
-        assert!(!scanner.unknown_font_text);
-        Ok(())
-    }
-
-    #[test]
-    fn winansi_usage_scanner_fails_closed_after_unknown_ext_gstate_font() -> Result<()> {
-        let program = CowObjectHandle::Existing(ObjectId::new(20, 0));
-        let fonts = HashMap::from([(b"F1".to_vec(), program)]);
-        let neutral_ext_gstates = BTreeSet::new();
-        let mut scanner = WinAnsiCodeScanner {
-            fonts: &fonts,
-            font_neutral_ext_gstates: &neutral_ext_gstates,
-            selection: FontSelectionState::default(),
-            used: HashMap::new(),
-            unsafe_programs: BTreeSet::new(),
-            unknown_font_text: false,
-        };
-        let stopped = crate::content_stream::visit_instructions(
-            b"/F1 10 Tf (A) Tj /GS1 gs (B) Tj",
-            |instruction| {
-                scanner.instruction(instruction);
-                Ok(())
-            },
-        )?;
-        assert!(!stopped);
-        assert!(scanner.unknown_font_text);
-        assert_eq!(scanner.used.get(&program), Some(&BTreeSet::from(*b"A")));
         Ok(())
     }
 
@@ -4071,6 +3211,32 @@ mod tests {
         glyph[10..12].copy_from_slice(&1_u16.to_be_bytes());
         glyph[12..14].copy_from_slice(&component_gid.to_be_bytes());
         glyph
+    }
+
+    #[test]
+    fn dense_compaction_rejects_out_of_range_gids_and_directory_aliases() -> Result<()> {
+        let document = EditDocument::from_bytes(dense_cidfont_fixture()?)?;
+        let source =
+            document.decoded_stream_data(CowObjectHandle::Existing(ObjectId::new(5, 0)))?;
+        let requested = BTreeSet::from([3]);
+        let valid = crate::font_subset::compact_glyph_ids(&source, &requested)
+            .ok_or_else(|| Error::Invalid("valid fixture should compact".into()))?;
+        assert_eq!(valid.old_to_new.get(&3), Some(&1));
+        assert!(crate::font_subset::compact_glyph_ids(&source, &BTreeSet::from([4])).is_none());
+
+        let font = write_fonts::read::FontRef::new(&source)
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let index = font
+            .table_directory()
+            .table_records()
+            .iter()
+            .position(|record| record.tag().to_be_bytes() == *b"glyf")
+            .ok_or_else(|| Error::Invalid("fixture glyph table missing".into()))?;
+        let mut corrupted = source.clone();
+        let offset = 12 + index * 16 + 8;
+        corrupted[offset..offset + 4].copy_from_slice(&12_u32.to_be_bytes());
+        assert!(crate::font_subset::compact_glyph_ids(&corrupted, &requested).is_none());
+        Ok(())
     }
 
     #[test]
@@ -4489,8 +3655,7 @@ mod tests {
             };
             let encoded = crate::stream_codec::encode_flate(&sparse, crate::FlateLevel::SIZE)
                 .map_err(|error| Error::Invalid(format!("fixture flate encode failed: {error}")))?;
-            replace_current_stream_data(&mut document, program, encoded, true)?;
-            set_font_program_length1(&mut document, program, sparse.len())?;
+            replace_font_program_data(&mut document, program, encoded, true, sparse.len(), true)?;
         }
 
         let dedup = crate::dedup::canonicalize_font_program_streams(&mut document)?;
