@@ -1,7 +1,7 @@
 use crate::jpeg::strip_jpeg_metadata;
 use crate::{
-    EditDocument, ObjectHandle as CowObjectHandle, OwnedDictionary, OwnedObject, PrivacyConfig,
-    PrivacyLevel, Result, StreamData,
+    EditDocument, ObjectHandle as CowObjectHandle, OwnedObject, PrivacyConfig, PrivacyLevel,
+    Result, StreamData,
 };
 use crate::{
     direct_object::{
@@ -104,6 +104,17 @@ impl DirectObjectVisitor for PrivacyRemovalVisitor<'_> {
             if dictionary.raw_value(b"Thumb").is_some() {
                 keys.push((b"Thumb", "thumbnail"));
             }
+            if self.cfg.remove_attachments {
+                for (key, label) in [
+                    (b"AF".as_slice(), "associated-files"),
+                    (b"EF".as_slice(), "embedded-file-specification"),
+                    (b"RF".as_slice(), "related-files"),
+                ] {
+                    if dictionary.raw_value(key).is_some() {
+                        keys.push((key, label));
+                    }
+                }
+            }
             if self.cfg.remove_active_content {
                 if dictionary.raw_value(b"AA").is_some() {
                     keys.push((b"AA", "additional-actions"));
@@ -197,11 +208,14 @@ pub fn scrub_edit_document_cos_privacy(
 
     scrub_reachable_cos_privacy(document, cfg, &mut stats)?;
 
-    if cfg.level == PrivacyLevel::BestEffort && cfg.remove_active_content {
-        scrub_catalog_javascript_name_tree(document, &mut stats)?;
-    }
-    if cfg.level == PrivacyLevel::BestEffort && cfg.remove_attachments {
-        scrub_catalog_attachments(document, &mut stats)?;
+    if cfg.level == PrivacyLevel::BestEffort {
+        if cfg.remove_active_content || cfg.remove_attachments {
+            scrub_catalog_name_trees(document, cfg, &mut stats)?;
+        }
+        if cfg.remove_attachments {
+            let removed = crate::preservation::drop_file_attachment_annotations(document)?;
+            stats.add("file-attachment-annotations", removed);
+        }
     }
     if cfg.level == PrivacyLevel::BestEffort && (cfg.remove_signatures || cfg.remove_form_values) {
         scrub_form_values(document, cfg, &mut stats)?;
@@ -219,9 +233,9 @@ pub fn scrub_edit_document_cos_privacy(
 
 fn count_embedded_file_name_tree_entries(
     document: &EditDocument,
-    value: &OwnedObject,
+    value: CurrentValue<'_>,
 ) -> Result<usize> {
-    let mut pending = vec![CurrentValue::Owned(value)];
+    let mut pending = vec![value];
     let mut seen = BTreeSet::new();
     let mut count = 0usize;
     while let Some(node) = pending.pop() {
@@ -250,75 +264,44 @@ fn count_embedded_file_name_tree_entries(
     Ok(count)
 }
 
-fn scrub_catalog_attachments(document: &mut EditDocument, stats: &mut ScrubStats) -> Result<()> {
-    let catalog_handle = CowObjectHandle::Existing(document.source().catalog_id());
-    let Some(snapshot) = document.current_owned_object(catalog_handle)? else {
+fn scrub_catalog_name_trees(
+    document: &mut EditDocument,
+    cfg: &PrivacyConfig,
+    stats: &mut ScrubStats,
+) -> Result<()> {
+    let target = DirectObjectTarget {
+        root: CowObjectHandle::Existing(document.source().catalog_id()),
+        path: vec![DirectPathStep::DictKey(b"Names".to_vec())],
+    };
+    let Some((target, names)) = target.resolve(document)? else {
         return Ok(());
     };
-    let Some(catalog) = snapshot.as_dictionary() else {
+    if !names.is_dictionary() {
         return Ok(());
-    };
-    let names = catalog.get(b"Names".as_slice()).cloned();
-    let associated = catalog.contains_key(b"AF".as_slice());
-
-    if let Some(names) = names {
-        let embedded_value = match &names {
-            OwnedObject::Reference(handle) => {
-                document.current_owned_object(*handle)?.and_then(|object| {
-                    object
-                        .as_dictionary()
-                        .and_then(|dict| dict.get(b"EmbeddedFiles".as_slice()).cloned())
-                })
-            }
-            OwnedObject::Dictionary(dict) => dict.get(b"EmbeddedFiles".as_slice()).cloned(),
-            _ => None,
-        };
-        let embedded_count = if let Some(value) = embedded_value.as_ref() {
-            count_embedded_file_name_tree_entries(document, value)?
-        } else {
-            0
-        };
-        match names {
-            OwnedObject::Reference(handle) => match handle {
-                CowObjectHandle::Existing(id) => {
-                    if let Some(dictionary) = document.edit_object(id)?.as_dictionary_mut()
-                        && dictionary.remove(b"EmbeddedFiles".as_slice()).is_some()
-                    {
-                        stats.bump("embedded-file-name-tree");
-                        stats.add("embedded-file", embedded_count);
-                    }
-                }
-                CowObjectHandle::New(id) => {
-                    if let Ok(object) = document.edit_added_object(id)
-                        && let Some(dictionary) = object.as_dictionary_mut()
-                        && dictionary.remove(b"EmbeddedFiles".as_slice()).is_some()
-                    {
-                        stats.bump("embedded-file-name-tree");
-                        stats.add("embedded-file", embedded_count);
-                    }
-                }
-            },
-            OwnedObject::Dictionary(_) => {
-                let catalog_id = document.source().catalog_id();
-                if let Some(catalog) = document.edit_object(catalog_id)?.as_dictionary_mut()
-                    && let Some(OwnedObject::Dictionary(names)) =
-                        catalog.get_mut(b"Names".as_slice())
-                    && names.remove(b"EmbeddedFiles".as_slice()).is_some()
-                {
-                    stats.bump("embedded-file-name-tree");
-                    stats.add("embedded-file", embedded_count);
-                }
-            }
-            _ => {}
-        }
     }
-    if associated {
-        let catalog_id = document.source().catalog_id();
-        if let Some(catalog) = document.edit_object(catalog_id)?.as_dictionary_mut()
-            && catalog.remove(b"AF".as_slice()).is_some()
-        {
-            stats.bump("associated-files");
-        }
+    let javascript = cfg.remove_active_content && names.dictionary_entry(b"JavaScript").is_some();
+    let embedded = if cfg.remove_attachments {
+        names
+            .dictionary_entry(b"EmbeddedFiles")
+            .map(|value| count_embedded_file_name_tree_entries(document, value))
+            .transpose()?
+    } else {
+        None
+    };
+    if !javascript && embedded.is_none() {
+        return Ok(());
+    }
+    let Some(dictionary) = target.dictionary_mut(document)? else {
+        return Ok(());
+    };
+    if javascript && dictionary.remove(b"JavaScript".as_slice()).is_some() {
+        stats.bump("javascript-name-tree");
+    }
+    if let Some(count) = embedded
+        && dictionary.remove(b"EmbeddedFiles".as_slice()).is_some()
+    {
+        stats.bump("embedded-file-name-tree");
+        stats.add("embedded-file", count);
     }
     Ok(())
 }
@@ -529,69 +512,10 @@ fn scrub_jpeg_metadata(
     Ok(())
 }
 
-fn scrub_catalog_javascript_name_tree(
-    document: &mut EditDocument,
-    stats: &mut ScrubStats,
-) -> Result<()> {
-    let catalog = CowObjectHandle::Existing(document.source().catalog_id());
-    let Some(catalog_object) = document.current_owned_object(catalog)? else {
-        return Ok(());
-    };
-    let Some(catalog_dictionary) = catalog_object.as_dictionary() else {
-        return Ok(());
-    };
-    let Some(names) = catalog_dictionary.get(b"Names".as_slice()).cloned() else {
-        return Ok(());
-    };
-
-    match names {
-        OwnedObject::Reference(handle) => {
-            let Some(names_object) = document.current_owned_object(handle)? else {
-                return Ok(());
-            };
-            let Some(names_dictionary) = names_object.as_dictionary() else {
-                return Ok(());
-            };
-            if !names_dictionary.contains_key(b"JavaScript".as_slice()) {
-                return Ok(());
-            }
-            match handle {
-                CowObjectHandle::Existing(id) => {
-                    if let Some(dictionary) = document.edit_object(id)?.as_dictionary_mut()
-                        && dictionary.remove(b"JavaScript".as_slice()).is_some()
-                    {
-                        stats.bump("javascript-name-tree");
-                    }
-                }
-                CowObjectHandle::New(id) => {
-                    if let Ok(object) = document.edit_added_object(id)
-                        && let Some(dictionary) = object.as_dictionary_mut()
-                        && dictionary.remove(b"JavaScript".as_slice()).is_some()
-                    {
-                        stats.bump("javascript-name-tree");
-                    }
-                }
-            }
-        }
-        OwnedObject::Dictionary(_) => {
-            let catalog_id = document.source().catalog_id();
-            if let Some(catalog_dictionary) = document.edit_object(catalog_id)?.as_dictionary_mut()
-                && let Some(OwnedObject::Dictionary(names_dictionary)) =
-                    catalog_dictionary.get_mut(b"Names".as_slice())
-                && names_dictionary.remove(b"JavaScript".as_slice()).is_some()
-            {
-                stats.bump("javascript-name-tree");
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Error, SourcePdf, test_support::ClassicPdfBuilder};
+    use crate::{Error, OwnedDictionary, SourcePdf, test_support::ClassicPdfBuilder};
 
     fn privacy_fixture() -> Result<Vec<u8>> {
         let mut pdf = ClassicPdfBuilder::new();
@@ -758,35 +682,34 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn form_scrub_follows_inheritance_and_direct_fields_beyond_old_depth_limit() -> Result<()> {
-        struct FieldProbe {
-            values: BTreeMap<Vec<u8>, [bool; 3]>,
-            signature_dictionaries: usize,
-        }
-        impl DirectObjectVisitor for FieldProbe {
-            fn visit_dictionary(
-                &mut self,
-                document: &EditDocument,
-                _: CowObjectHandle,
-                _: &[DirectPathStep],
-                dictionary: DirectDictionaryView<'_, '_>,
-            ) -> Result<DirectWalkControl> {
-                if let Some(name) = dictionary.raw_value(b"T")
-                    && let Some(name) = name.string()
-                {
-                    self.values.insert(
-                        name.to_vec(),
-                        FORM_VALUE_KEYS.map(|key| dictionary.raw_value(key).is_some()),
-                    );
-                }
-                if dictionary.resolved_name_is(document, b"Type", b"Sig")? {
-                    self.signature_dictionaries += 1;
-                }
-                Ok(DirectWalkControl::Descend)
+    struct FieldProbe {
+        values: BTreeMap<Vec<u8>, [bool; 3]>,
+        signature_dictionaries: usize,
+    }
+    impl DirectObjectVisitor for FieldProbe {
+        fn visit_dictionary(
+            &mut self,
+            document: &EditDocument,
+            _: CowObjectHandle,
+            _: &[DirectPathStep],
+            dictionary: DirectDictionaryView<'_, '_>,
+        ) -> Result<DirectWalkControl> {
+            if let Some(name) = dictionary.raw_value(b"T")
+                && let Some(name) = name.string()
+            {
+                self.values.insert(
+                    name.to_vec(),
+                    FORM_VALUE_KEYS.map(|key| dictionary.raw_value(key).is_some()),
+                );
             }
+            if dictionary.resolved_name_is(document, b"Type", b"Sig")? {
+                self.signature_dictionaries += 1;
+            }
+            Ok(DirectWalkControl::Descend)
         }
+    }
 
+    fn inherited_form_fixture() -> Result<Vec<u8>> {
         let mut pdf = ClassicPdfBuilder::new();
         pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields 4 0 R >> /Perms << /DocMDP 145 0 R >> /DSS << /Certs [146 0 R] >> /Extra << /T (unrelated) /FT /Tx /V (keep) >> >>")?;
         pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
@@ -807,7 +730,12 @@ mod tests {
         pdf.object(144, b"<< /Type /Sig /Contents (signature contents) >>")?;
         pdf.object(145, b"<< /Type /Sig /Contents (certification signature) >>")?;
         pdf.stream(146, b"", b"certificate")?;
-        let input = pdf.finish(1)?;
+        pdf.finish(1)
+    }
+
+    #[test]
+    fn form_scrub_follows_inheritance_and_direct_fields_beyond_old_depth_limit() -> Result<()> {
+        let input = inherited_form_fixture()?;
         for (remove_signatures, remove_form_values) in [(true, false), (false, true), (true, true)]
         {
             let mut document = EditDocument::from_bytes(input.clone())?;
@@ -872,6 +800,168 @@ mod tests {
                     0
                 }
             );
+        }
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct AttachmentProbe {
+        streams: usize,
+        file_specs: usize,
+    }
+    impl DirectObjectVisitor for AttachmentProbe {
+        fn visit_dictionary(
+            &mut self,
+            document: &EditDocument,
+            _: CowObjectHandle,
+            _: &[DirectPathStep],
+            dictionary: DirectDictionaryView<'_, '_>,
+        ) -> Result<DirectWalkControl> {
+            if dictionary.resolved_name_is(document, b"Type", b"EmbeddedFile")? {
+                self.streams += 1;
+            }
+            if dictionary.resolved_name_is(document, b"Type", b"Filespec")? {
+                self.file_specs += 1;
+                assert!(dictionary.raw_value(b"EF").is_none());
+                assert!(dictionary.raw_value(b"RF").is_none());
+            }
+            Ok(DirectWalkControl::Descend)
+        }
+    }
+
+    fn associated_attachment_fixture() -> Result<Vec<u8>> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(
+            1,
+            b"<< /Type /Catalog /Pages 2 0 R /Names 20 0 R /AF [7 0 R] /Extra 10 0 R >>",
+        )?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /AF [8 0 R] /Resources << /XObject << /AF 5 0 R /EF 5 0 R /RF 5 0 R >> >> /Annots 4 0 R >>")?;
+        pdf.object(4, b"[6 0 R 11 0 R << /Subtype /FileAttachment /Rect [10 10 20 20] /FS << /Type /Filespec /F (direct.txt) /EF << /F 13 0 R >> >> >> 12 0 R 21 0 R 22 0 R]")?;
+        pdf.stream(
+            5,
+            b"/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >> /AF [17 0 R]",
+            b"q Q",
+        )?;
+        pdf.object(6, b"<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 10 10] /FS 7 0 R /Popup 11 0 R >>")?;
+        pdf.object(7, b"<< /Type /Filespec /F (private.txt) /EF << /F 14 0 R >> /RF << /F [(related.txt) 15 0 R] >> >>")?;
+        // /Type is optional in file specifications.
+        pdf.object(8, b"<< /F (page.txt) /EF << /F 16 0 R >> >>")?;
+        pdf.object(10, b"<< /Nested [<< /AF [17 0 R] >>] /FileRef 7 0 R >>")?;
+        pdf.object(
+            11,
+            b"<< /Subtype /Popup /Parent 6 0 R /Rect [20 20 30 30] >>",
+        )?;
+        pdf.object(
+            12,
+            b"<< /Subtype /Link /Rect [30 30 40 40] /A << /S /URI /URI (https://example.org) >> >>",
+        )?;
+        for id in 13..=16 {
+            pdf.stream(id, b"/Type /EmbeddedFile", b"private attachment payload")?;
+        }
+        pdf.object(
+            17,
+            b"<< /Type /Filespec /F (form.txt) /EF << /F 18 0 R >> >>",
+        )?;
+        pdf.stream(18, b"/Type /EmbeddedFile", b"private attachment payload")?;
+        pdf.object(20, b"<< /EmbeddedFiles << /Names [(first) 7 0 R (second) 8 0 R] >> /JavaScript << /Names [(keep-or-remove) << /S /JavaScript /JS (test) >>] >> /Dests << /Names [(keep) [3 0 R /Fit]] >> >>")?;
+        pdf.object(
+            21,
+            b"<< /Subtype /Text /Rect [40 40 50 50] /Popup 22 0 R >>",
+        )?;
+        pdf.object(
+            22,
+            b"<< /Subtype /Popup /Parent 21 0 R /Rect [50 50 60 60] >>",
+        )?;
+        pdf.finish(1)
+    }
+
+    #[test]
+    fn attachment_scrub_removes_associations_payloads_and_attachment_annotations() -> Result<()> {
+        use crate::content::{effective_page_resources, resolved_dictionary};
+        let input = associated_attachment_fixture()?;
+        for remove_active_content in [false, true] {
+            let mut document = EditDocument::from_bytes(input.clone())?;
+            let report = scrub_edit_document_cos_privacy(
+                &mut document,
+                &PrivacyConfig {
+                    level: PrivacyLevel::BestEffort,
+                    remove_attachments: true,
+                    remove_active_content,
+                    ..PrivacyConfig::default()
+                },
+            )?;
+            assert_eq!(report.removed.get("associated-files"), Some(&4));
+            assert_eq!(report.removed.get("embedded-file-name-tree"), Some(&1));
+            assert_eq!(report.removed.get("embedded-file"), Some(&2));
+            assert_eq!(report.removed.get("embedded-file-specification"), Some(&4));
+            assert_eq!(report.removed.get("related-files"), Some(&1));
+            assert_eq!(report.removed.get("file-attachment-annotations"), Some(&3));
+            let bytes = document.write_compact()?;
+            assert!(
+                !bytes
+                    .windows(b"private attachment payload".len())
+                    .any(|window| window == b"private attachment payload")
+            );
+            let rewritten = EditDocument::from_bytes(bytes)?;
+            let catalog = rewritten
+                .current_value(CowObjectHandle::Existing(rewritten.source().catalog_id()))?
+                .ok_or_else(|| Error::Invalid("missing catalog".into()))?;
+            assert!(catalog.dictionary_entry(b"AF").is_none());
+            let names = catalog
+                .resolved_entry(&rewritten, b"Names")?
+                .ok_or_else(|| Error::Invalid("missing names".into()))?;
+            assert!(names.dictionary_entry(b"EmbeddedFiles").is_none());
+            assert_eq!(
+                names.dictionary_entry(b"JavaScript").is_none(),
+                remove_active_content
+            );
+            assert!(names.dictionary_entry(b"Dests").is_some());
+            let pages = rewritten.page_handles()?;
+            let page = rewritten
+                .current_value(pages[0])?
+                .ok_or_else(|| Error::Invalid("missing page".into()))?;
+            assert!(page.dictionary_entry(b"AF").is_none());
+            let annots = page
+                .resolved_entry(&rewritten, b"Annots")?
+                .and_then(|value| value.array_items())
+                .ok_or_else(|| Error::Invalid("missing retained annotations".into()))?;
+            let mut subtypes = Vec::new();
+            for annotation in annots {
+                let annotation = rewritten
+                    .resolve_current_value(annotation)?
+                    .ok_or_else(|| Error::Invalid("missing retained annotation".into()))?;
+                let subtype = annotation
+                    .resolved_entry(&rewritten, b"Subtype")?
+                    .and_then(|value| value.name().map(<[u8]>::to_vec));
+                subtypes.push(subtype);
+            }
+            assert_eq!(
+                subtypes,
+                [
+                    Some(b"Link".to_vec()),
+                    Some(b"Text".to_vec()),
+                    Some(b"Popup".to_vec())
+                ]
+            );
+            let resources = effective_page_resources(&rewritten, pages[0])?;
+            let xobjects = resolved_dictionary(&rewritten, resources.get(b"XObject".as_slice()))?
+                .ok_or_else(|| Error::Invalid("missing XObjects".into()))?;
+            for key in [b"AF".as_slice(), b"EF", b"RF"] {
+                assert!(xobjects.contains_key(key));
+                let form = xobjects
+                    .get(key)
+                    .ok_or_else(|| Error::Invalid("missing named XObject".into()))?;
+                let form = rewritten
+                    .resolve_current_value(CurrentValue::Owned(form))?
+                    .ok_or_else(|| Error::Invalid("missing retained Form XObject".into()))?;
+                assert!(form.is_stream());
+                assert!(form.dictionary_entry(b"AF").is_none());
+            }
+            let mut probe = AttachmentProbe::default();
+            walk_direct_output_objects(&rewritten, &mut probe)?;
+            assert_eq!(probe.streams, 0);
+            assert_eq!(probe.file_specs, 1); // independently referenced specification
         }
         Ok(())
     }

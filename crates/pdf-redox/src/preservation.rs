@@ -331,6 +331,57 @@ fn filter_annotations(
     Ok(kept_total)
 }
 
+fn is_file_attachment_annotation(document: &EditDocument, value: CurrentValue<'_>) -> Result<bool> {
+    let Some(annotation) = document.resolve_current_value(value)? else {
+        return Ok(false);
+    };
+    if annotation.resolved_name_is(document, b"Subtype", b"FileAttachment")? {
+        return Ok(true);
+    }
+    // A popup attached to a removed FileAttachment would otherwise become
+    // an orphan and keep the attachment annotation reachable.
+    if annotation.resolved_name_is(document, b"Subtype", b"Popup")?
+        && let Some(parent) = annotation.resolved_entry(document, b"Parent")?
+    {
+        return parent.resolved_name_is(document, b"Subtype", b"FileAttachment");
+    }
+    Ok(false)
+}
+
+/// Remove file-attachment annotations and their popups, retaining every
+/// other annotation in its original order. Only materialize changed pages.
+pub(crate) fn drop_file_attachment_annotations(document: &mut EditDocument) -> Result<usize> {
+    let (pages, _) = preservation_page_tree_targets(document)?;
+    let mut count = 0;
+    for page in pages {
+        let Some(AnnotationEntries::Array(items)) = page_annotation_entries(document, &page)?
+        else {
+            continue;
+        };
+        let mut removed = BTreeSet::new();
+        for (index, item) in items.enumerate() {
+            if is_file_attachment_annotation(document, item)? {
+                removed.insert(index);
+            }
+        }
+        if removed.is_empty() {
+            continue;
+        }
+        let Some(AnnotationEntries::Array(items)) = page_annotation_entries(document, &page)?
+        else {
+            continue;
+        };
+        let kept = items
+            .enumerate()
+            .filter(|(index, _)| !removed.contains(index))
+            .map(|(_, item)| item.into_cow().into_owned())
+            .collect();
+        replace_page_annotations(document, &page, kept)?;
+        count += removed.len();
+    }
+    Ok(count)
+}
+
 fn link_visual_shell(dictionary: &OwnedDictionary) -> OwnedObject {
     const LINK_VISUAL_KEYS: &[&[u8]] = &[
         b"Rect",

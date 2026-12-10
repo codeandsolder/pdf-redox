@@ -85,6 +85,27 @@ impl DirectObjectTarget {
             .and_then(|root| value_at_direct_path(root, &self.path)))
     }
 
+    /// Follow an indirect reference chain, retaining the actual editable
+    /// location of the final value rather than the location of its alias.
+    pub fn resolve(mut self, document: &EditDocument) -> Result<Option<(Self, CurrentValue<'_>)>> {
+        let Some(mut value) = self.current(document)? else {
+            return Ok(None);
+        };
+        let mut seen = BTreeSet::new();
+        while let Some(handle) = value.reference() {
+            if !seen.insert(handle) {
+                return Ok(None);
+            }
+            let Some(next) = document.current_value(handle)? else {
+                return Ok(None);
+            };
+            self.root = handle;
+            self.path.clear();
+            value = next;
+        }
+        Ok(Some((self, value)))
+    }
+
     pub fn dictionary<'a>(&self, document: &'a EditDocument) -> Result<Option<CurrentValue<'a>>> {
         Ok(self.current(document)?.filter(CurrentValue::has_dictionary))
     }
@@ -180,12 +201,12 @@ impl NameMapTargets {
             (self.appearances, [b"N".as_slice(), b"R", b"D"].as_slice()),
         ] {
             for (owner, target) in containers {
-                let Some(dictionary) = target
-                    .current(document)?
-                    .filter(CurrentValue::is_dictionary)
-                else {
+                let Some((target, dictionary)) = target.resolve(document)? else {
                     continue;
                 };
+                if !dictionary.is_dictionary() {
+                    continue;
+                }
                 for key in keys {
                     if let Some(child) = dictionary.dictionary_entry(key)
                         && let Some(map) = DirectObjectTarget::from_property_value(
@@ -208,10 +229,10 @@ impl NameMapTargets {
         for (owner, target) in self.maps {
             // An appearance entry may reference a stream, whose dictionary
             // still contains semantic properties.
-            if !target
-                .current(document)?
-                .is_some_and(|value| value.is_dictionary())
-            {
+            let Some((target, value)) = target.resolve(document)? else {
+                continue;
+            };
+            if !value.is_dictionary() {
                 continue;
             }
             *incoming.entry(target.clone()).or_default() += 1;
