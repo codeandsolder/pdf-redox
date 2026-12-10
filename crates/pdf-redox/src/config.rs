@@ -23,10 +23,6 @@ crate::config_schema::config_struct! {
     group "Preservation";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "public preservation switches are independent serialized policy fields"
-)]
 /// Controls which interactive, structural, and authoring semantics survive a rewrite.
 pub struct PreservationConfig {
     /// Preserve Link annotation navigation/actions. Independent of whether
@@ -178,10 +174,6 @@ crate::config_schema::config_struct! {
 /// Structural raster-layout normalization independent of codec/downsampling policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "public raster-layout switches are independent serialized policy fields"
-)]
 pub struct RasterLayoutConfig {
     /// Enable raster crop/reconstruction passes.
     pub enabled: bool => Bool,
@@ -281,10 +273,6 @@ crate::config_schema::config_struct! {
     group "Privacy";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "public privacy switches are independent serialized policy fields"
-)]
 /// Controls privacy-oriented cleanup independently from compression and preservation policy.
 pub struct PrivacyConfig {
     /// Requested overall privacy-cleanup level.
@@ -403,10 +391,6 @@ crate::config_schema::config_struct! {
     group "General";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "top-level configuration exposes independent user-selectable feature switches"
-)]
 /// Complete configuration for one optimization run.
 pub struct Config {
     #[serde(default)]

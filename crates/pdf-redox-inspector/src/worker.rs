@@ -423,6 +423,9 @@ fn rasterize_region(
 
 #[expect(
     clippy::cast_possible_truncation,
+    reason = "finite pixel coordinates are checked against the u16 tile extent before flooring"
+)]
+#[expect(
     clippy::cast_sign_loss,
     reason = "finite pixel coordinates are checked against the u16 tile extent before flooring"
 )]
