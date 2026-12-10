@@ -174,35 +174,47 @@ pub fn strip_cidfont_type2_cmap(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     (result.1 > 0).then_some(result)
 }
 
-/// Rebuild an SFNT using replacement `glyf`/`loca` tables while copying every
-/// other table from the canonical source font.
-pub fn replace_glyf_and_loca(bytes: &[u8], glyf: Vec<u8>, loca: Vec<u8>) -> Option<Vec<u8>> {
+/// Rebuild an SFNT with replacement tables and every other source table.
+/// Missing or repeated replacement tags and invalid source directories reject
+/// the entire transformation. The builder recomputes all checksums.
+pub fn replace_font_tables<const N: usize>(
+    bytes: &[u8],
+    replacements: [(Tag, Vec<u8>); N],
+) -> Option<Vec<u8>> {
     let font = FontRef::new(bytes).ok()?;
     let tables = validated_tables(&font)?;
-    if !tables.iter().any(|(tag, _)| *tag == Tag::new(b"glyf"))
-        || !tables.iter().any(|(tag, _)| *tag == Tag::new(b"loca"))
-    {
+    let mut replacements = BTreeMap::from(replacements);
+    if replacements.len() != N {
         return None;
     }
     let mut builder = FontBuilder::new();
-    // Reject a replacement whose expanded aligned SFNT cannot be represented
-    // by the builder's 32-bit offsets. Other tables are copied exactly.
     let mut output_size = 12_u64 + u64::try_from(tables.len()).ok()? * 16;
     for (tag, data) in tables {
-        let len = match &tag.to_be_bytes() {
-            b"glyf" => glyf.len(),
-            b"loca" => loca.len(),
-            _ => {
-                builder.add_raw(tag, data);
-                data.len()
-            }
-        };
-        output_size = output_size.checked_add(u64::try_from(len).ok()?.checked_add(3)? & !3)?;
+        let data = replacements
+            .remove(&tag)
+            .map_or(std::borrow::Cow::Borrowed(data), std::borrow::Cow::Owned);
+        if tag == Tag::new(b"head") && data.len() < 54 {
+            return None;
+        }
+        // The aligned table and final SFNT must fit the builder's 32-bit
+        // directory offsets. Check before allocating the output buffer.
+        output_size =
+            output_size.checked_add(u64::try_from(data.len()).ok()?.checked_add(3)? & !3)?;
+        builder.add_raw(tag, data);
+    }
+    if !replacements.is_empty() {
+        return None;
     }
     u32::try_from(output_size).ok()?;
-    builder.add_raw(Tag::new(b"glyf"), glyf);
-    builder.add_raw(Tag::new(b"loca"), loca);
     Some(builder.build())
+}
+
+/// Rebuild an SFNT using replacement `glyf`/`loca` tables.
+pub fn replace_glyf_and_loca(bytes: &[u8], glyf: Vec<u8>, loca: Vec<u8>) -> Option<Vec<u8>> {
+    replace_font_tables(
+        bytes,
+        [(Tag::new(b"glyf"), glyf), (Tag::new(b"loca"), loca)],
+    )
 }
 
 #[derive(Debug)]
