@@ -32,7 +32,7 @@ const PDF_RENDERING_UNUSED_TABLES: [Tag; 14] = [
 /// The 16-bit `searchRange` field allows at most 4095 16-byte records.
 /// Do not let duplicate tags, invalid ranges or overlapping tables silently
 /// change the chosen table bytes or amplify a malformed input during rebuild.
-pub(crate) fn validated_tables<'a>(font: &FontRef<'a>) -> Option<Vec<(Tag, &'a [u8])>> {
+pub fn validated_tables<'a>(font: &FontRef<'a>) -> Option<Vec<(Tag, &'a [u8])>> {
     let records = font.table_directory().table_records();
     if records.is_empty() || records.len() > usize::from(u16::MAX) / 16 {
         return None;
@@ -291,11 +291,11 @@ mod tests {
         builder.build()
     }
 
-    fn record(bytes: &[u8], tag: &[u8; 4]) -> Option<usize> {
+    fn record(bytes: &[u8], tag: [u8; 4]) -> Option<usize> {
         let count = usize::from(u16::from_be_bytes(bytes.get(4..6)?.try_into().ok()?));
         (0..count)
             .map(|index| 12 + index * 16)
-            .find(|&offset| bytes.get(offset..offset + 4) == Some(tag))
+            .find(|&offset| bytes.get(offset..offset + 4) == Some(tag.as_slice()))
     }
 
     fn required<T>(value: Option<T>) -> crate::Result<T> {
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn font_rebuild_recomputes_stale_checksums() -> crate::Result<()> {
         let mut input = fixture();
-        let glyph_record = required(record(&input, b"glyf"))?;
+        let glyph_record = required(record(&input, *b"glyf"))?;
         input[glyph_record + 4..glyph_record + 8].fill(0);
         let (output, removed) = required(strip_pdf_unused_tables(&input))?;
         assert_eq!(removed, b"layout".len());
@@ -328,8 +328,8 @@ mod tests {
     #[test]
     fn malformed_table_directory_is_never_rebuilt_lossily() -> crate::Result<()> {
         let original = fixture();
-        let glyph = required(record(&original, b"glyf"))?;
-        let loca = required(record(&original, b"loca"))?;
+        let glyph = required(record(&original, *b"glyf"))?;
+        let loca = required(record(&original, *b"loca"))?;
         let mut duplicate = original.clone();
         duplicate[loca..loca + 4].copy_from_slice(b"glyf");
         let mut outside = original.clone();
