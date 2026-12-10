@@ -1,6 +1,6 @@
 use super::{
     BTreeMap, Config, EditDocument, ImagePolicy, MAX_POLYLINE_PAGE_ERROR_PT, OptimizationReport,
-    OptimizationRunStats, PdfAnalysis, savings_percent, signed_size_delta,
+    OptimizationRunStats, PdfAnalysis, VerifiedAnalysis, savings_percent, signed_size_delta,
 };
 
 impl OptimizationRunStats {
@@ -456,11 +456,11 @@ impl OptimizationRunStats {
         self,
         document: &EditDocument,
         cfg: &Config,
-        before: PdfAnalysis,
+        before: VerifiedAnalysis,
         output_len: usize,
         timings: BTreeMap<String, f64>,
     ) -> OptimizationReport {
-        let mut notes = self.notes(cfg, &before);
+        let mut notes = self.notes(cfg, before.report());
         let flate_level = cfg.optimization_goal.flate_level();
         let adaptive_flate_streams_tested = self
             .flate
@@ -480,7 +480,7 @@ impl OptimizationRunStats {
             ));
         }
 
-        let input_bytes = before.input_bytes;
+        let input_bytes = before.report().input_bytes;
         let saved_bytes = signed_size_delta(input_bytes, output_len);
         let saved_percent = savings_percent(saved_bytes, input_bytes);
         let reachability_cache = document.reachability_cache_stats();

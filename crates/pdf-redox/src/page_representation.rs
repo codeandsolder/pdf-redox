@@ -886,7 +886,7 @@ mod tests {
             b"q 100 0 0 100 0 0 cm /Im Do Q",
             |pdf| image_object(pdf, 5),
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -909,7 +909,7 @@ mod tests {
                 pdf.object(7, b"<< /Im 5 0 R >>")?;
                 pdf.object(8, b"<< /Opaque 6 0 R >>")
             })?;
-            let analysis = analyze_pdf_preflight(&input)?;
+            let analysis = analyze_pdf_preflight(&input)?.into_report();
             assert_eq!(
                 analysis.document_representation,
                 DocumentRepresentation::Raster
@@ -927,7 +927,7 @@ mod tests {
             b"q 100 0 0 100 0 0 cm /Im Do Q BT 3 Tr (ocr) Tj ET",
             |pdf| image_object(pdf, 5),
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -942,7 +942,7 @@ mod tests {
             b"q 100 0 0 100 0 0 cm /Im Do Q BT (visible) Tj ET",
             |pdf| image_object(pdf, 5),
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Mixed
@@ -958,7 +958,7 @@ mod tests {
             b"q 20 0 0 20 0 0 cm /Im Do Q BT (visible) Tj ET",
             |pdf| image_object(pdf, 5),
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Native
@@ -973,7 +973,7 @@ mod tests {
             b"q 50 0 0 50 0 0 cm /Im Do Q q 50 0 0 50 50 0 cm /Im Do Q q 50 0 0 50 0 50 cm /Im Do Q q 50 0 0 50 50 50 cm /Im Do Q",
             |pdf| image_object(pdf, 5),
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -995,7 +995,7 @@ mod tests {
                 image_object(pdf, 6)
             },
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -1010,7 +1010,7 @@ mod tests {
             b"0 0 100 100 re W n q 100 0 0 100 0 0 cm /Im Do Q",
             |pdf| image_object(pdf, 5),
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -1025,7 +1025,7 @@ mod tests {
             b"0 0 m 100 0 l 50 100 l h W n q 100 0 0 100 0 0 cm /Im Do Q",
             |pdf| image_object(pdf, 5),
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_ne!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -1052,7 +1052,7 @@ mod tests {
                 )
             },
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -1073,7 +1073,7 @@ mod tests {
                 )
             },
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -1094,7 +1094,7 @@ mod tests {
                 )
             },
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -1109,7 +1109,7 @@ mod tests {
             b"0 0 50 100 re W n q 100 0 0 100 0 0 cm /Im Do Q",
             |pdf| image_object(pdf, 5),
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_ne!(
             analysis.document_representation,
             DocumentRepresentation::Raster

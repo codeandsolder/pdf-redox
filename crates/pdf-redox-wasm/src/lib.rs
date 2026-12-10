@@ -1,6 +1,6 @@
 use js_sys::{JSON, Object, Reflect, Uint8Array};
 use pdf_redox::{
-    Config, HiddenTextPolicy, PdfAnalysis, PrivacyLevel, analyze_pdf, optimize_pdf,
+    Config, Error, HiddenTextPolicy, PrivacyLevel, VerifiedAnalysis, analyze_pdf, optimize_pdf,
     optimize_pdf_with_analysis,
 };
 use serde::Serialize;
@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 
 thread_local! {
-    static LAST_ANALYSIS: RefCell<Option<PdfAnalysis>> = const { RefCell::new(None) };
+    static LAST_ANALYSIS: RefCell<Option<VerifiedAnalysis>> = const { RefCell::new(None) };
 }
 
 fn json_to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
@@ -70,16 +70,17 @@ fn config(profile: &str, privacy: &str) -> Result<Config, JsValue> {
 }
 
 fn run(bytes: &[u8], cfg: &Config) -> Result<JsValue, JsValue> {
-    let optimized = LAST_ANALYSIS.with(|slot| {
-        let cached = slot.borrow();
-        cached
-            .as_ref()
-            .filter(|analysis| analysis.matches_input(bytes))
-            .map_or_else(
-                || optimize_pdf(bytes, cfg),
-                |analysis| optimize_pdf_with_analysis(bytes, cfg, analysis),
-            )
-    });
+    // Share an immutable evidence handle, not a deep copy of its report, and
+    // release the RefCell borrow before optimization. A stale input is the
+    // only reason to recompute; all actual optimizer failures propagate.
+    let cached = LAST_ANALYSIS.with(|slot| slot.borrow().clone());
+    let optimized = match cached {
+        Some(analysis) => match optimize_pdf_with_analysis(bytes, cfg, &analysis) {
+            Err(Error::AnalysisInputMismatch) => optimize_pdf(bytes, cfg),
+            result => result,
+        },
+        None => optimize_pdf(bytes, cfg),
+    };
     let (pdf, report) = optimized.map_err(|e| JsValue::from_str(&e.to_string()))?;
     LAST_ANALYSIS.with(|slot| *slot.borrow_mut() = Some(report.before.clone()));
     let result = Object::new();

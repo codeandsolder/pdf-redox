@@ -2,23 +2,16 @@ use crate::{
     EditDocument, ObjectHandle as CowObjectHandle, PdfAnalysis, Result, RiskFinding, RiskKind,
     content::{page_content, page_resources},
     cos_fingerprint::exact_dictionary_fingerprint,
+    digest::sha256_hex,
     hidden_text::analyze_hidden_text,
     source::{CosScalar, CurrentArrayIter, CurrentDictionaryIter, CurrentValue, NumericValue},
 };
 use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-
-pub fn input_sha256(input: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(input);
-    let mut output = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        output.push(HEX[usize::from(byte >> 4)] as char);
-        output.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    output
-}
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
 
 fn count_bytes(haystack: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() {
@@ -798,39 +791,75 @@ impl AnalysisMode {
     }
 }
 
-/// Analyze a PDF without modifying it.
+/// Immutable, source-bound analysis evidence produced by this crate.
+///
+/// Its report may be serialized or copied for diagnostics, but a deserialized
+/// or edited report cannot authorize optimizer inventory shortcuts. Obtain new
+/// evidence by analyzing the original bytes with [`analyze_pdf`] or
+/// [`analyze_pdf_preflight`]. Clones share the immutable report.
+/// Evidence records which inventories were actually completed; it does not
+/// imply that every optional analysis succeeded.
+///
+/// Persisted diagnostics cannot be converted into evidence:
+///
+/// ```compile_fail
+/// use pdf_redox::VerifiedAnalysis;
+/// let _: Result<VerifiedAnalysis, _> = serde_json::from_str("{}");
+/// ```
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(transparent)]
+pub struct VerifiedAnalysis(Arc<PdfAnalysis>);
+
+impl VerifiedAnalysis {
+    /// Borrow the diagnostic report without transferring its authority.
+    #[must_use = "use this report to inspect the analyzed source"]
+    pub fn report(&self) -> &PdfAnalysis {
+        &self.0
+    }
+
+    /// Extract a detached report for modification or persistence.
+    #[must_use = "use the extracted diagnostic report"]
+    pub fn into_report(self) -> PdfAnalysis {
+        Arc::unwrap_or_clone(self.0)
+    }
+
+    /// Whether this evidence describes these exact input bytes.
+    #[must_use = "the result determines whether this evidence belongs to the input"]
+    pub fn matches_input(&self, input: &[u8]) -> bool {
+        self.0.input_bytes == input.len() && self.0.input_sha256 == sha256_hex(input)
+    }
+}
+
+/// Analyze a PDF without modifying it, returning reusable optimization evidence.
 ///
 /// # Errors
 ///
 /// Returns an error when the input cannot be parsed or a referenced stream cannot be decoded.
-pub fn analyze_pdf(input: &[u8]) -> Result<PdfAnalysis> {
+pub fn analyze_pdf(input: &[u8]) -> Result<VerifiedAnalysis> {
     analyze_pdf_impl(input, AnalysisMode::Complete)
 }
 
 /// Analyze inexpensive structural and content-density metrics without deep duplicate/compression work.
 ///
-/// The returned report has `analysis_complete = false`.
+/// The diagnostic report in the returned evidence has `analysis_complete = false`.
 ///
 /// # Errors
 ///
 /// Returns an error when the input cannot be parsed or required structural streams cannot be decoded.
-pub fn analyze_pdf_preflight(input: &[u8]) -> Result<PdfAnalysis> {
+pub fn analyze_pdf_preflight(input: &[u8]) -> Result<VerifiedAnalysis> {
     analyze_pdf_impl(input, AnalysisMode::Preflight)
 }
 
 /// Internal optimizer analysis plus non-serialized source-handle hints.
 pub struct OptimizationAnalysis {
     /// Public analysis/report data.
-    pub report: PdfAnalysis,
+    pub report: VerifiedAnalysis,
     /// Indirect dictionaries referenced from source `/ExtGState` resource maps.
     pub ext_gstate_dictionary_handles: Vec<CowObjectHandle>,
 }
 
-pub fn analyze_document_for_optimization(
-    input: &[u8],
-    document: &EditDocument,
-) -> Result<OptimizationAnalysis> {
-    analyze_document_impl(input, document, AnalysisMode::Optimization)
+pub fn analyze_document_for_optimization(document: &EditDocument) -> Result<OptimizationAnalysis> {
+    analyze_document_impl(document, AnalysisMode::Optimization)
 }
 
 #[derive(Default)]
@@ -1110,9 +1139,9 @@ fn record_content_analysis(out: &mut PdfAnalysis, content: &ContentAnalysisStats
     out.form_content_incomplete_parse_forms = content.form_incomplete_parse_count;
 }
 
-fn analyze_pdf_impl(input: &[u8], mode: AnalysisMode) -> Result<PdfAnalysis> {
+fn analyze_pdf_impl(input: &[u8], mode: AnalysisMode) -> Result<VerifiedAnalysis> {
     let document = EditDocument::from_bytes(input.to_vec())?;
-    Ok(analyze_document_impl(input, &document, mode)?.report)
+    Ok(analyze_document_impl(&document, mode)?.report)
 }
 
 // Exact deep-analysis recompression estimates can run independently. Keep decoded
@@ -1754,10 +1783,10 @@ impl ObjectAnalysisAccumulator {
     reason = "the analysis is a single ordered aggregation pass over related document metrics"
 )]
 fn analyze_document_impl(
-    input: &[u8],
     document: &EditDocument,
     mode: AnalysisMode,
 ) -> Result<OptimizationAnalysis> {
+    let input = document.source().bytes();
     let deep = mode.deep();
     let content_density = mode.content_density();
     let object_ids = deep.then(|| document.source().object_ids());
@@ -1767,7 +1796,7 @@ fn analyze_document_impl(
     let mut out = PdfAnalysis {
         input_bytes: input.len(),
         analysis_complete: deep,
-        input_sha256: input_sha256(input),
+        input_sha256: sha256_hex(input),
         page_count: document.source().page_count(),
         object_count: document.source().object_count(),
         ..PdfAnalysis::default()
@@ -1977,7 +2006,7 @@ fn analyze_document_impl(
         .map(|(kind, (count, note))| RiskFinding { kind, count, note })
         .collect();
     Ok(OptimizationAnalysis {
-        report: out,
+        report: VerifiedAnalysis(Arc::new(out)),
         ext_gstate_dictionary_handles,
     })
 }
@@ -2171,15 +2200,15 @@ mod tests {
             AnalysisMode::Preflight,
             AnalysisMode::Complete,
         ] {
-            let a = analyze_document_impl(&input, &source, mode)?;
-            let b = analyze_document_impl(&input, &overlay, mode)?;
+            let a = analyze_document_impl(&source, mode)?;
+            let b = analyze_document_impl(&overlay, mode)?;
             assert_eq!(
                 a.ext_gstate_dictionary_handles,
                 b.ext_gstate_dictionary_handles
             );
-            assert_eq!(a.report.icc_based_array_count, 1);
-            assert_eq!(a.report.type3_font_scope_count, 1);
-            assert_eq!(a.report.piece_info_key_count, 0);
+            assert_eq!(a.report.report().icc_based_array_count, 1);
+            assert_eq!(a.report.report().type3_font_scope_count, 1);
+            assert_eq!(a.report.report().piece_info_key_count, 0);
             assert_eq!(
                 serde_json::to_value(&a.report)
                     .map_err(|error| crate::Error::Invalid(error.to_string()))?,
@@ -2198,7 +2227,7 @@ mod tests {
         pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Private << /Nested << /PieceInfo 6 0 R >> >> >> /Contents 4 0 R >>")?;
         pdf.stream(4, b"", b"q Q")?;
         pdf.object(6, b"<< /Illustrator true >>")?;
-        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
         assert!(
             analysis
                 .risks
@@ -2220,7 +2249,7 @@ mod tests {
         pdf.object(5, b"[ << /PieceInfo 6 0 R /Keep true >> ]")?;
         pdf.object(6, b"<< /Illustrator true >>")?;
 
-        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
         assert!(
             analysis
                 .risks
@@ -2240,7 +2269,7 @@ mod tests {
         pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /LastModified (now) /Resources << /ExtGState <<>> >> /CharProcs <<>> /Contents 4 0 R >>")?;
         pdf.stream(4, b"", b"q Q")?;
         pdf.stream(5, b"/Type /Metadata /Subtype /XML", b"<xmp/>")?;
-        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
         assert!(analysis.preservation_key_inventory_complete);
         assert_eq!(analysis.piece_info_key_count, 0);
         assert_eq!(analysis.authoring_metadata_key_count, 2);
@@ -2271,7 +2300,7 @@ mod tests {
 
         let input = pdf.finish(1)?;
         let document = EditDocument::from_bytes(input.clone())?;
-        let analysis = analyze_document_for_optimization(&input, &document)?;
+        let analysis = analyze_document_for_optimization(&document)?;
         assert_eq!(analysis.ext_gstate_dictionary_handles.len(), 2);
         Ok(())
     }
@@ -2292,7 +2321,7 @@ mod tests {
 
         let input = pdf.finish(1)?;
         let document = EditDocument::from_bytes(input.clone())?;
-        let analysis = analyze_document_for_optimization(&input, &document)?;
+        let analysis = analyze_document_for_optimization(&document)?;
         assert_eq!(analysis.ext_gstate_dictionary_handles.len(), 2);
         Ok(())
     }
@@ -2310,7 +2339,7 @@ mod tests {
 
         let input = pdf.finish(1)?;
         let document = EditDocument::from_bytes(input.clone())?;
-        let analysis = analyze_document_for_optimization(&input, &document)?;
+        let analysis = analyze_document_for_optimization(&document)?;
         assert_eq!(analysis.ext_gstate_dictionary_handles.len(), 0);
         Ok(())
     }
@@ -2335,7 +2364,7 @@ mod tests {
         )?;
         pdf.stream(6, b"/N 3 /Alternate /DeviceRGB", b"profile")?;
 
-        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
         assert_eq!(analysis.font_glyph_scope_inventory_version, 1);
         assert_eq!(analysis.type3_font_scope_count, 1);
         assert_eq!(analysis.tiling_pattern_scope_count, 1);
@@ -2359,7 +2388,7 @@ mod tests {
         pdf.object(5, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")?;
         pdf.object(6, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")?;
 
-        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
         assert_eq!(analysis.font_dictionary_fingerprint_inventory_version, 1);
         assert_eq!(analysis.font_dictionary_duplicate_fingerprint_groups, 1);
         Ok(())
@@ -2378,7 +2407,7 @@ mod tests {
         pdf.stream(5, b"", b"/CIDInit /ProcSet findresource begin")?;
         pdf.stream(6, b"", b"/CIDInit /ProcSet findresource begin")?;
 
-        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
         assert_eq!(analysis.to_unicode_key_count, 2);
         assert_eq!(analysis.to_unicode_raw_payload_inventory_version, 1);
         assert_eq!(analysis.to_unicode_raw_duplicate_payload_groups, 1);
@@ -2405,7 +2434,7 @@ mod tests {
         pdf.object(9, b"<< /FontFile2 5 0 R /ToUnicode 7 0 R >>")?;
         pdf.object(10, b"<< /FontFile2 6 0 R /ToUnicode 8 0 R >>")?;
 
-        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
         assert_eq!(analysis.font_program_count, 2);
         assert_eq!(analysis.font_program_bytes, b"same-font-program".len() * 2);
         assert_eq!(analysis.font_raw_duplicate_payload_groups, 1);
@@ -2427,7 +2456,7 @@ mod tests {
         pdf.stream(5, b"/N 3 /Alternate /DeviceRGB", b"profile")?;
         pdf.object(6, b"<< /Type /StructElem /A 7 0 R >>")?;
         pdf.object(7, b"<< /O /Layout >>")?;
-        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
         assert_eq!(analysis.targeted_dedup_key_inventory_version, 3);
         assert_eq!(analysis.icc_based_array_count, 1);
         assert_eq!(analysis.structure_attribute_ref_count, 1);
@@ -2449,7 +2478,7 @@ mod tests {
             b"/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources <<>>",
             b"0 0 1 1 re f",
         )?;
-        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
         assert_eq!(analysis.targeted_dedup_key_inventory_version, 3);
         assert_eq!(analysis.pattern_stream_count, 1);
         Ok(())
@@ -2484,13 +2513,13 @@ mod tests {
 
     #[test]
     fn preflight_font_table_inventory_is_complete_and_conservative() -> Result<()> {
-        let clean = analyze_pdf_preflight(&font_table_inventory_fixture(false)?)?;
+        let clean = analyze_pdf_preflight(&font_table_inventory_fixture(false)?)?.into_report();
         assert!(clean.font_rendering_table_inventory_complete);
         assert_eq!(clean.font_rendering_table_candidate_count, 0);
         assert_eq!(clean.font_raw_payload_inventory_version, 1);
         assert_eq!(clean.font_raw_duplicate_payload_groups, 0);
 
-        let removable = analyze_pdf_preflight(&font_table_inventory_fixture(true)?)?;
+        let removable = analyze_pdf_preflight(&font_table_inventory_fixture(true)?)?.into_report();
         assert!(removable.font_rendering_table_inventory_complete);
         assert_eq!(removable.font_rendering_table_candidate_count, 1);
         assert_eq!(removable.font_raw_payload_inventory_version, 1);
@@ -2530,7 +2559,7 @@ mod tests {
         pdf.object(11, b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /InventoryB /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 12 0 R >>")?;
         pdf.object(12, b"<< /Type /FontDescriptor /FontName /InventoryB /Flags 4 /FontBBox [0 0 10 10] /ItalicAngle 0 /Ascent 10 /Descent 0 /CapHeight 10 /StemV 80 /FontFile2 9 0 R >>")?;
 
-        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
         assert_eq!(analysis.font_raw_payload_inventory_version, 1);
         assert_eq!(analysis.font_raw_duplicate_payload_groups, 1);
         assert_eq!(analysis.font_opportunity_inventory_version, 1);
@@ -2552,7 +2581,7 @@ mod tests {
         pdf.stream(4, b"", b"q Q")?;
         pdf.stream(5, b"", b"map")?;
 
-        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
         assert_eq!(analysis.font_opportunity_inventory_version, 1);
         assert_eq!(analysis.font_explicit_cid_to_gid_ref_count, 1);
         Ok(())
@@ -2575,7 +2604,7 @@ mod tests {
         pdf.object(7, b"[4 0 R 6 0 R]")?;
         pdf.stream(8, b"", b"q Q")?;
 
-        let analysis = analyze_pdf(&pdf.finish(1)?)?;
+        let analysis = analyze_pdf(&pdf.finish(1)?)?.into_report();
         assert_eq!(analysis.stream_role_counts.get("page-content"), Some(&2));
         assert_eq!(analysis.stream_role_counts.get("icc-profile"), None);
         assert_eq!(analysis.stream_role_counts.get("other"), Some(&1));
@@ -2594,9 +2623,11 @@ mod tests {
     fn analysis_modes_expose_consistent_source_facts_without_extra_work() -> Result<()> {
         let input = content_density_fixture()?;
         let document = EditDocument::from_bytes(input.clone())?;
-        let optimizer = analyze_document_for_optimization(&input, &document)?.report;
-        let preflight = analyze_pdf_preflight(&input)?;
-        let complete = analyze_pdf(&input)?;
+        let optimizer = analyze_document_for_optimization(&document)?
+            .report
+            .into_report();
+        let preflight = analyze_pdf_preflight(&input)?.into_report();
+        let complete = analyze_pdf(&input)?.into_report();
 
         assert!(!optimizer.analysis_complete);
         assert!(!preflight.analysis_complete);
@@ -2648,12 +2679,12 @@ mod tests {
         )?;
 
         let input = pdf.finish(1)?;
-        let preflight = analyze_pdf_preflight(&input)?;
+        let preflight = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(preflight.form_content_instruction_count, 3);
         assert_eq!(preflight.form_content_path_construction_operator_count, 2);
         assert_eq!(preflight.form_content_paint_operator_count, 1);
 
-        let deep = analyze_pdf(&input)?;
+        let deep = analyze_pdf(&input)?.into_report();
         assert_eq!(deep.form_content_instruction_count, 3);
         assert_eq!(deep.form_content_path_construction_operator_count, 2);
         assert_eq!(deep.form_content_paint_operator_count, 1);
@@ -2663,7 +2694,7 @@ mod tests {
     #[test]
     fn preflight_analysis_reports_page_and_form_content_density() -> Result<()> {
         let input = content_density_fixture()?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert!(!analysis.analysis_complete);
         assert_eq!(analysis.page_content_instruction_count, 9);
         assert_eq!(analysis.page_content_max_instructions_per_page, 9);
