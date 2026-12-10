@@ -1378,6 +1378,31 @@ mod tests {
         )?;
         assert!(rendered.windows(b" Tj ET".len()).any(|w| w == b" Tj ET"));
         assert!(!rendered.windows(b" 1.5 ".len()).any(|w| w == b" 1.5 "));
+
+        let optimized =
+            crate::writer::write_pdf_with_object_streams(&doc, crate::FlateLevel::PROCESSING)?;
+        catalog.optimized_pdf_sha256 = crate::digest::sha256_hex(&optimized);
+        let labels = crate::GlyphLabels {
+            schema_version: 1,
+            labels: catalog
+                .glyphs
+                .iter()
+                .map(|g| (g.id.clone(), "A".to_owned()))
+                .collect(),
+            overrides: Vec::new(),
+        };
+        let (labeled, label_report) = crate::apply_glyph_labels(&optimized, &catalog, &labels)?;
+        assert_eq!(label_report.labeled_occurrences, stats.occurrences_replaced);
+        let labeled = EditDocument::from_bytes(labeled)?;
+        let pages = labeled.page_handles()?;
+        let content = crate::content::page_content(&labeled, pages[0])?;
+        assert_eq!(
+            content
+                .windows(b"/ActualText <FEFF0041>".len())
+                .filter(|window| *window == b"/ActualText <FEFF0041>")
+                .count(),
+            stats.occurrences_replaced
+        );
         Ok(())
     }
 
