@@ -7255,6 +7255,101 @@ mod tests {
     }
 
     #[test]
+    fn raster_requires_complete_codec_and_declared_sample_evidence() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 9 0 R >>")?;
+        pdf.object(9, b"<< /Type /Pages /Kids [] /Count 0 >>")?;
+        let samples = [1, 64, 128, 255];
+        let encoded = crate::stream_codec::encode_flate(&samples, crate::FlateLevel::SIZE)?;
+        let base = b"/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode";
+        pdf.stream(2, base, &encoded)?;
+        pdf.stream(3, base, &encoded[..encoded.len() - 4])?;
+        pdf.stream(4, b"/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 0 /Columns 8 /Rows 1 >>", &[0x35, 0x14])?;
+        pdf.stream(5, b"/Type /XObject /Subtype /Image /Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 0 /Columns 8 /Rows 1 >>", &[0x35, 0x14])?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let handle = |number| ObjectHandle::Existing(ObjectId::new(number, 0));
+        let valid = image_info(&document, handle(2), true)?
+            .ok_or_else(|| Error::Invalid("valid Flate image rejected".into()))?;
+        assert_eq!(valid.data.as_ref(), samples);
+        assert!(image_info(&document, handle(3), true)?.is_none());
+        let fax = image_info(&document, handle(4), true)?
+            .ok_or_else(|| Error::Invalid("valid fax image rejected".into()))?;
+        assert_eq!(fax.data.as_ref(), &[0; 8]);
+        assert!(image_info(&document, handle(5), true)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_raster_requires_a_complete_palette_and_valid_decode() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 9 0 R >>")?;
+        pdf.object(9, b"<< /Type /Pages /Kids [] /Count 0 >>")?;
+        let base = "/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 1";
+        for (number, color) in [
+            (2, "/ColorSpace [/Indexed /DeviceRGB 1 <010203040506>]"),
+            (3, "/ColorSpace [/Indexed /DeviceRGB 1 <010203>]"),
+            (
+                4,
+                "/ColorSpace [/Indexed /DeviceRGB 1 <010203040506>] /Decode [0]",
+            ),
+            (
+                5,
+                "/ColorSpace [/Indexed /DeviceRGB 1 <010203040506>] /Decode [1 0]",
+            ),
+        ] {
+            pdf.stream(number, format!("{base} {color}").as_bytes(), &[0b0100_0000])?;
+        }
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let handle = |number| ObjectHandle::Existing(ObjectId::new(number, 0));
+        let valid = image_info(&document, handle(2), true)?
+            .ok_or_else(|| Error::Invalid("valid indexed image rejected".into()))?;
+        assert_eq!(valid.data.as_ref(), &[1, 2, 3, 4, 5, 6]);
+        assert!(image_info(&document, handle(3), true)?.is_none());
+        assert!(image_info(&document, handle(4), true)?.is_none());
+        let reversed = image_info(&document, handle(5), true)?
+            .ok_or_else(|| Error::Invalid("valid reversed palette rejected".into()))?;
+        assert_eq!(reversed.data.as_ref(), &[4, 5, 6, 1, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn raster_does_not_bake_unrepresented_mask_semantics() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 9 0 R >>")?;
+        pdf.object(9, b"<< /Type /Pages /Kids [] /Count 0 >>")?;
+        let base = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
+        for (image, mask, extra) in [
+            (2, 3, ""),
+            (4, 5, "/Matte [0.5]"),
+            (6, 7, "/Interpolate true"),
+        ] {
+            pdf.stream(
+                image,
+                format!("{base} /SMask {mask} 0 R").as_bytes(),
+                &[127],
+            )?;
+            pdf.stream(mask, format!("{base} {extra}").as_bytes(), &[64])?;
+        }
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let handle = |number| ObjectHandle::Existing(ObjectId::new(number, 0));
+        let valid = image_info(&document, handle(2), true)?
+            .ok_or_else(|| Error::Invalid("valid soft mask rejected".into()))?;
+        let alpha = valid
+            .alpha
+            .ok_or_else(|| Error::Invalid("soft mask lost".into()))?;
+        assert_eq!(alpha.data.as_ref(), &[64]);
+        assert!(image_info(&document, handle(4), true)?.is_none());
+        assert!(image_info(&document, handle(6), true)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn binary_gray_samples_pack_msb_first_per_row() {
         let data = [255, 0, 255, 0, 0, 255, 0, 255, 255, 255];
         assert_eq!(
