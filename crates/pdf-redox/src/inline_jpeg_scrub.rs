@@ -784,6 +784,39 @@ mod tests {
         Ok(())
     }
 
+    fn assert_singleton_scrub_preserves_pixels(
+        image: &[u8],
+        expected_pixels: &[u8],
+        removed: usize,
+        cfg: &crate::Config,
+    ) -> Result<()> {
+        let single = fixture(image)?.write_compact()?;
+        let (single_output, single_report) = crate::optimize_pdf(&single, cfg)?;
+        assert_eq!(single_report.jpeg_metadata_bytes_removed, removed);
+        assert_eq!(single_report.inline_image_occurrences_externalized, 0);
+        let single_document = EditDocument::from_bytes(single_output)?;
+        assert_eq!(inventory_inline_jpegs(&single_document)?.markers, 0);
+        let single_content =
+            crate::content::page_content(&single_document, single_document.page_handles()?[0])?;
+        let mut inline_pixels = None;
+        crate::content_stream::visit_instructions(&single_content, |instruction| {
+            if &instruction.operator[..] == b"BI"
+                && let Some(Object::Stream(stream)) = instruction.operands().next()
+                && let Some(config) = InlineFilterConfiguration::from_inline_image(stream.dict())
+                && let Some(jpeg) = config.dct_payload(&single_document, stream.raw_data())?
+            {
+                inline_pixels = Some(
+                    libjpeg_turbo_rs::decompress(jpeg.bytes.as_ref())
+                        .map_err(|error| Error::Invalid(error.to_string()))?
+                        .data,
+                );
+            }
+            Ok(())
+        })?;
+        assert_eq!(inline_pixels.as_deref(), Some(expected_pixels));
+        Ok(())
+    }
+
     #[test]
     fn progressive_inline_metadata_is_removed_before_duplicate_externalization() -> Result<()> {
         use libjpeg_turbo_rs::{
@@ -839,30 +872,7 @@ mod tests {
             pdf.object(page, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents {stream} 0 R >>").as_bytes())?;
             pdf.stream(stream, b"", &image)?;
         }
-        let single = fixture(&image)?.write_compact()?;
-        let (single_output, single_report) = crate::optimize_pdf(&single, &cfg)?;
-        assert_eq!(single_report.jpeg_metadata_bytes_removed, private.len());
-        assert_eq!(single_report.inline_image_occurrences_externalized, 0);
-        let single_document = EditDocument::from_bytes(single_output)?;
-        assert_eq!(inventory_inline_jpegs(&single_document)?.markers, 0);
-        let single_content =
-            crate::content::page_content(&single_document, single_document.page_handles()?[0])?;
-        let mut inline_pixels = None;
-        crate::content_stream::visit_instructions(&single_content, |instruction| {
-            if &instruction.operator[..] == b"BI"
-                && let Some(Object::Stream(stream)) = instruction.operands().next()
-                && let Some(config) = InlineFilterConfiguration::from_inline_image(stream.dict())
-                && let Some(jpeg) = config.dct_payload(&single_document, stream.raw_data())?
-            {
-                inline_pixels = Some(
-                    decompress(jpeg.bytes.as_ref())
-                        .map_err(|error| Error::Invalid(error.to_string()))?
-                        .data,
-                );
-            }
-            Ok(())
-        })?;
-        assert_eq!(inline_pixels.as_deref(), Some(before.data.as_slice()));
+        assert_singleton_scrub_preserves_pixels(&image, &before.data, private.len(), &cfg)?;
 
         let duplicated = pdf.finish(1)?;
         let (output, report) = crate::optimize_pdf(&duplicated, &cfg)?;
