@@ -1,6 +1,6 @@
 use crate::direct_object::{
     DirectDictionaryView, DirectObjectTarget, DirectObjectVisitor, DirectPathStep,
-    DirectWalkControl, value_at_direct_path, walk_direct_output_objects,
+    DirectWalkControl, NameMapTargets, value_at_direct_path, walk_direct_output_objects,
 };
 use crate::geometry::{Matrix, Rect, Rectangle};
 use crate::{
@@ -419,6 +419,7 @@ const fn keep_catalog_key(key: &[u8], policy: &PreservationConfig) -> bool {
 
 struct AuthoringRemovalVisitor {
     key: &'static [u8],
+    maps: NameMapTargets,
     removals: BTreeMap<DirectObjectTarget, BTreeSet<Vec<u8>>>,
 }
 
@@ -430,6 +431,7 @@ impl DirectObjectVisitor for AuthoringRemovalVisitor {
         path: &[DirectPathStep],
         dictionary: DirectDictionaryView<'_, '_>,
     ) -> Result<DirectWalkControl> {
+        self.maps.record(root, path, dictionary);
         let remove_key = dictionary.raw_value(self.key).is_some();
         let remove_modified = self.key == b"Metadata"
             && path.is_empty()
@@ -456,10 +458,6 @@ impl DirectObjectVisitor for AuthoringRemovalVisitor {
     fn visit_source_stream_length(&self) -> bool {
         false
     }
-
-    fn descend_dictionary_value(&self, key: &[u8]) -> bool {
-        key != self.key
-    }
 }
 
 fn drop_authoring_key(
@@ -467,14 +465,17 @@ fn drop_authoring_key(
     key: &'static [u8],
     stats: &mut PreservationStats,
 ) -> Result<()> {
-    // Discover against the original reachable graph before editing. A removed
-    // direct subtree is skipped, but independently reachable indirect targets
-    // remain separate roots, preserving the existing removal counts.
+    // Discover against the original reachable graph before editing. Name
+    // maps retain their arbitrary identifiers even when these coincide with
+    // standard metadata property names.
     let mut visitor = AuthoringRemovalVisitor {
         key,
+        maps: NameMapTargets::default(),
         removals: BTreeMap::new(),
     };
     walk_direct_output_objects(document, &mut visitor)?;
+    let maps = visitor.maps.finish(document)?;
+    visitor.removals.retain(|target, _| !maps.contains(target));
     apply_authoring_removals(document, visitor.removals, stats)
 }
 

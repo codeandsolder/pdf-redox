@@ -1,9 +1,15 @@
 use crate::jpeg::strip_jpeg_metadata;
 use crate::{
-    EditDocument, ExistingObjectChange, ObjectHandle as CowObjectHandle, OwnedDictionary,
-    OwnedObject, PrivacyConfig, PrivacyLevel, Result, StreamData,
+    EditDocument, ObjectHandle as CowObjectHandle, OwnedDictionary, OwnedObject, PrivacyConfig,
+    PrivacyLevel, Result, StreamData,
 };
-use hayro_syntax::object::Object as HayroObject;
+use crate::{
+    direct_object::{
+        DirectDictionaryView, DirectObjectTarget, DirectObjectVisitor, DirectPathStep,
+        DirectWalkControl, NameMapTargets, walk_direct_output_objects,
+    },
+    source::CurrentValue,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default)]
@@ -35,182 +41,99 @@ const DANGEROUS_ACTION_NAMES: [&[u8]; 6] = [
     b"RichMediaExecute",
 ];
 
-#[derive(Debug, Clone, Copy, Default)]
-struct ActiveContentPlan {
-    remove_action: bool,
-    remove_open_action: bool,
-}
-
-fn owned_action_is_dangerous(document: &EditDocument, action: &OwnedObject) -> Result<bool> {
+fn action_is_dangerous(document: &EditDocument, action: CurrentValue<'_>) -> Result<bool> {
     // /Next can be a single action or an array of actions, with indirect
-    // references at either level. Check the entire reachable action chain:
-    // inspecting only the first /S misses dangerous actions after benign ones.
-    //
-    // Only /Next is allowed to expand an array. In particular /OpenAction may
-    // instead be a destination array, which is not an array of actions.
-    let mut pending = vec![(action.clone(), false)];
+    // references at either level. An /OpenAction destination array is not
+    // a list of actions. Keep source/overlay values borrowed throughout.
+    let mut pending = vec![(action, false)];
     let mut seen = BTreeSet::new();
     while let Some((value, allow_array)) = pending.pop() {
-        match value {
-            OwnedObject::Reference(handle) => {
-                if seen.insert((handle, allow_array))
-                    && let Some(target) = document.current_owned_object(handle)?
-                {
-                    pending.push((target, allow_array));
-                }
+        if let Some(handle) = value.reference() {
+            if seen.insert((handle, allow_array))
+                && let Some(target) = document.current_value(handle)?
+            {
+                pending.push((target, allow_array));
             }
-            OwnedObject::Array(actions) if allow_array => {
-                pending.extend(actions.into_iter().map(|action| (action, false)));
+        } else if value.is_dictionary() {
+            if let Some(kind) = value.resolved_entry(document, b"S")?
+                && kind
+                    .name()
+                    .is_some_and(|name| DANGEROUS_ACTION_NAMES.contains(&name))
+            {
+                return Ok(true);
             }
-            OwnedObject::Dictionary(dictionary) => {
-                if let Some(kind) = dictionary.get(b"S".as_slice())
-                    && let Some(OwnedObject::Name(name)) = document.resolve_owned_value(kind)?
-                    && DANGEROUS_ACTION_NAMES.contains(&name.as_slice())
-                {
-                    return Ok(true);
-                }
-                if let Some(next) = dictionary.get(b"Next".as_slice()) {
-                    pending.push((next.clone(), true));
-                }
+            if let Some(next) = value.dictionary_entry(b"Next") {
+                pending.push((next, true));
             }
-            _ => {}
+        } else if allow_array && let Some(actions) = value.array_items() {
+            pending.extend(actions.map(|action| (action, false)));
         }
     }
     Ok(false)
 }
 
-fn active_content_plan_for_handle(
-    document: &EditDocument,
-    handle: CowObjectHandle,
-) -> Result<ActiveContentPlan> {
-    let Some(object) = document.current_owned_object(handle)? else {
-        return Ok(ActiveContentPlan::default());
-    };
-    let Some(dictionary) = object.as_dictionary() else {
-        return Ok(ActiveContentPlan::default());
-    };
-    Ok(ActiveContentPlan {
-        remove_action: match dictionary.get(b"A".as_slice()) {
-            Some(action) => owned_action_is_dangerous(document, action)?,
-            None => false,
-        },
-        remove_open_action: match dictionary.get(b"OpenAction".as_slice()) {
-            Some(action) => owned_action_is_dangerous(document, action)?,
-            None => false,
-        },
-    })
+struct PrivacyRemovalVisitor<'a> {
+    cfg: &'a PrivacyConfig,
+    maps: NameMapTargets,
+    removals: BTreeMap<DirectObjectTarget, Vec<(&'static [u8], &'static str)>>,
 }
 
-fn dictionary_has_active_action_candidate(
-    contains_key: impl Fn(&[u8]) -> bool,
-    cfg: &PrivacyConfig,
-) -> bool {
-    cfg.level == PrivacyLevel::BestEffort
-        && cfg.remove_active_content
-        && (contains_key(b"A") || contains_key(b"OpenAction"))
-}
-
-fn owned_object_has_active_action_candidate(object: &OwnedObject, cfg: &PrivacyConfig) -> bool {
-    object.as_dictionary().is_some_and(|dictionary| {
-        dictionary_has_active_action_candidate(|key| dictionary.contains_key(key), cfg)
-    })
-}
-
-fn source_object_has_active_action_candidate(
-    object: &HayroObject<'_>,
-    cfg: &PrivacyConfig,
-) -> bool {
-    let has_candidate = |dictionary: &hayro_syntax::object::Dict<'_>| {
-        dictionary_has_active_action_candidate(|key| dictionary.contains_key(key), cfg)
-    };
-    match object {
-        HayroObject::Dict(dictionary) => has_candidate(dictionary),
-        HayroObject::Stream(stream) => has_candidate(stream.dict()),
-        _ => false,
-    }
-}
-
-fn dictionary_needs_cos_privacy_scrub(
-    contains_key: impl Fn(&[u8]) -> bool,
-    cfg: &PrivacyConfig,
-) -> bool {
-    if cfg.level == PrivacyLevel::None {
-        return false;
-    }
-    if METADATA_PRIVACY_KEYS
-        .iter()
-        .any(|(key, _)| contains_key(key))
-    {
-        return true;
-    }
-    if cfg.level != PrivacyLevel::BestEffort {
-        return false;
-    }
-    if contains_key(b"Thumb") {
-        return true;
-    }
-    if cfg.remove_active_content && contains_key(b"AA") {
-        return true;
-    }
-    cfg.remove_form_values
-        && contains_key(b"FT")
-        && FORM_VALUE_KEYS.iter().any(|key| contains_key(key))
-}
-
-fn owned_dictionary_needs_cos_privacy_scrub(object: &OwnedObject, cfg: &PrivacyConfig) -> bool {
-    object.as_dictionary().is_some_and(|dictionary| {
-        dictionary_needs_cos_privacy_scrub(|key| dictionary.contains_key(key), cfg)
-    })
-}
-
-fn source_object_needs_cos_privacy_scrub(object: &HayroObject<'_>, cfg: &PrivacyConfig) -> bool {
-    let needs_scrub = |dictionary: &hayro_syntax::object::Dict<'_>| {
-        dictionary_needs_cos_privacy_scrub(|key| dictionary.contains_key(key), cfg)
-    };
-    match object {
-        HayroObject::Dict(dictionary) => needs_scrub(dictionary),
-        HayroObject::Stream(stream) => needs_scrub(stream.dict()),
-        _ => false,
-    }
-}
-
-fn scrub_owned_cos_privacy_dictionary(
-    dictionary: &mut OwnedDictionary,
-    cfg: &PrivacyConfig,
-    active_content: ActiveContentPlan,
-    stats: &mut ScrubStats,
-) {
-    for (key, label) in METADATA_PRIVACY_KEYS {
-        if dictionary.remove(key).is_some() {
-            stats.bump(label);
-        }
-    }
-
-    if cfg.level != PrivacyLevel::BestEffort {
-        return;
-    }
-    if dictionary.remove(b"Thumb".as_slice()).is_some() {
-        stats.bump("thumbnail");
-    }
-    if cfg.remove_active_content {
-        if dictionary.remove(b"AA".as_slice()).is_some() {
-            stats.bump("additional-actions");
-        }
-        if active_content.remove_action && dictionary.remove(b"A".as_slice()).is_some() {
-            stats.bump("dangerous-action");
-        }
-        if active_content.remove_open_action
-            && dictionary.remove(b"OpenAction".as_slice()).is_some()
-        {
-            stats.bump("dangerous-open-action");
-        }
-    }
-    if cfg.remove_form_values && dictionary.contains_key(b"FT".as_slice()) {
-        for key in FORM_VALUE_KEYS {
-            if dictionary.remove(key).is_some() {
-                stats.bump("form-value");
+impl DirectObjectVisitor for PrivacyRemovalVisitor<'_> {
+    fn visit_dictionary(
+        &mut self,
+        document: &EditDocument,
+        root: CowObjectHandle,
+        path: &[DirectPathStep],
+        dictionary: DirectDictionaryView<'_, '_>,
+    ) -> Result<DirectWalkControl> {
+        self.maps.record(root, path, dictionary);
+        let mut keys = Vec::new();
+        for (key, label) in METADATA_PRIVACY_KEYS {
+            if dictionary.raw_value(key).is_some() {
+                keys.push((key, label));
             }
         }
+        if self.cfg.level == PrivacyLevel::BestEffort {
+            if dictionary.raw_value(b"Thumb").is_some() {
+                keys.push((b"Thumb", "thumbnail"));
+            }
+            if self.cfg.remove_active_content {
+                if dictionary.raw_value(b"AA").is_some() {
+                    keys.push((b"AA", "additional-actions"));
+                }
+                for (key, label) in [
+                    (b"A".as_slice(), "dangerous-action"),
+                    (b"OpenAction".as_slice(), "dangerous-open-action"),
+                ] {
+                    if let Some(action) = dictionary.raw_value(key)
+                        && action_is_dangerous(document, action)?
+                    {
+                        keys.push((key, label));
+                    }
+                }
+            }
+            if self.cfg.remove_form_values && dictionary.raw_value(b"FT").is_some() {
+                for key in FORM_VALUE_KEYS {
+                    if dictionary.raw_value(key).is_some() {
+                        keys.push((key, "form-value"));
+                    }
+                }
+            }
+        }
+        if !keys.is_empty() {
+            self.removals.insert(
+                DirectObjectTarget {
+                    root,
+                    path: path.to_vec(),
+                },
+                keys,
+            );
+        }
+        Ok(DirectWalkControl::Descend)
+    }
+
+    fn visit_source_stream_length(&self) -> bool {
+        false
     }
 }
 
@@ -219,98 +142,29 @@ fn scrub_reachable_cos_privacy(
     cfg: &PrivacyConfig,
     stats: &mut ScrubStats,
 ) -> Result<()> {
-    // Walk the post-trailer-removal output graph once. For untouched source
-    // objects, inspect privacy keys and collect outgoing references from the
-    // same Hayro parse. Only the sparse set of dictionaries that actually need
-    // mutation is parsed a second time when materialized into the COW overlay.
-    let mut seen = BTreeSet::new();
-    let mut pending = document.output_roots();
-    while let Some(handle) = pending.pop() {
-        if seen.contains(&handle) {
+    // Plan from the original output graph, including direct descendants.
+    // Materialize only roots containing a property that must be removed.
+    let mut visitor = PrivacyRemovalVisitor {
+        cfg,
+        maps: NameMapTargets::default(),
+        removals: BTreeMap::new(),
+    };
+    walk_direct_output_objects(document, &mut visitor)?;
+    let maps = visitor.maps.finish(document)?;
+    for (target, keys) in visitor.removals {
+        if maps.contains(&target) {
             continue;
         }
-
-        let (references, needs_edit, inspect_actions) = match handle {
-            CowObjectHandle::Existing(id) => match document.overlay().change(id) {
-                Some(ExistingObjectChange::Replace(object)) => (
-                    object.references(),
-                    owned_dictionary_needs_cos_privacy_scrub(object, cfg),
-                    owned_object_has_active_action_candidate(object, cfg),
-                ),
-                Some(ExistingObjectChange::Delete) => {
-                    return Err(crate::Error::DeletedReferencedObject {
-                        number: id.number(),
-                        generation: id.generation(),
-                    });
-                }
-                None => {
-                    let (object, references) = match document.source().object_with_references(id) {
-                        Ok(value) => value,
-                        Err(crate::Error::MissingSourceObject { .. }) => {
-                            // PDF semantics treat a missing indirect object as null.
-                            seen.insert(handle);
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    let needs_edit = source_object_needs_cos_privacy_scrub(&object, cfg);
-                    let inspect_actions = source_object_has_active_action_candidate(&object, cfg);
-                    (
-                        references
-                            .into_iter()
-                            .map(CowObjectHandle::Existing)
-                            .collect(),
-                        needs_edit,
-                        inspect_actions,
-                    )
-                }
-            },
-            CowObjectHandle::New(id) => {
-                let object = document
-                    .overlay()
-                    .added(id)
-                    .ok_or_else(|| crate::Error::MissingNewObject { index: id.index() })?;
-                (
-                    object.references(),
-                    owned_dictionary_needs_cos_privacy_scrub(object, cfg),
-                    owned_object_has_active_action_candidate(object, cfg),
-                )
-            }
-        };
-
-        seen.insert(handle);
-        for reference in references {
-            if !seen.contains(&reference) {
-                pending.push(reference);
-            }
-        }
-
-        let active_content = if inspect_actions {
-            active_content_plan_for_handle(document, handle)?
-        } else {
-            ActiveContentPlan::default()
-        };
-        let needs_edit =
-            needs_edit || active_content.remove_action || active_content.remove_open_action;
-        if !needs_edit {
+        let Some(dictionary) = target.dictionary_mut(document)? else {
+            // A parent property was already removed with this subtree.
             continue;
-        }
-        match handle {
-            CowObjectHandle::Existing(id) => {
-                if let Some(dictionary) = document.edit_object(id)?.as_dictionary_mut() {
-                    scrub_owned_cos_privacy_dictionary(dictionary, cfg, active_content, stats);
-                }
-            }
-            CowObjectHandle::New(id) => {
-                if let Ok(object) = document.edit_added_object(id)
-                    && let Some(dictionary) = object.as_dictionary_mut()
-                {
-                    scrub_owned_cos_privacy_dictionary(dictionary, cfg, active_content, stats);
-                }
+        };
+        for (key, label) in keys {
+            if dictionary.remove(key).is_some() {
+                stats.bump(label);
             }
         }
     }
-
     Ok(())
 }
 
@@ -818,7 +672,10 @@ mod tests {
             OwnedObject::Reference(page),
             OwnedObject::Name(b"Fit".to_vec()),
         ]);
-        assert!(!owned_action_is_dangerous(&document, &destination)?);
+        assert!(!action_is_dangerous(
+            &document,
+            CurrentValue::Owned(&destination)
+        )?);
         let first = CowObjectHandle::New(document.add_object(OwnedObject::Dictionary(
             OwnedDictionary::from([(b"S".to_vec(), OwnedObject::Name(b"URI".to_vec()))]),
         )));
@@ -833,9 +690,9 @@ mod tests {
             return Err(Error::Invalid("missing owned first action".to_owned()));
         };
         root.insert(b"Next".to_vec(), OwnedObject::Reference(next_actions));
-        assert!(owned_action_is_dangerous(
+        assert!(action_is_dangerous(
             &document,
-            &OwnedObject::Reference(first)
+            CurrentValue::Owned(&OwnedObject::Reference(first))
         )?);
         let direct_chained_action = OwnedObject::Dictionary(OwnedDictionary::from([
             (b"S".to_vec(), OwnedObject::Name(b"URI".to_vec())),
@@ -847,9 +704,9 @@ mod tests {
                 )])),
             ),
         ]));
-        assert!(owned_action_is_dangerous(
+        assert!(action_is_dangerous(
             &document,
-            &direct_chained_action
+            CurrentValue::Owned(&direct_chained_action)
         )?);
 
         // The destination must remain a destination when stored as
@@ -874,6 +731,83 @@ mod tests {
                 .as_dictionary()
                 .is_some_and(|dictionary| dictionary.contains_key(b"OpenAction".as_slice()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_privacy_properties_are_removed_without_deleting_named_resources() -> Result<()> {
+        use crate::content::{effective_page_resources, resolved_dictionary};
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /Metadata 5 0 R /PieceInfo 5 0 R /Dests 5 0 R >> /ExtGState 6 0 R /XObject << /Thumb 8 0 R >> >> /Contents 4 0 R /Extra [<< /Metadata 9 0 R /PieceInfo << /Private (secret) >> /LastModified (today) /A << /S /URI /Next << /S /JavaScript /JS (bad) >> >> /AA << /O << /S /Launch /F (bad) >> >> >>] >>")?;
+        pdf.stream(4, b"", b"BT /Metadata 12 Tf (Hello) Tj ET /AA gs /Thumb Do")?;
+        pdf.object(
+            5,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Metadata 9 0 R >>",
+        )?;
+        pdf.object(6, b"<< /AA 7 0 R >>")?;
+        pdf.object(7, b"<< /Type /ExtGState /CA 1 >>")?;
+        pdf.stream(
+            8,
+            b"/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >> /Metadata 9 0 R",
+            b"q Q",
+        )?;
+        pdf.stream(9, b"/Type /Metadata /Subtype /XML", b"<private/>")?;
+        let input = pdf.finish(1)?;
+        for preserve_first in [false, true] {
+            let mut document = EditDocument::from_bytes(input.clone())?;
+            if preserve_first {
+                crate::preservation::drop_private_authoring_data(
+                    &mut document,
+                    &mut crate::report::PreservationStats::default(),
+                )?;
+            }
+            let stats = scrub_edit_document_cos_privacy(
+                &mut document,
+                &PrivacyConfig {
+                    level: PrivacyLevel::BestEffort,
+                    remove_active_content: true,
+                    ..PrivacyConfig::default()
+                },
+            )?;
+            assert_eq!(stats.removed.get("xmp-reference"), Some(&3));
+            assert_eq!(stats.removed.get("dangerous-action"), Some(&1));
+            assert_eq!(stats.removed.get("additional-actions"), Some(&1));
+            let rewritten = EditDocument::from_bytes(document.write_compact()?)?;
+            let pages = rewritten.page_handles()?;
+            let resources = effective_page_resources(&rewritten, pages[0])?;
+            let fonts = resolved_dictionary(&rewritten, resources.get(b"Font".as_slice()))?
+                .ok_or_else(|| Error::Invalid("missing fonts".into()))?;
+            for name in [b"Metadata".as_slice(), b"PieceInfo", b"Dests"] {
+                let font = resolved_dictionary(&rewritten, fonts.get(name))?
+                    .ok_or_else(|| Error::Invalid("missing named font".into()))?;
+                assert!(!font.contains_key(b"Metadata".as_slice()));
+            }
+            let graphics_resources =
+                resolved_dictionary(&rewritten, resources.get(b"ExtGState".as_slice()))?
+                    .ok_or_else(|| Error::Invalid("missing graphics states".into()))?;
+            assert!(graphics_resources.contains_key(b"AA".as_slice()));
+            let xobjects = resolved_dictionary(&rewritten, resources.get(b"XObject".as_slice()))?
+                .ok_or_else(|| Error::Invalid("missing XObjects".into()))?;
+            assert!(xobjects.contains_key(b"Thumb".as_slice()));
+            let page = rewritten
+                .current_value(pages[0])?
+                .ok_or_else(|| Error::Invalid("missing page".into()))?;
+            let extra = page
+                .dictionary_entry(b"Extra")
+                .and_then(|array| array.array_items()?.next())
+                .ok_or_else(|| Error::Invalid("missing retained direct dictionary".into()))?;
+            for key in [
+                b"Metadata".as_slice(),
+                b"PieceInfo",
+                b"LastModified",
+                b"A",
+                b"AA",
+            ] {
+                assert!(extra.dictionary_entry(key).is_none());
+            }
+        }
         Ok(())
     }
 
