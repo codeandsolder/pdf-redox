@@ -44,106 +44,34 @@ fn is_safe_lone_dct(document: &EditDocument, dictionary: &OwnedDictionary) -> Re
     ))
 }
 
-fn compatible_decode(data: &[u8]) -> Option<Vec<u8>> {
-    libjpeg_turbo_rs::decompress(data)
-        .ok()
-        .map(|image| image.data)
-}
-
-fn is_app_or_com_marker(marker: u8) -> bool {
-    (0xe0..=0xef).contains(&marker) || marker == 0xfe
-}
-
-fn source_app_com_markers(data: &[u8]) -> Option<Vec<Vec<u8>>> {
-    if data.get(..2) != Some(&[0xff, 0xd8]) {
-        return None;
-    }
-    let mut position = 2usize;
-    let mut markers = Vec::new();
-    while position < data.len() {
-        let marker_start = position;
-        if data[position] != 0xff {
-            return None;
-        }
-        while data.get(position) == Some(&0xff) {
-            position += 1;
-        }
-        let marker = *data.get(position)?;
-        position += 1;
-        match marker {
-            0xda | 0xd9 => return Some(markers),
-            0x00 | 0xff => return None,
-            0x01 | 0xd0..=0xd8 => {}
-            _ => {
-                let length_bytes = data.get(position..position.checked_add(2)?)?;
-                let length = usize::from(u16::from_be_bytes([length_bytes[0], length_bytes[1]]));
-                if length < 2 {
-                    return None;
-                }
-                let end = position.checked_add(length)?;
-                if end > data.len() {
-                    return None;
-                }
-                if is_app_or_com_marker(marker) {
-                    markers.push(data[marker_start..end].to_vec());
-                }
-                position = end;
-            }
-        }
-    }
-    None
+fn compatible_decode(data: &[u8]) -> Option<libjpeg_turbo_rs::Image> {
+    libjpeg_turbo_rs::decompress(data).ok()
 }
 
 fn restore_source_app_com_markers(source: &[u8], transformed: &[u8]) -> Option<Vec<u8>> {
-    let source_markers = source_app_com_markers(source)?;
-    if transformed.get(..2) != Some(&[0xff, 0xd8]) {
-        return None;
-    }
-
+    use crate::jpeg::{append_excluding_markers, jpeg_metadata};
+    let original = jpeg_metadata(source)?;
+    let replacement = jpeg_metadata(transformed)?;
     let mut output = Vec::with_capacity(transformed.len());
-    output.extend_from_slice(&[0xff, 0xd8]);
-    for marker in source_markers {
-        output.extend_from_slice(&marker);
+    output.extend_from_slice(&source[..2]);
+    for marker in original.segments.iter().filter(|marker| !marker.after_scan) {
+        output.extend_from_slice(&source[marker.range.clone()]);
     }
-
-    let mut position = 2usize;
-    while position < transformed.len() {
-        let marker_start = position;
-        if transformed[position] != 0xff {
-            return None;
-        }
-        while transformed.get(position) == Some(&0xff) {
-            position += 1;
-        }
-        let marker = *transformed.get(position)?;
-        position += 1;
-        match marker {
-            0xda | 0xd9 => {
-                output.extend_from_slice(&transformed[marker_start..]);
-                return Some(output);
-            }
-            0x00 | 0xff => return None,
-            0x01 | 0xd0..=0xd8 => {
-                output.extend_from_slice(&transformed[marker_start..position]);
-            }
-            _ => {
-                let length_bytes = transformed.get(position..position.checked_add(2)?)?;
-                let length = usize::from(u16::from_be_bytes([length_bytes[0], length_bytes[1]]));
-                if length < 2 {
-                    return None;
-                }
-                let end = position.checked_add(length)?;
-                if end > transformed.len() {
-                    return None;
-                }
-                if !is_app_or_com_marker(marker) {
-                    output.extend_from_slice(&transformed[marker_start..end]);
-                }
-                position = end;
-            }
-        }
+    append_excluding_markers(
+        &mut output,
+        transformed,
+        2..replacement.eoi.start,
+        replacement.segments.iter(),
+    );
+    // Entropy optimization may collapse several scans into one. Keep late
+    // metadata after the scan rather than turning it into header metadata.
+    for marker in original.segments.iter().filter(|marker| marker.after_scan) {
+        output.extend_from_slice(&source[marker.range.clone()]);
     }
-    None
+    output.extend_from_slice(&transformed[replacement.eoi]);
+    // Never silently discard source bytes beyond the JPEG EOI marker.
+    output.extend_from_slice(&source[original.eoi.end..]);
+    Some(output)
 }
 
 pub fn optimized_jpeg_bytes(data: &[u8]) -> Option<Vec<u8>> {
@@ -161,13 +89,17 @@ pub fn optimized_jpeg_bytes(data: &[u8]) -> Option<Vec<u8>> {
     .ok()?;
     let optimized = restore_source_app_com_markers(data, &optimized)?;
 
-    // libjpeg-turbo-rs's coefficient reader accepts some entropy streams that
-    // Hayro's DCT compatibility path rejects. Require the before/after JPEGs
-    // to decode through the Hayro DCT pipeline and to produce the
-    // exact same pixels before considering the rewrite.
+    // The coefficient reader can accept streams rejected by the pixel decoder.
+    // Require both JPEGs to decode to exactly the same pixels before considering
+    // the rewrite.
     let before = compatible_decode(data)?;
     let after = compatible_decode(&optimized)?;
-    (before == after).then_some(optimized)
+    (before.width == after.width
+        && before.height == after.height
+        && before.pixel_format == after.pixel_format
+        && before.precision == after.precision
+        && before.data == after.data)
+        .then_some(optimized)
 }
 
 pub fn optimize_jpeg_entropy(
@@ -225,6 +157,16 @@ pub fn optimize_jpeg_entropy(
 mod tests {
     use super::*;
     use libjpeg_turbo_rs::{PixelFormat, Subsampling, compress, read_coefficients};
+
+    fn source_app_com_markers(data: &[u8]) -> Option<Vec<&[u8]>> {
+        Some(
+            crate::jpeg::jpeg_metadata(data)?
+                .segments
+                .into_iter()
+                .map(|marker| &data[marker.range])
+                .collect(),
+        )
+    }
 
     #[test]
     fn jpeg_rewrite_excludes_all_external_file_stream_entries() -> crate::Result<()> {
@@ -287,7 +229,7 @@ mod tests {
         );
         assert_eq!(
             source_app_com_markers(&optimized),
-            Some(vec![adobe.to_vec()])
+            Some(vec![adobe.as_slice()])
         );
         Ok(())
     }
