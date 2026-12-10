@@ -646,54 +646,55 @@ impl State {
         self.refresh();
     }
 
+    fn clamp_page(&mut self) {
+        let count = self.count();
+        if count == 0 {
+            self.page = 0;
+            self.page_input.clear();
+        } else {
+            self.page = self.page.min(count - 1);
+            self.page_input = (self.page + 1).to_string();
+        }
+    }
+
+    fn opened(&mut self, side: Side, info: DocumentInfo) {
+        self.busy = false;
+        if side == Side::Before {
+            self.docs[1] = None;
+            self.hidden.clear();
+            self.hidden_scanned = false;
+            self.config.clear_overrides();
+            self.page = 0;
+            self.save_path = info.path.as_ref().map_or_else(String::new, |path| {
+                path.with_extension("optimized.pdf")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            self.camera = Camera::default();
+        }
+        if let Some(path) = &info.path {
+            self.open_path = path.to_string_lossy().into_owned();
+        }
+        self.docs[side.index()] = Some(info);
+        self.active = side;
+        self.clamp_page();
+        self.report.clear();
+        self.status = format!("Opened {side:?}");
+        self.invalidate();
+        if side == Side::Before
+            && let Some(path) = self.initial_after.take()
+        {
+            self.open(Side::After, path);
+        }
+    }
+
     pub fn receive(&mut self, reply: Reply) {
         match reply {
-            Reply::Opened(side, info) => {
-                self.busy = false;
-                if side == Side::Before {
-                    self.docs[1] = None;
-                    self.hidden.clear();
-                    self.hidden_scanned = false;
-                    self.config.clear_overrides();
-                    self.pending_hidden = None;
-                    self.page = 0;
-                    self.page_input = if info.pages.is_empty() {
-                        String::new()
-                    } else {
-                        "1".to_owned()
-                    };
-                    self.save_path = info.path.as_ref().map_or_else(String::new, |path| {
-                        path.with_extension("optimized.pdf")
-                            .to_string_lossy()
-                            .into_owned()
-                    });
-                    self.camera = Camera::default();
-                }
-                if let Some(path) = &info.path {
-                    self.open_path = path.to_string_lossy().into_owned();
-                }
-                self.docs[side.index()] = Some(info);
-                self.active = side;
-                if self.count() > 0 {
-                    self.page = self.page.min(self.count() - 1);
-                    self.page_input = (self.page + 1).to_string();
-                }
-                self.report.clear();
-                self.status = format!("Opened {side:?}");
-                self.invalidate();
-                if side == Side::Before
-                    && let Some(path) = self.initial_after.take()
-                {
-                    self.open(Side::After, path);
-                }
-            }
+            Reply::Opened(side, info) => self.opened(side, info),
             Reply::Optimized(info, report) => {
                 self.busy = false;
                 self.docs[1] = Some(info);
-                if self.count() > 0 && self.page >= self.count() {
-                    self.page = self.count() - 1;
-                    self.page_input = (self.page + 1).to_string();
-                }
+                self.clamp_page();
                 self.status = format!(
                     "Saved {} bytes ({:.2}%)",
                     report.saved_bytes, report.saved_percent
@@ -808,7 +809,7 @@ mod tests {
         state.save();
         assert!(matches!(rx.try_recv()?, Request::Render(_)));
         assert!(
-            matches!(rx.try_recv()?, Request::Save(path) if path == PathBuf::from("export.pdf"))
+            matches!(rx.try_recv()?, Request::Save(path) if path == std::path::Path::new("export.pdf"))
         );
         Ok(())
     }
