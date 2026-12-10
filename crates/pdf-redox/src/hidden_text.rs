@@ -53,6 +53,13 @@ struct PaintEvent {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct ImagePaintCandidate {
+    order: usize,
+    bounds: Rect,
+    handle: CowObjectHandle,
+}
+
+#[derive(Debug, Clone, Copy)]
 enum Color {
     Gray(f64),
     Rgb(f64, f64, f64),
@@ -193,12 +200,18 @@ struct GraphicsState {
     clip_exact: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaintEffects {
+    Known,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CompositingProof {
     normal_blend: bool,
     no_soft_mask: bool,
     fill_overprint_disabled: bool,
-    supported: bool,
+    effects: PaintEffects,
 }
 
 impl Default for CompositingProof {
@@ -207,7 +220,7 @@ impl Default for CompositingProof {
             normal_blend: true,
             no_soft_mask: true,
             fill_overprint_disabled: true,
-            supported: true,
+            effects: PaintEffects::Known,
         }
     }
 }
@@ -226,18 +239,27 @@ impl CompositingProof {
         {
             self.fill_overprint_disabled = value;
         }
-        self.supported &= patch.stencil_raster_supported;
+        if !patch.stencil_raster_supported {
+            self.effects = PaintEffects::Unknown;
+        }
     }
 
     const fn invalidate(&mut self) {
         self.normal_blend = false;
         self.no_soft_mask = false;
         self.fill_overprint_disabled = false;
-        self.supported = false;
+        self.effects = PaintEffects::Unknown;
+    }
+
+    const fn effects_known(self) -> bool {
+        matches!(self.effects, PaintEffects::Known)
     }
 
     const fn opaque(self) -> bool {
-        self.normal_blend && self.no_soft_mask && self.fill_overprint_disabled && self.supported
+        self.normal_blend
+            && self.no_soft_mask
+            && self.fill_overprint_disabled
+            && self.effects_known()
     }
 }
 
@@ -496,7 +518,8 @@ struct PageScanner<'a> {
     pending_clip: bool,
     text_events: Vec<TextEvent>,
     paints: Vec<PaintEvent>,
-    image_opacity: HashMap<CowObjectHandle, bool>,
+    page_image_bounds: Vec<Rect>,
+    image_candidates: Vec<ImagePaintCandidate>,
     automatic_removal_allowed: bool,
 }
 
@@ -534,7 +557,8 @@ impl<'a> PageScanner<'a> {
             pending_clip: false,
             text_events: Vec::new(),
             paints: Vec::new(),
-            image_opacity: HashMap::new(),
+            page_image_bounds: Vec::new(),
+            image_candidates: Vec::new(),
             automatic_removal_allowed: true,
         }
     }
@@ -576,8 +600,9 @@ impl<'a> PageScanner<'a> {
         combined
     }
 
-    fn text_bounds(&self, advance: f64) -> Option<Rect> {
-        if !advance.is_finite() || !self.text.font_size.is_finite() {
+    fn text_bounds(&self, min_advance: f64, max_advance: f64) -> Option<Rect> {
+        if !min_advance.is_finite() || !max_advance.is_finite() || !self.text.font_size.is_finite()
+        {
             return None;
         }
         let size = self.text.font_size.abs();
@@ -585,9 +610,9 @@ impl<'a> PageScanner<'a> {
             return None;
         }
         let local = Rectangle::new(
-            0.0_f64.min(advance),
+            min_advance,
             0.25_f64.mul_add(-size, self.text.rise),
-            0.0_f64.max(advance),
+            max_advance,
             0.9_f64.mul_add(size, self.text.rise),
         );
         let rect = self.combined_text_matrix().transform_rectangle(local)?;
@@ -600,10 +625,17 @@ impl<'a> PageScanner<'a> {
         let mut raw = Vec::new();
         let mut decoded = String::new();
         let mut advance = 0.0;
+        let mut min_advance = f64::INFINITY;
+        let mut max_advance = f64::NEG_INFINITY;
         for (index, bytes) in strings.iter().enumerate() {
             raw.extend_from_slice(bytes);
             decoded.push_str(&font.decode(bytes));
-            advance += font.advance(bytes, &self.text);
+            let next = advance + font.advance(bytes, &self.text);
+            if !bytes.is_empty() {
+                min_advance = min_advance.min(advance).min(next);
+                max_advance = max_advance.max(advance).max(next);
+            }
+            advance = next;
             if let Some(adjustment) = tj_adjustments.get(index) {
                 advance += adjustment;
             }
@@ -611,9 +643,17 @@ impl<'a> PageScanner<'a> {
 
         let ordinary_show = font.ordinary_paint && matches!(self.text.render_mode, 0..=3);
         let automatic_removal_allowed = self.automatic_removal_allowed
-            && self.graphics.compositing.supported
+            && self.graphics.compositing.effects_known()
             && !self.marked.iter().any(|state| state.optional_content);
-        let bounds = self.text_bounds(advance);
+        let bounds = self.text_bounds(min_advance, max_advance);
+        let transform = self.combined_text_matrix();
+        let degenerate = transform.is_finite()
+            && (transform
+                .a
+                .mul_add(transform.d, -(transform.b * transform.c))
+                == 0.0
+                || self.text.font_size == 0.0
+                || self.text.horizontal_scale == 0.0);
         let initial_mechanism = if self.text.render_mode == 3 {
             Some(HiddenTextMechanism::RenderingModeInvisible)
         } else if self.text.render_mode == 7 {
@@ -622,7 +662,7 @@ impl<'a> PageScanner<'a> {
             Some(HiddenTextMechanism::ZeroOpacity)
         } else if self.optional_hidden() {
             Some(HiddenTextMechanism::OptionalContentHidden)
-        } else if bounds.is_none() {
+        } else if degenerate {
             Some(HiddenTextMechanism::DegenerateTransform)
         } else if bounds.is_some_and(|rect| self.crop.intersection(rect).is_none()) {
             Some(HiddenTextMechanism::OutsideCropBox)
@@ -671,7 +711,9 @@ impl<'a> PageScanner<'a> {
         let mut pending_adjustment = 0.0;
         for item in array {
             if let Some(bytes) = item.as_string() {
-                if !strings.is_empty() {
+                if strings.is_empty() {
+                    self.text.matrix.translate(pending_adjustment, 0.0);
+                } else {
                     adjustments.push(pending_adjustment);
                 }
                 pending_adjustment = 0.0;
@@ -684,6 +726,8 @@ impl<'a> PageScanner<'a> {
         if !strings.is_empty() {
             adjustments.push(pending_adjustment);
             self.show_text(&strings, &adjustments, span_start);
+        } else {
+            self.text.matrix.translate(pending_adjustment, 0.0);
         }
     }
 
@@ -781,34 +825,65 @@ impl<'a> PageScanner<'a> {
         self.path.reset();
     }
 
-    fn draw_image(&mut self, document: &EditDocument) -> Result<()> {
-        if !axis_aligned(self.graphics.ctm) {
-            return Ok(());
-        }
-        let Some(bounds) =
-            Rect::from_ctm(self.graphics.ctm).and_then(|bounds| self.opaque_cover_bounds(bounds))
-        else {
-            return Ok(());
-        };
+    fn draw_image(&mut self) {
         let Some(handle) = self
             .name_at(0)
             .and_then(|name| self.resources.images.get(name))
             .copied()
         else {
-            return Ok(());
+            return;
         };
-        let opaque = match self.image_opacity.entry(handle) {
-            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-            std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
-                crate::raster_layout::verified_opaque_image(document, handle)?,
-            ),
+        let Some(bounds) = Rect::from_ctm(self.graphics.ctm) else {
+            return;
         };
-        if opaque {
-            self.paints.push(PaintEvent {
+        // Image presence is not an opacity claim. Preserve possible OCR
+        // layers even when a page image is masked or cannot be decoded.
+        if let Some(bounds) = self.crop.intersection(bounds)
+            && self.crop.area() > 0.0
+            && bounds.area() / self.crop.area() >= 0.45
+        {
+            self.page_image_bounds.push(bounds);
+        }
+        if axis_aligned(self.graphics.ctm)
+            && let Some(bounds) = self.opaque_cover_bounds(bounds)
+        {
+            self.image_candidates.push(ImagePaintCandidate {
                 order: self.operator_index,
                 bounds,
-                kind: PaintKind::Image,
+                handle,
             });
+        }
+    }
+
+    fn verify_image_paints(&mut self, document: &EditDocument) -> Result<()> {
+        let mut opacity = HashMap::new();
+        // Decode only actual candidates for a previously painted visible
+        // text event. Physical zero-alpha pruning needs no image decode.
+        for paint in self.image_candidates.drain(..) {
+            let handle = paint.handle;
+            let relevant = self.text_events.iter().any(|text| {
+                text.initial_mechanism.is_none()
+                    && paint.order > text.order
+                    && text.bounds.is_some_and(|bounds| {
+                        paint.bounds.coverage_of(bounds) >= COVERAGE_THRESHOLD
+                    })
+            });
+            if !relevant {
+                continue;
+            }
+            let opaque = match opacity.entry(handle) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+                    crate::raster_layout::verified_opaque_image(document, handle)?,
+                ),
+            };
+            if opaque {
+                self.paints.push(PaintEvent {
+                    order: paint.order,
+                    bounds: paint.bounds,
+                    kind: PaintKind::Image,
+                });
+            }
         }
         Ok(())
     }
@@ -817,12 +892,7 @@ impl<'a> PageScanner<'a> {
         clippy::too_many_lines,
         reason = "PDF text and graphics operator state transitions must remain ordered and co-located for auditability"
     )]
-    fn apply_operator(
-        &mut self,
-        document: &EditDocument,
-        operator: &[u8],
-        span_start: usize,
-    ) -> Result<()> {
+    fn apply_operator(&mut self, operator: &[u8], span_start: usize) {
         match operator {
             b"q" => self.graphics_stack.push((self.graphics, self.text.clone())),
             b"Q" => {
@@ -1001,7 +1071,7 @@ impl<'a> PageScanner<'a> {
             b"W" | b"W*" => self.pending_clip = true,
             b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => self.finish_path(true),
             b"S" | b"s" | b"n" => self.finish_path(false),
-            b"Do" => self.draw_image(document)?,
+            b"Do" => self.draw_image(),
             b"BMC" => self.begin_marked_content(false),
             b"BDC" => self.begin_marked_content(true),
             b"EMC" => {
@@ -1009,21 +1079,11 @@ impl<'a> PageScanner<'a> {
             }
             _ => {}
         }
-        Ok(())
     }
 
     fn finish(self) -> PageScan {
         let page_area = self.crop.area();
-        let page_images: Vec<Rect> = self
-            .paints
-            .iter()
-            .filter_map(|paint| match paint.kind {
-                PaintKind::Image if page_area > 0.0 && paint.bounds.area() / page_area >= 0.45 => {
-                    Some(paint.bounds)
-                }
-                _ => None,
-            })
-            .collect();
+        let page_images = self.page_image_bounds;
         let explicit_invisible_count = self
             .text_events
             .iter()
@@ -1167,25 +1227,21 @@ fn classify_hidden_text(
 }
 
 impl PageScanner<'_> {
-    fn instruction(
-        &mut self,
-        document: &EditDocument,
-        instruction: &hayro_syntax::content::Instruction<'_, '_>,
-    ) -> Result<()> {
+    fn instruction(&mut self, instruction: &hayro_syntax::content::Instruction<'_, '_>) {
         if &instruction.operator[..] == b"BI" {
-            return Ok(());
+            return;
         }
         read_instruction_operands(instruction, &mut self.operands);
         let span = instruction.span();
-        self.apply_operator(document, &instruction.operator[..], span.start)?;
+        self.apply_operator(&instruction.operator[..], span.start);
         self.operands.clear();
         self.operator_index = self.operator_index.saturating_add(1);
-        Ok(())
     }
 
-    fn scan(&mut self, document: &EditDocument, input: &[u8]) -> Result<bool> {
+    fn scan(&mut self, input: &[u8]) -> Result<bool> {
         crate::content_stream::visit_instructions(input, |instruction| {
-            self.instruction(document, instruction)
+            self.instruction(instruction);
+            Ok(())
         })
     }
 }
@@ -1489,7 +1545,14 @@ pub fn analyze_hidden_text(document: &EditDocument) -> Result<Vec<HiddenTextFind
     let mut findings = Vec::new();
     for (index, page) in pages.into_iter().enumerate() {
         let content = page_content(document, page)?;
-        let scanned = scan_page(document, page, index + 1, &ocg, content)?;
+        let scanned = scan_page(
+            document,
+            page,
+            index + 1,
+            &ocg,
+            content,
+            ScanPurpose::Diagnostic,
+        )?;
         findings.extend(
             scanned
                 .scan
@@ -1519,7 +1582,14 @@ pub fn apply_hidden_text_policy(
             complete,
             content: decoded,
             scan,
-        } = scan_page(document, page, index + 1, &ocg, content)?;
+        } = scan_page(
+            document,
+            page,
+            index + 1,
+            &ocg,
+            content,
+            ScanPurpose::Diagnostic,
+        )?;
         if !complete {
             continue;
         }
@@ -1677,7 +1747,14 @@ pub fn prune_physically_hidden_text(
             complete,
             content: decoded,
             scan,
-        } = scan_page(document, page, index + 1, &ocg, content)?;
+        } = scan_page(
+            document,
+            page,
+            index + 1,
+            &ocg,
+            content,
+            ScanPurpose::Physical,
+        )?;
         if !complete {
             continue;
         }
@@ -1859,7 +1936,15 @@ fn build_images(
     document: &EditDocument,
     resources: &OwnedDictionary,
 ) -> Result<BTreeMap<Vec<u8>, CowObjectHandle>> {
-    Ok(crate::content::owned_resource_xobject_bindings(document, resources)?.handles)
+    let mut images = BTreeMap::new();
+    for (name, handle) in
+        crate::content::owned_resource_xobject_bindings(document, resources)?.handles
+    {
+        if document.stream_subtype_is(handle, b"Image")? {
+            images.insert(name, handle);
+        }
+    }
+    Ok(images)
 }
 
 fn build_properties(
@@ -2027,18 +2112,20 @@ impl TextPositionTrace {
                 }
             }
             b"Tm"
-                if crate::content_stream::instruction_number_array::<6>(instruction)
-                    .is_some_and(|values| values.into_iter().all(f64::is_finite)) =>
+                if self.in_text
+                    && crate::content_stream::instruction_number_array::<6>(instruction)
+                        .is_some_and(|values| values.into_iter().all(f64::is_finite)) =>
             {
-                self.current.clear()
+                self.current.clear();
             }
             b"Td" | b"TD"
-                if crate::content_stream::instruction_number_array::<2>(instruction)
-                    .is_some_and(|values| values.into_iter().all(f64::is_finite)) =>
+                if self.in_text
+                    && crate::content_stream::instruction_number_array::<2>(instruction)
+                        .is_some_and(|values| values.into_iter().all(f64::is_finite)) =>
             {
-                self.current.clear()
+                self.current.clear();
             }
-            b"T*" if count == 0 => self.current.clear(),
+            b"T*" if self.in_text && count == 0 => self.current.clear(),
             b"Tj" | b"TJ" | b"'" | b"\"" => self.show(instruction, selected),
             b"BT" | b"ET" | b"q" | b"Q" | b"Tm" | b"Td" | b"TD" | b"T*" => self.invalid = true,
             // Nonstandard nested painting inside a text object can observe
@@ -2078,6 +2165,7 @@ impl TextPositionTrace {
             }
             _ => false,
         };
+        self.invalid |= !self.in_text || !valid;
         if quote && valid {
             self.current.clear();
         }
@@ -2157,13 +2245,12 @@ fn physical_hidden_edits(input: &[u8], scan: PageScan) -> Result<Vec<ContentEdit
 }
 
 pub struct PhysicalHiddenTextScanner<'a> {
-    document: &'a EditDocument,
     scanner: PageScanner<'a>,
 }
 
 impl<'a> PhysicalHiddenTextScanner<'a> {
     pub fn new(
-        document: &'a EditDocument,
+        document: &EditDocument,
         page: CowObjectHandle,
         page_number: usize,
         shared_context: &'a HiddenTextSharedContext,
@@ -2179,14 +2266,11 @@ impl<'a> PhysicalHiddenTextScanner<'a> {
             &shared_context.ocg.on,
         );
         scanner.automatic_removal_allowed = page_allows_automatic_removal(document, page)?;
-        Ok(Self { document, scanner })
+        Ok(Self { scanner })
     }
 
-    pub fn instruction(
-        &mut self,
-        instruction: &hayro_syntax::content::Instruction<'_, '_>,
-    ) -> Result<()> {
-        self.scanner.instruction(self.document, instruction)
+    pub fn instruction(&mut self, instruction: &hayro_syntax::content::Instruction<'_, '_>) {
+        self.scanner.instruction(instruction);
     }
 
     pub fn finish(self, input: &[u8]) -> Result<Vec<ContentEdit>> {
@@ -2200,12 +2284,19 @@ fn page_allows_automatic_removal(document: &EditDocument, page: CowObjectHandle)
         .is_some_and(|value| value.dictionary_entry(b"Group").is_none()))
 }
 
+#[derive(Clone, Copy)]
+enum ScanPurpose {
+    Diagnostic,
+    Physical,
+}
+
 fn scan_page(
     document: &EditDocument,
     page: CowObjectHandle,
     page_number: usize,
     ocg: &OptionalContentState,
     content: std::sync::Arc<Vec<u8>>,
+    purpose: ScanPurpose,
 ) -> Result<ScannedPage> {
     let crop = page_crop(document, page)?;
     let resources = build_page_resources(document, page)?;
@@ -2218,7 +2309,10 @@ fn scan_page(
         &ocg.on,
     );
     scanner.automatic_removal_allowed = page_allows_automatic_removal(document, page)?;
-    let complete = !scanner.scan(document, &content)?;
+    let complete = !scanner.scan(&content)?;
+    if matches!(purpose, ScanPurpose::Diagnostic) {
+        scanner.verify_image_paints(document)?;
+    }
     Ok(ScannedPage {
         complete,
         content,
@@ -2593,6 +2687,14 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
             &ocgs,
         );
         scanner.text_events = events;
+        scanner.page_image_bounds = paints
+            .iter()
+            .filter_map(|paint| {
+                (matches!(paint.kind, PaintKind::Image)
+                    && paint.bounds.area() / scanner.crop.area() >= 0.45)
+                    .then_some(paint.bounds)
+            })
+            .collect();
         scanner.paints = paints;
         scanner
             .finish()
@@ -2634,7 +2736,8 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
         let shared_context = hidden_text_shared_context(&document)?;
         let mut shared = PhysicalHiddenTextScanner::new(&document, pages[0], 1, &shared_context)?;
         let incomplete = crate::content_stream::visit_instructions(content, |instruction| {
-            shared.instruction(instruction)
+            shared.instruction(instruction);
+            Ok(())
         })?;
         assert!(!incomplete);
         let edits = shared.finish(content)?;
@@ -2736,6 +2839,47 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
                 .windows(6)
                 .any(|window| window == b"secret")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn masked_page_image_still_protects_possible_ocr_layer() -> Result<()> {
+        let input = b"q 100 0 0 100 0 0 cm /Im Do Q BT /F 10 Tf 10 10 Td /Zero gs (one) Tj 1 0 0 1 10 30 Tm (two) Tj 1 0 0 1 10 50 Tm (three) Tj ET";
+        let mut document = hidden_text_fixture(input, b"/Mask [0 0]", &[127; 4], b"")?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 3);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.category == HiddenTextCategory::OcrOverlay)
+        );
+        let pages = document.page_handles()?;
+        assert_eq!(
+            prune_physically_hidden_text(&mut document, &pages, None)?
+                .stats
+                .removed,
+            0
+        );
+        assert_eq!(page_content(&document, pages[0])?.as_slice(), input);
+        Ok(())
+    }
+
+    #[test]
+    fn tj_adjustments_preserve_diagnostic_position_without_inflating_paint_bounds() -> Result<()> {
+        let input = b"BT /F 10 Tf 10 10 Td /Zero gs [-1000 (a) -2000] TJ [-1000] TJ (b) Tj ET";
+        let document = hidden_text_fixture(input, b"", &[127; 4], b"")?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 2);
+        let first = findings[0]
+            .bounds
+            .ok_or_else(|| crate::Error::Invalid("first text bounds missing".into()))?;
+        let second = findings[1]
+            .bounds
+            .ok_or_else(|| crate::Error::Invalid("second text bounds missing".into()))?;
+        assert!((first.x0 - 20.0).abs() < 1e-9);
+        assert!((first.x1 - 25.0).abs() < 1e-9);
+        assert!((second.x0 - 55.0).abs() < 1e-9);
+        assert!((second.x1 - 60.0).abs() < 1e-9);
         Ok(())
     }
 

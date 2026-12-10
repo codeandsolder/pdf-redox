@@ -1063,7 +1063,7 @@ impl RasterVectorScanner {
         let incomplete = crate::content_stream::visit_instructions(content, |instruction| {
             self.raster.instruction(instruction);
             self.vector.instruction(content, instruction);
-            hidden.instruction(instruction)?;
+            hidden.instruction(instruction);
             Ok(())
         })?;
         self.raster.finish_scan();
@@ -1424,7 +1424,7 @@ impl TargetScanContext<'_> {
                 PhysicalHiddenTextScanner::new(self.document, page, page_number, context)?;
             let incomplete = crate::content_stream::visit_instructions(content, |instruction| {
                 scanner.instruction(instruction);
-                hidden.instruction(instruction)?;
+                hidden.instruction(instruction);
                 Ok(())
             })?;
             scanner.finish_scan();
