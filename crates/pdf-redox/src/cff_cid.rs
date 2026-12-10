@@ -1,18 +1,18 @@
-//! Conservative CID-keyed CFF1 subsetting for embedded PDF `FontFile3` streams.
+//! CID-keyed CFF1 subsetting for embedded PDF `FontFile3` streams.
 //!
-//! This intentionally handles only the structurally simple shape seen in PDF
-//! producer subsets where `CharStrings` dominate storage: one font, one FD,
-//! custom charset, no global or local subroutines. Selected Type 2 `CharStrings`
-//! and private-dictionary bytes are copied verbatim; only CFF indexes and
-//! absolute offsets are rebuilt.
+//! Retain CID identity, glyph programs, FD assignments, and complete local and
+//! global subroutine indexes. Only addressing tables and relocated DICT
+//! offsets change, so Type 2 subroutine biases remain unchanged.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
 const OP_CHARSET: u16 = 15;
 const OP_ENCODING: u16 = 16;
 const OP_CHAR_STRINGS: u16 = 17;
 const OP_PRIVATE: u16 = 18;
 const OP_SUBRS: u16 = 19;
+const OP_CHARSTRING_TYPE: u16 = 0x0c06;
+const OP_SYNTHETIC_BASE: u16 = 0x0c14;
 const OP_ROS: u16 = 0x0c1e;
 const OP_FD_ARRAY: u16 = 0x0c24;
 const OP_FD_SELECT: u16 = 0x0c25;
@@ -154,6 +154,7 @@ fn parse_dict(bytes: &[u8]) -> Option<Vec<DictEntry<'_>>> {
     let mut cursor = 0usize;
     let mut entry_start = 0usize;
     let mut numbers = Vec::new();
+    let mut seen = BTreeSet::new();
 
     while cursor < bytes.len() {
         let byte = *bytes.get(cursor)?;
@@ -166,6 +167,9 @@ fn parse_dict(bytes: &[u8]) -> Option<Vec<DictEntry<'_>>> {
                 cursor = cursor.checked_add(1)?;
                 u16::from(byte)
             };
+            if !seen.insert(op) {
+                return None;
+            }
             entries.push(DictEntry {
                 op,
                 raw: bytes.get(entry_start..cursor)?,
@@ -212,15 +216,12 @@ fn find_entry<'a>(entries: &'a [DictEntry<'a>], op: u16) -> Option<&'a DictEntry
     matches.next().is_none().then_some(entry)
 }
 
-fn parse_charset(bytes: &[u8], offset: usize, glyph_count: usize) -> Option<Vec<u16>> {
+fn parse_charset(bytes: &[u8], offset: usize, glyph_count: usize) -> Option<(Vec<u16>, usize)> {
     if glyph_count == 0 || offset < 3 {
         return None;
     }
     let mut cids = Vec::with_capacity(glyph_count);
     cids.push(0);
-    if glyph_count == 1 {
-        return Some(cids);
-    }
     let format = *bytes.get(offset)?;
     let mut cursor = offset.checked_add(1)?;
     match format {
@@ -257,7 +258,9 @@ fn parse_charset(bytes: &[u8], offset: usize, glyph_count: usize) -> Option<Vec<
         }
         _ => return None,
     }
-    (cids.len() == glyph_count).then_some(cids)
+    (cids.len() == glyph_count
+        && cids.iter().copied().collect::<BTreeSet<_>>().len() == glyph_count)
+        .then_some((cids, cursor))
 }
 
 const fn encoded_offset_size(max_offset: usize) -> usize {
@@ -337,6 +340,12 @@ fn append_operator(output: &mut Vec<u8>, op: u16) -> Option<()> {
     Some(())
 }
 
+fn encode_offset(value: usize, output: &mut Vec<u8>) -> Option<()> {
+    output.push(29);
+    output.extend_from_slice(&i32::try_from(value).ok()?.to_be_bytes());
+    Some(())
+}
+
 fn rebuilt_top_dict(
     entries: &[DictEntry<'_>],
     charset: usize,
@@ -360,7 +369,7 @@ fn rebuilt_top_dict(
         (fd_array, OP_FD_ARRAY),
         (fd_select, OP_FD_SELECT),
     ] {
-        encode_dict_integer(value, &mut output)?;
+        encode_offset(value, &mut output)?;
         append_operator(&mut output, op)?;
     }
     Some(output)
@@ -378,7 +387,7 @@ fn rebuilt_fd_dict(
         }
     }
     encode_dict_integer(private_size, &mut output)?;
-    encode_dict_integer(private, &mut output)?;
+    encode_offset(private, &mut output)?;
     append_operator(&mut output, OP_PRIVATE)?;
     Some(output)
 }
@@ -392,21 +401,185 @@ fn build_charset(cids: &[u16]) -> Vec<u8> {
     output
 }
 
-fn build_fd_select(glyph_count: usize) -> Option<Vec<u8>> {
-    let mut output = Vec::with_capacity(glyph_count.checked_add(1)?);
-    output.push(0);
-    output.resize(glyph_count.checked_add(1)?, 0);
-    Some(output)
+fn parse_fd_select(
+    bytes: &[u8],
+    offset: usize,
+    glyph_count: usize,
+    fd_count: usize,
+) -> Option<(Vec<u8>, usize)> {
+    let mut cursor = offset.checked_add(1)?;
+    let selection = match *bytes.get(offset)? {
+        0 => {
+            let end = cursor.checked_add(glyph_count)?;
+            let result = bytes.get(cursor..end)?.to_vec();
+            cursor = end;
+            result
+        }
+        3 => {
+            let count = read_offset(bytes, &mut cursor, 2)?;
+            if count == 0 || count > glyph_count {
+                return None;
+            }
+            let mut result = Vec::with_capacity(glyph_count);
+            let mut first = read_offset(bytes, &mut cursor, 2)?;
+            if first != 0 {
+                return None;
+            }
+            for _ in 0..count {
+                let fd = *bytes.get(cursor)?;
+                cursor = cursor.checked_add(1)?;
+                let end = read_offset(bytes, &mut cursor, 2)?;
+                if end <= first || end > glyph_count {
+                    return None;
+                }
+                result.resize(end, fd);
+                first = end;
+            }
+            if first != glyph_count {
+                return None;
+            }
+            result
+        }
+        _ => return None,
+    };
+    selection
+        .iter()
+        .all(|&fd| usize::from(fd) < fd_count)
+        .then_some((selection, cursor))
 }
 
-/// Subset a structurally simple CID-keyed CFF1 program by CID.
-///
-/// The current conservative gate accepts one font, one FD, no global or local
-/// subroutines, and a custom charset. Selected `CharStrings` remain byte-for-byte
-/// unchanged. Returns the rewritten CFF and decoded bytes removed.
+fn build_fd_select(selection: &[u8]) -> Option<Vec<u8>> {
+    let ranges = 1 + selection
+        .windows(2)
+        .filter(|pair| pair[0] != pair[1])
+        .count();
+    if 5_usize.checked_add(ranges.checked_mul(3)?)? < selection.len().checked_add(1)? {
+        let mut output = vec![3];
+        output.extend_from_slice(&u16::try_from(ranges).ok()?.to_be_bytes());
+        for (index, &fd) in selection.iter().enumerate() {
+            if index == 0 || selection[index - 1] != fd {
+                output.extend_from_slice(&u16::try_from(index).ok()?.to_be_bytes());
+                output.push(fd);
+            }
+        }
+        output.extend_from_slice(&u16::try_from(selection.len()).ok()?.to_be_bytes());
+        Some(output)
+    } else {
+        let mut output = vec![0];
+        output.extend_from_slice(selection);
+        Some(output)
+    }
+}
+
+struct FontDict<'a> {
+    entries: Vec<DictEntry<'a>>,
+    private: Vec<u8>,
+    subrs: &'a [u8],
+}
+
+impl FontDict<'_> {
+    fn encoded(&self, offset: usize) -> Option<Vec<u8>> {
+        rebuilt_fd_dict(&self.entries, self.private.len(), offset)
+    }
+    fn len(&self) -> Option<usize> {
+        self.private.len().checked_add(self.subrs.len())
+    }
+}
+
+/// All known absolute-offset entries must be relocated or rejected. Unknown
+/// CFF1 DICT operators are rejected rather than copying potentially stale
+/// addressing information into a new layout.
+fn top_dict_operator(op: u16) -> bool {
+    matches!(op, 0..=5 | 13..=18 | 0x0c00..=0x0c08 | 0x0c14..=0x0c17 | 0x0c1e..=0x0c26)
+}
+
+fn parse_font_dict<'a>(
+    bytes: &'a [u8],
+    data: &'a [u8],
+    regions: &mut Vec<Range<usize>>,
+) -> Option<FontDict<'a>> {
+    let entries = parse_dict(data)?;
+    if entries.iter().any(|entry| {
+        !top_dict_operator(entry.op)
+            || matches!(
+                entry.op,
+                OP_CHARSET
+                    | OP_ENCODING
+                    | OP_CHAR_STRINGS
+                    | OP_FD_ARRAY
+                    | OP_FD_SELECT
+                    | OP_SYNTHETIC_BASE
+            )
+    }) {
+        return None;
+    }
+    if find_entry(&entries, OP_CHARSTRING_TYPE).is_some_and(|entry| one_integer(entry) != Some(2)) {
+        return None;
+    }
+    let (size, offset) = two_integers(find_entry(&entries, OP_PRIVATE)?)?;
+    let end = offset.checked_add(size)?;
+    let original = bytes.get(offset..end)?;
+    regions.push(offset..end);
+    let private_entries = parse_dict(original)?;
+    if private_entries.iter().any(|entry| {
+        !matches!(
+            entry.op, 6..=11 | 19..=21 | 0x0c09..=0x0c0e | 0x0c11..=0x0c13
+        )
+    }) {
+        return None;
+    }
+    let mut private = original.to_vec();
+    let mut subrs = &[][..];
+    if let Some(entry) = find_entry(&private_entries, OP_SUBRS) {
+        let relative = one_integer(entry)?;
+        if relative < size {
+            return None;
+        }
+        let start = offset.checked_add(relative)?;
+        let index = parse_index(bytes, start)?;
+        subrs = bytes.get(start..index.end)?;
+        regions.push(start..index.end);
+        // Keep all subroutines, but place the INDEX immediately after the
+        // rebuilt private DICT. Its count and bias remain exactly the same.
+        private.clear();
+        for entry in &private_entries {
+            if entry.op != OP_SUBRS {
+                private.extend_from_slice(entry.raw);
+            }
+        }
+        let relative = private.len().checked_add(6)?;
+        encode_offset(relative, &mut private)?;
+        append_operator(&mut private, OP_SUBRS)?;
+    }
+    Some(FontDict {
+        entries,
+        private,
+        subrs,
+    })
+}
+
+fn disjoint_regions(mut regions: Vec<Range<usize>>) -> bool {
+    // Exact aliases are valid for shared private DICTs or subroutine INDEXes.
+    regions.retain(|range| !range.is_empty());
+    regions.sort_unstable_by_key(|range| (range.start, range.end));
+    regions.dedup();
+    regions.windows(2).all(|pair| pair[0].end <= pair[1].start)
+}
+
+fn build_fd_array(dicts: &[FontDict<'_>], mut private_offset: usize) -> Option<Vec<u8>> {
+    let mut items = Vec::with_capacity(dicts.len());
+    for dict in dicts {
+        items.push(dict.encoded(private_offset)?);
+        private_offset = private_offset.checked_add(dict.len()?)?;
+    }
+    build_index(&items.iter().map(Vec::as_slice).collect::<Vec<_>>())
+}
+
+/// Subset a CID-keyed CFF1 font, preserving every retained CID's FD and
+/// original charstring as well as the entire local/global subroutine pools.
 #[expect(
     clippy::too_many_lines,
-    reason = "CFF parsing, conservative shape validation, offset fixed-point layout, and rebuilding are one fail-closed transaction"
+    reason = "CFF parsing and relocation validate a single complete font transaction"
 )]
 pub fn subset_cid_font(bytes: &[u8], requested_cids: &BTreeSet<u16>) -> Option<(Vec<u8>, usize)> {
     if requested_cids.is_empty() || bytes.first().copied()? != 1 {
@@ -417,159 +590,297 @@ pub fn subset_cid_font(bytes: &[u8], requested_cids: &BTreeSet<u16>) -> Option<(
     if header_size < 4 || header_size > bytes.len() || !(1..=4).contains(&header_off_size) {
         return None;
     }
-
-    let name_start = header_size;
-    let name_index = parse_index(bytes, name_start)?;
-    if name_index.items.len() != 1 {
+    let name_index = parse_index(bytes, header_size)?;
+    let top_index = parse_index(bytes, name_index.end)?;
+    if name_index.items.len() != 1 || top_index.items.len() != 1 {
         return None;
     }
-    let top_start = name_index.end;
-    let top_index = parse_index(bytes, top_start)?;
-    if top_index.items.len() != 1 {
-        return None;
-    }
-    let string_start = top_index.end;
-    let string_index = parse_index(bytes, string_start)?;
-    let global_start = string_index.end;
-    let global_subrs = parse_index(bytes, global_start)?;
-    if !global_subrs.items.is_empty() {
-        return None;
-    }
-
+    let string_index = parse_index(bytes, top_index.end)?;
+    let global_subrs = parse_index(bytes, string_index.end)?;
     let top_entries = parse_dict(top_index.items[0])?;
-    if find_entry(&top_entries, OP_ROS).is_none()
-        || find_entry(&top_entries, OP_ENCODING).is_some()
-        || find_entry(&top_entries, OP_PRIVATE).is_some()
+    if find_entry(&top_entries, OP_CHARSTRING_TYPE)
+        .is_some_and(|entry| one_integer(entry) != Some(2))
+        || find_entry(&top_entries, OP_ROS)?.numbers.len() != 3
+        || top_entries.iter().any(|entry| {
+            !top_dict_operator(entry.op)
+                || matches!(entry.op, OP_ENCODING | OP_PRIVATE | OP_SYNTHETIC_BASE)
+        })
     {
         return None;
     }
     let charset_offset = one_integer(find_entry(&top_entries, OP_CHARSET)?)?;
     let char_strings_offset = one_integer(find_entry(&top_entries, OP_CHAR_STRINGS)?)?;
     let fd_array_offset = one_integer(find_entry(&top_entries, OP_FD_ARRAY)?)?;
-    let _fd_select_offset = one_integer(find_entry(&top_entries, OP_FD_SELECT)?)?;
-
+    let fd_select_offset = one_integer(find_entry(&top_entries, OP_FD_SELECT)?)?;
     let char_strings = parse_index(bytes, char_strings_offset)?;
-    if char_strings.items.is_empty() {
+    let glyph_count = char_strings.items.len();
+    let (charset, charset_end) = parse_charset(bytes, charset_offset, glyph_count)?;
+    let present: BTreeSet<_> = charset.iter().copied().collect();
+    if !requested_cids.is_subset(&present) {
         return None;
     }
-    let charset = parse_charset(bytes, charset_offset, char_strings.items.len())?;
-    if !requested_cids.iter().all(|cid| charset.contains(cid)) {
-        return None;
-    }
-
     let fd_array = parse_index(bytes, fd_array_offset)?;
-    if fd_array.items.len() != 1 {
+    let fd_count = fd_array.items.len();
+    if fd_count == 0 || fd_count > 256 {
         return None;
     }
-    let fd_entries = parse_dict(fd_array.items[0])?;
-    let (private_size, private_offset) = two_integers(find_entry(&fd_entries, OP_PRIVATE)?)?;
-    let private_end = private_offset.checked_add(private_size)?;
-    let private_bytes = bytes.get(private_offset..private_end)?;
-    let private_entries = parse_dict(private_bytes)?;
-    if private_entries.iter().any(|entry| entry.op == OP_SUBRS) {
+    let (selection, fd_select_end) =
+        parse_fd_select(bytes, fd_select_offset, glyph_count, fd_count)?;
+    let mut regions = vec![
+        0..global_subrs.end,
+        charset_offset..charset_end,
+        char_strings_offset..char_strings.end,
+        fd_array_offset..fd_array.end,
+        fd_select_offset..fd_select_end,
+    ];
+    let mut dicts = Vec::with_capacity(fd_count);
+    let mut private_total = 0_usize;
+    for data in fd_array.items {
+        let dict = parse_font_dict(bytes, data, &mut regions)?;
+        private_total = private_total.checked_add(dict.len()?)?;
+        if private_total >= bytes.len() {
+            return None;
+        }
+        dicts.push(dict);
+    }
+    if !disjoint_regions(regions) {
         return None;
     }
 
     let mut kept_cids = Vec::new();
     let mut kept_charstrings = Vec::new();
-    for (gid, (&cid, charstring)) in charset.iter().zip(&char_strings.items).enumerate() {
+    let mut kept_fds = Vec::new();
+    for (gid, ((&cid, charstring), &fd)) in charset
+        .iter()
+        .zip(&char_strings.items)
+        .zip(&selection)
+        .enumerate()
+    {
         if gid == 0 || requested_cids.contains(&cid) {
             kept_cids.push(cid);
             kept_charstrings.push(*charstring);
+            kept_fds.push(fd);
         }
     }
-    if kept_charstrings.len() == char_strings.items.len() || kept_charstrings.is_empty() {
+    if kept_charstrings.len() == glyph_count {
         return None;
     }
-
     let charset_bytes = build_charset(&kept_cids);
-    let fd_select_bytes = build_fd_select(kept_charstrings.len())?;
+    let fd_select_bytes = build_fd_select(&kept_fds)?;
     let char_strings_bytes = build_index(&kept_charstrings)?;
 
-    let header = bytes.get(..header_size)?;
-    let name_bytes = bytes.get(name_start..name_index.end)?;
-    let string_bytes = bytes.get(string_start..string_index.end)?;
-    let global_bytes = bytes.get(global_start..global_subrs.end)?;
-
-    let mut top_bytes = build_index(&[rebuilt_top_dict(&top_entries, 0, 0, 0, 0)?.as_slice()])?;
-    let mut fd_bytes = build_index(&[rebuilt_fd_dict(&fd_entries, private_size, 0)?.as_slice()])?;
-
-    for _ in 0..8 {
-        let prefix = header
-            .len()
-            .checked_add(name_bytes.len())?
-            .checked_add(top_bytes.len())?
-            .checked_add(string_bytes.len())?
-            .checked_add(global_bytes.len())?;
-        let new_charset_offset = prefix;
-        let new_fd_select_offset = new_charset_offset.checked_add(charset_bytes.len())?;
-        let new_char_strings_offset = new_fd_select_offset.checked_add(fd_select_bytes.len())?;
-        let new_fd_array_offset = new_char_strings_offset.checked_add(char_strings_bytes.len())?;
-        let new_private_offset = new_fd_array_offset.checked_add(fd_bytes.len())?;
-
-        let next_top_dict = rebuilt_top_dict(
-            &top_entries,
-            new_charset_offset,
-            new_char_strings_offset,
-            new_fd_array_offset,
-            new_fd_select_offset,
-        )?;
-        let next_top = build_index(&[next_top_dict.as_slice()])?;
-        let next_fd_dict = rebuilt_fd_dict(&fd_entries, private_size, new_private_offset)?;
-        let next_fd = build_index(&[next_fd_dict.as_slice()])?;
-
-        let stable = next_top == top_bytes && next_fd == fd_bytes;
-        top_bytes = next_top;
-        fd_bytes = next_fd;
-        if stable {
-            break;
-        }
-    }
-
-    let prefix = header
-        .len()
-        .checked_add(name_bytes.len())?
-        .checked_add(top_bytes.len())?
-        .checked_add(string_bytes.len())?
-        .checked_add(global_bytes.len())?;
-    let expected_charset = prefix;
-    let expected_fd_select = expected_charset.checked_add(charset_bytes.len())?;
-    let expected_char_strings = expected_fd_select.checked_add(fd_select_bytes.len())?;
-    let expected_fd_array = expected_char_strings.checked_add(char_strings_bytes.len())?;
-    let expected_private = expected_fd_array.checked_add(fd_bytes.len())?;
-    let check_top = rebuilt_top_dict(
-        &top_entries,
-        expected_charset,
-        expected_char_strings,
-        expected_fd_array,
-        expected_fd_select,
-    )?;
-    let check_fd = rebuilt_fd_dict(&fd_entries, private_size, expected_private)?;
-    if build_index(&[check_top.as_slice()])? != top_bytes
-        || build_index(&[check_fd.as_slice()])? != fd_bytes
-    {
+    // All relocated offsets use the same fixed-width DICT encoding; sizing
+    // placeholder INDEXes yields exact final offsets in one pass.
+    let top_placeholder = build_index(&[rebuilt_top_dict(&top_entries, 0, 0, 0, 0)?.as_slice()])?;
+    let fd_placeholder = build_fd_array(&dicts, 0)?;
+    let prefix = name_index
+        .end
+        .checked_add(top_placeholder.len())?
+        .checked_add(global_subrs.end.checked_sub(top_index.end)?)?;
+    let charset_at = prefix;
+    let fd_select_at = charset_at.checked_add(charset_bytes.len())?;
+    let char_strings_at = fd_select_at.checked_add(fd_select_bytes.len())?;
+    let fd_array_at = char_strings_at.checked_add(char_strings_bytes.len())?;
+    let private_at = fd_array_at.checked_add(fd_placeholder.len())?;
+    let output_len = private_at.checked_add(private_total)?;
+    let removed = bytes.len().checked_sub(output_len)?;
+    if removed == 0 {
         return None;
     }
-
-    let mut output = Vec::with_capacity(expected_private.checked_add(private_bytes.len())?);
-    output.extend_from_slice(header);
-    output.extend_from_slice(name_bytes);
-    output.extend_from_slice(&top_bytes);
-    output.extend_from_slice(string_bytes);
-    output.extend_from_slice(global_bytes);
+    let top = build_index(&[rebuilt_top_dict(
+        &top_entries,
+        charset_at,
+        char_strings_at,
+        fd_array_at,
+        fd_select_at,
+    )?
+    .as_slice()])?;
+    let fd = build_fd_array(&dicts, private_at)?;
+    if top.len() != top_placeholder.len() || fd.len() != fd_placeholder.len() {
+        return None;
+    }
+    let mut output = Vec::with_capacity(output_len);
+    output.extend_from_slice(bytes.get(..name_index.end)?);
+    output.extend_from_slice(&top);
+    output.extend_from_slice(bytes.get(top_index.end..global_subrs.end)?);
     output.extend_from_slice(&charset_bytes);
     output.extend_from_slice(&fd_select_bytes);
     output.extend_from_slice(&char_strings_bytes);
-    output.extend_from_slice(&fd_bytes);
-    output.extend_from_slice(private_bytes);
-
-    let removed = bytes.len().checked_sub(output.len())?;
-    (removed > 0).then_some((output, removed))
+    output.extend_from_slice(&fd);
+    for dict in dicts {
+        output.extend_from_slice(&dict.private);
+        output.extend_from_slice(dict.subrs);
+    }
+    (output.len() == output_len).then_some((output, removed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn cid_fixture(format: u8) -> Option<(Vec<u8>, usize, usize)> {
+        let header = [1, 0, 4, 4];
+        let name = build_index(&[b"CIDFixture"])?;
+        let strings = build_index(&[b"Adobe", b"Identity"])?;
+        // Global subroutine draws a vertical segment. The local subroutine
+        // in each FD draws a different horizontal segment.
+        let globals = build_index(&[&[139, 189, 5, 11]])?;
+        let mut cids = vec![0, 42, 99];
+        cids.extend(100..200);
+        let mut selection = vec![1; cids.len()];
+        selection[..2].fill(0);
+        let fd_select = if format == 0 {
+            [vec![0], selection].concat()
+        } else {
+            build_fd_select(&selection)?
+        };
+        let charset = build_charset(&cids);
+        // rmoveto, callsubr(-107), callgsubr(-107), endchar
+        let glyph = [139, 139, 21, 32, 10, 32, 29, 14];
+        let mut chars: Vec<&[u8]> = vec![&glyph; cids.len()];
+        chars[0] = &[14];
+        let charstrings = build_index(&chars)?;
+
+        let mut ros = Vec::new();
+        for operand in [391, 392, 0] {
+            encode_dict_integer(operand, &mut ros)?;
+        }
+        append_operator(&mut ros, OP_ROS)?;
+        let top_entries = parse_dict(&ros)?;
+        let mut private_blobs = Vec::new();
+        let mut private_sizes = Vec::new();
+        for (width, dx) in [(500, 189), (600, 239)] {
+            let mut private = Vec::new();
+            encode_dict_integer(width, &mut private)?;
+            private.push(20); // defaultWidthX
+            // Leave a gap before Subrs in the source to exercise relocation
+            // of a relative offset, not just copying adjacent data.
+            let relative = private.len() + 6 + 7;
+            encode_offset(relative, &mut private)?;
+            append_operator(&mut private, OP_SUBRS)?;
+            private_sizes.push(private.len());
+            private.resize(relative, 0);
+            private.extend(build_index(&[&[dx, 139, 5, 11]])?);
+            private_blobs.push(private);
+        }
+        let top_size =
+            build_index(&[rebuilt_top_dict(&top_entries, 0, 0, 0, 0)?.as_slice()])?.len();
+        let fd_placeholder: Vec<_> = private_sizes
+            .iter()
+            .map(|&size| rebuilt_fd_dict(&[], size, 0))
+            .collect::<Option<_>>()?;
+        let fd_size =
+            build_index(&fd_placeholder.iter().map(Vec::as_slice).collect::<Vec<_>>())?.len();
+        let charset_at = header.len() + name.len() + top_size + strings.len() + globals.len();
+        let selection_at = charset_at + charset.len();
+        let chars_at = selection_at + fd_select.len();
+        let array_at = chars_at + charstrings.len();
+        let mut private_at = array_at + fd_size;
+        let mut fds = Vec::new();
+        for (&size, blob) in private_sizes.iter().zip(&private_blobs) {
+            fds.push(rebuilt_fd_dict(&[], size, private_at)?);
+            private_at += blob.len();
+        }
+        let top = build_index(&[rebuilt_top_dict(
+            &top_entries,
+            charset_at,
+            chars_at,
+            array_at,
+            selection_at,
+        )?
+        .as_slice()])?;
+        let fd_array = build_index(&fds.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+        let mut output = Vec::new();
+        for part in [
+            &header[..],
+            &name,
+            &top,
+            &strings,
+            &globals,
+            &charset,
+            &fd_select,
+            &charstrings,
+            &fd_array,
+        ] {
+            output.extend_from_slice(part);
+        }
+        for blob in private_blobs {
+            output.extend(blob);
+        }
+        Some((output, charset_at, selection_at))
+    }
+
+    #[test]
+    fn subset_preserves_cid_outlines_and_widths_across_font_dicts_and_subroutines() -> TestResult {
+        use write_fonts::{
+            read::ps::{cff::CffFontRef, string::Sid},
+            types::GlyphId,
+        };
+        for format in [0, 3] {
+            let (source, _, _) = cid_fixture(format).ok_or("CFF fixture")?;
+            let (output, removed) =
+                subset_cid_font(&source, &BTreeSet::from([42, 99])).ok_or("CFF subset")?;
+            assert_eq!(removed, source.len() - output.len());
+            let before = CffFontRef::new(&source, 0, None)?;
+            let after = CffFontRef::new(&output, 0, None)?;
+            assert_eq!(after.num_glyphs(), 3);
+            assert_eq!(after.num_subfonts(), 2);
+            assert_eq!(after.global_subrs().get(0), before.global_subrs().get(0));
+            let original_charset = before.charset().ok_or("source charset")?;
+            let reduced_charset = after.charset().ok_or("output charset")?;
+            assert!(reduced_charset.glyph_id(Sid::new(100)).is_none());
+            let mut extents = Vec::new();
+            for (index, cid) in [0, 42, 99].into_iter().enumerate() {
+                let old = original_charset
+                    .glyph_id(Sid::new(cid))
+                    .ok_or("source glyph")?;
+                let new = reduced_charset
+                    .glyph_id(Sid::new(cid))
+                    .ok_or("output glyph")?;
+                assert_eq!(new, GlyphId::new(u32::try_from(index)?));
+                let fd = before.subfont_index(old).ok_or("source FD")?;
+                assert_eq!(after.subfont_index(new), Some(fd));
+                let old_fd = before.subfont(fd, &[])?;
+                let new_fd = after.subfont(fd, &[])?;
+                assert_eq!(
+                    before.evaluate_width(&old_fd, old, &[])?,
+                    after.evaluate_width(&new_fd, new, &[])?
+                );
+                let old_bounds = before.evaluate_extents(&old_fd, old, &[])?;
+                let new_bounds = after.evaluate_extents(&new_fd, new, &[])?;
+                assert_eq!(old_bounds, new_bounds);
+                extents.push(new_bounds);
+                assert_eq!(
+                    before.charstrings().get(usize::try_from(old.to_u32())?),
+                    after.charstrings().get(index)
+                );
+            }
+            assert!(extents[1].is_some());
+            assert!(extents[2].is_some());
+            assert_ne!(extents[1], extents[2]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_cid_mappings_are_not_rewritten() -> TestResult {
+        let (source, charset, selection) = cid_fixture(0).ok_or("CFF fixture")?;
+        let requested = BTreeSet::from([42, 99]);
+        assert!(subset_cid_font(&source, &requested).is_some());
+        let mut bad = source.clone();
+        bad[selection + 2] = 2; // nonexistent FD
+        assert!(subset_cid_font(&bad, &requested).is_none());
+        let mut bad = source;
+        bad[charset + 3..charset + 5].copy_from_slice(&42_u16.to_be_bytes());
+        assert!(subset_cid_font(&bad, &requested).is_none());
+        let (mut source, _, selection) = cid_fixture(3).ok_or("CFF fixture")?;
+        assert_eq!(source[selection], 3);
+        source[selection + 4] = 1; // first range does not start at GID 0
+        assert!(subset_cid_font(&source, &requested).is_none());
+        Ok(())
+    }
 
     #[test]
     fn cff_index_round_trip_shape() {
