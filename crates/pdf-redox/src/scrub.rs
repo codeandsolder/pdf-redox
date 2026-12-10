@@ -119,13 +119,6 @@ impl DirectObjectVisitor for PrivacyRemovalVisitor<'_> {
                     }
                 }
             }
-            if self.cfg.remove_form_values && dictionary.raw_value(b"FT").is_some() {
-                for key in FORM_VALUE_KEYS {
-                    if dictionary.raw_value(key).is_some() {
-                        keys.push((key, "form-value"));
-                    }
-                }
-            }
         }
         if !keys.is_empty() {
             self.removals.insert(
@@ -210,11 +203,8 @@ pub fn scrub_edit_document_cos_privacy(
     if cfg.level == PrivacyLevel::BestEffort && cfg.remove_attachments {
         scrub_catalog_attachments(document, &mut stats)?;
     }
-    if cfg.level == PrivacyLevel::BestEffort
-        && cfg.remove_signatures
-        && strip_signature_values(document)?
-    {
-        stats.bump("signature-values");
+    if cfg.level == PrivacyLevel::BestEffort && (cfg.remove_signatures || cfg.remove_form_values) {
+        scrub_form_values(document, cfg, &mut stats)?;
     }
     if cfg.strip_jpeg_metadata {
         scrub_jpeg_metadata(
@@ -333,148 +323,164 @@ fn scrub_catalog_attachments(document: &mut EditDocument, stats: &mut ScrubStats
     Ok(())
 }
 
-fn signature_field_type(
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FormScope {
+    AcroForm,
+    Fields { signature: bool },
+    Field { signature: bool },
+}
+
+struct FormNode<'a> {
+    target: DirectObjectTarget,
+    value: CurrentValue<'a>,
+    scope: FormScope,
+}
+
+impl<'a> FormNode<'a> {
+    fn property(&self, key: &[u8], scope: FormScope) -> Option<Self> {
+        let value = self.value.dictionary_entry(key)?;
+        let mut target = self.target.clone();
+        target.path.push(DirectPathStep::DictKey(key.to_vec()));
+        Some(Self {
+            target,
+            value,
+            scope,
+        })
+    }
+}
+
+/// Plan field edits against the actual AcroForm hierarchy. Direct field
+/// dictionaries and indirect field arrays use the same path representation.
+/// An inherited /FT applies until overridden by a descendant; track that
+/// finite context on indirect edges so cycles and aliased fields terminate.
+fn form_value_targets(
     document: &EditDocument,
-    dictionary: &OwnedDictionary,
-    inherited: Option<Vec<u8>>,
-) -> Result<Option<Vec<u8>>> {
-    let Some(value) = dictionary.get(b"FT".as_slice()) else {
-        return Ok(inherited);
+    cfg: &PrivacyConfig,
+) -> Result<BTreeMap<DirectObjectTarget, bool>> {
+    let root = CowObjectHandle::Existing(document.source().catalog_id());
+    let Some(catalog) = document.current_value(root)? else {
+        return Ok(BTreeMap::new());
     };
-    Ok(match document.resolve_owned_value(value)? {
-        Some(OwnedObject::Name(name)) => Some(name),
-        _ => inherited,
-    })
-}
-
-fn pure_widget_field(document: &EditDocument, dictionary: &OwnedDictionary) -> Result<bool> {
-    let is_widget = match dictionary.get(b"Subtype".as_slice()) {
-        Some(value) => {
-            matches!(document.resolve_owned_value(value)?, Some(OwnedObject::Name(name)) if name == b"Widget")
+    let Some(acroform) = catalog.dictionary_entry(b"AcroForm") else {
+        return Ok(BTreeMap::new());
+    };
+    let mut pending = vec![FormNode {
+        target: DirectObjectTarget {
+            root,
+            path: vec![DirectPathStep::DictKey(b"AcroForm".to_vec())],
+        },
+        value: acroform,
+        scope: FormScope::AcroForm,
+    }];
+    let mut seen = BTreeSet::new();
+    let mut targets = BTreeMap::new();
+    while let Some(node) = pending.pop() {
+        if let Some(handle) = node.value.reference() {
+            if seen.insert((handle, node.scope))
+                && let Some(value) = document.current_value(handle)?
+            {
+                pending.push(FormNode {
+                    target: DirectObjectTarget {
+                        root: handle,
+                        path: Vec::new(),
+                    },
+                    value,
+                    scope: node.scope,
+                });
+            }
+            continue;
         }
-        None => false,
-    };
-    let has_field_entries = [
-        b"T".as_slice(),
-        b"FT",
-        b"Kids",
-        b"V",
-        b"DV",
-        b"Ff",
-        b"TU",
-        b"TM",
-    ]
-    .into_iter()
-    .any(|key| dictionary.contains_key(key));
-    Ok(is_widget && !has_field_entries)
+        match node.scope {
+            FormScope::AcroForm if node.value.is_dictionary() => {
+                pending.extend(node.property(b"Fields", FormScope::Fields { signature: false }));
+            }
+            FormScope::Fields { signature } => {
+                if let Some(items) = node.value.array_items() {
+                    for (index, value) in items.enumerate() {
+                        let mut target = node.target.clone();
+                        target.path.push(DirectPathStep::ArrayIndex(index));
+                        pending.push(FormNode {
+                            target,
+                            value,
+                            scope: FormScope::Field { signature },
+                        });
+                    }
+                }
+            }
+            FormScope::Field { signature } if node.value.is_dictionary() => {
+                let signature = node
+                    .value
+                    .resolved_entry(document, b"FT")?
+                    .as_ref()
+                    .and_then(CurrentValue::name)
+                    .map_or(signature, |name| name == b"Sig");
+                let has_value = if cfg.remove_form_values {
+                    FORM_VALUE_KEYS
+                        .iter()
+                        .any(|key| node.value.dictionary_entry(key).is_some())
+                } else {
+                    signature && node.value.dictionary_entry(b"V").is_some()
+                };
+                if has_value {
+                    targets
+                        .entry(node.target.clone())
+                        .and_modify(|previous| *previous |= signature)
+                        .or_insert(signature);
+                }
+                pending.extend(node.property(b"Kids", FormScope::Fields { signature }));
+            }
+            _ => {}
+        }
+    }
+    Ok(targets)
 }
 
-fn strip_signature_field(
+fn scrub_form_values(
     document: &mut EditDocument,
-    handle: CowObjectHandle,
-    inherited_type: Option<Vec<u8>>,
-    depth: usize,
-    seen: &mut BTreeSet<CowObjectHandle>,
-    changed: &mut bool,
+    cfg: &PrivacyConfig,
+    stats: &mut ScrubStats,
 ) -> Result<()> {
-    if depth > 100 || !seen.insert(handle) {
-        return Ok(());
-    }
-    let Some(snapshot) = document.current_owned_object(handle)? else {
-        return Ok(());
-    };
-    let Some(dictionary) = snapshot.as_dictionary() else {
-        return Ok(());
-    };
-    let field_type = signature_field_type(document, dictionary, inherited_type)?;
-    let kids = dictionary.get(b"Kids".as_slice()).cloned();
-    let remove_value =
-        field_type.as_deref() == Some(b"Sig") && dictionary.contains_key(b"V".as_slice());
-    if remove_value {
-        match handle {
-            CowObjectHandle::Existing(id) => {
-                if let Some(dictionary) = document.edit_object(id)?.as_dictionary_mut()
-                    && dictionary.remove(b"V".as_slice()).is_some()
-                {
-                    *changed = true;
-                }
-            }
-            CowObjectHandle::New(id) => {
-                if let Ok(object) = document.edit_added_object(id)
-                    && let Some(dictionary) = object.as_dictionary_mut()
-                    && dictionary.remove(b"V".as_slice()).is_some()
-                {
-                    *changed = true;
-                }
+    for (target, signature) in form_value_targets(document, cfg)? {
+        let Some(dictionary) = target.dictionary_mut(document)? else {
+            continue;
+        };
+        for key in FORM_VALUE_KEYS {
+            let label = if key == b"V" && signature && cfg.remove_signatures {
+                "signature-values"
+            } else if cfg.remove_form_values {
+                "form-value"
+            } else {
+                continue;
+            };
+            if dictionary.remove(key).is_some() {
+                stats.bump(label);
             }
         }
     }
-    if depth == 100 {
-        return Ok(());
-    }
-    let Some(kids) = kids else {
-        return Ok(());
-    };
-    let Some(OwnedObject::Array(values)) = document.resolve_owned_value(&kids)? else {
-        return Ok(());
-    };
-    for kid in values {
-        let OwnedObject::Reference(kid_handle) = kid else {
-            continue;
+    if cfg.remove_signatures {
+        // Document permissions and the document security store contain
+        // signature dictionaries and validation data independently of fields.
+        let catalog = document.source().catalog_id();
+        let properties = [
+            (b"Perms".as_slice(), "signature-permissions"),
+            (b"DSS".as_slice(), "signature-validation-data"),
+        ];
+        let Some(value) = document.current_value(CowObjectHandle::Existing(catalog))? else {
+            return Ok(());
         };
-        let Some(kid_object) = document.current_owned_object(kid_handle)? else {
-            continue;
-        };
-        let Some(kid_dictionary) = kid_object.as_dictionary() else {
-            continue;
-        };
-        if pure_widget_field(document, kid_dictionary)? {
-            continue;
+        if properties
+            .iter()
+            .any(|(key, _)| value.dictionary_entry(key).is_some())
+            && let Some(dictionary) = document.edit_object(catalog)?.as_dictionary_mut()
+        {
+            for (key, label) in properties {
+                if dictionary.remove(key).is_some() {
+                    stats.bump(label);
+                }
+            }
         }
-        strip_signature_field(
-            document,
-            kid_handle,
-            field_type.clone(),
-            depth + 1,
-            seen,
-            changed,
-        )?;
     }
     Ok(())
-}
-
-fn strip_signature_values(document: &mut EditDocument) -> Result<bool> {
-    let catalog_handle = CowObjectHandle::Existing(document.source().catalog_id());
-    let Some(catalog_object) = document.current_owned_object(catalog_handle)? else {
-        return Ok(false);
-    };
-    let Some(catalog) = catalog_object.as_dictionary() else {
-        return Ok(false);
-    };
-    let Some(acroform) = catalog.get(b"AcroForm".as_slice()) else {
-        return Ok(false);
-    };
-    let Some(acroform_object) = document.resolve_owned_value(acroform)? else {
-        return Ok(false);
-    };
-    let Some(acroform_dictionary) = acroform_object.as_dictionary() else {
-        return Ok(false);
-    };
-    let Some(fields) = acroform_dictionary.get(b"Fields".as_slice()) else {
-        return Ok(false);
-    };
-    let Some(OwnedObject::Array(fields)) = document.resolve_owned_value(fields)? else {
-        return Ok(false);
-    };
-    let mut seen = BTreeSet::new();
-    let mut changed = false;
-    for field in fields {
-        let OwnedObject::Reference(handle) = field else {
-            continue;
-        };
-        strip_signature_field(document, handle, None, 0, &mut seen, &mut changed)?;
-    }
-    Ok(changed)
 }
 
 fn scrub_jpeg_metadata(
@@ -749,6 +755,124 @@ mod tests {
                 .as_dictionary()
                 .is_some_and(|dictionary| dictionary.contains_key(b"OpenAction".as_slice()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn form_scrub_follows_inheritance_and_direct_fields_beyond_old_depth_limit() -> Result<()> {
+        struct FieldProbe {
+            values: BTreeMap<Vec<u8>, [bool; 3]>,
+            signature_dictionaries: usize,
+        }
+        impl DirectObjectVisitor for FieldProbe {
+            fn visit_dictionary(
+                &mut self,
+                document: &EditDocument,
+                _: CowObjectHandle,
+                _: &[DirectPathStep],
+                dictionary: DirectDictionaryView<'_, '_>,
+            ) -> Result<DirectWalkControl> {
+                if let Some(name) = dictionary.raw_value(b"T")
+                    && let Some(name) = name.string()
+                {
+                    self.values.insert(
+                        name.to_vec(),
+                        FORM_VALUE_KEYS.map(|key| dictionary.raw_value(key).is_some()),
+                    );
+                }
+                if dictionary.resolved_name_is(document, b"Type", b"Sig")? {
+                    self.signature_dictionaries += 1;
+                }
+                Ok(DirectWalkControl::Descend)
+            }
+        }
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields 4 0 R >> /Perms << /DocMDP 145 0 R >> /DSS << /Certs [146 0 R] >> /Extra << /T (unrelated) /FT /Tx /V (keep) >> >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        )?;
+        pdf.object(4, b"[10 0 R << /FT /Tx /Kids [<< /T (text) /V (text) /DV (default) /RV (rich) >>] >> << /FT /Sig /T (direct signature) /V 144 0 R >>]")?;
+        pdf.object(10, b"<< /FT /Sig /Kids [11 0 R] >>")?;
+        for id in 11..140 {
+            pdf.object(id, format!("<< /Kids [{} 0 R] >>", id + 1).as_bytes())?;
+        }
+        pdf.object(140, b"<< /Kids 141 0 R >>")?;
+        pdf.object(
+            141,
+            b"[10 0 R << /T (deep signature) /V 144 0 R >> << /FT /Tx /T (override) /V (value) >>]",
+        )?;
+        pdf.object(144, b"<< /Type /Sig /Contents (signature contents) >>")?;
+        pdf.object(145, b"<< /Type /Sig /Contents (certification signature) >>")?;
+        pdf.stream(146, b"", b"certificate")?;
+        let input = pdf.finish(1)?;
+        for (remove_signatures, remove_form_values) in [(true, false), (false, true), (true, true)]
+        {
+            let mut document = EditDocument::from_bytes(input.clone())?;
+            let stats = scrub_edit_document_cos_privacy(
+                &mut document,
+                &PrivacyConfig {
+                    level: PrivacyLevel::BestEffort,
+                    remove_signatures,
+                    remove_form_values,
+                    ..PrivacyConfig::default()
+                },
+            )?;
+            let rewritten = EditDocument::from_bytes(document.write_compact()?)?;
+            let catalog = rewritten
+                .current_value(CowObjectHandle::Existing(rewritten.source().catalog_id()))?
+                .ok_or_else(|| Error::Invalid("missing catalog".into()))?;
+            assert_eq!(
+                catalog.dictionary_entry(b"Perms").is_none(),
+                remove_signatures
+            );
+            assert_eq!(
+                catalog.dictionary_entry(b"DSS").is_none(),
+                remove_signatures
+            );
+            let mut probe = FieldProbe {
+                values: BTreeMap::new(),
+                signature_dictionaries: 0,
+            };
+            walk_direct_output_objects(&rewritten, &mut probe)?;
+            for name in [b"direct signature".as_slice(), b"deep signature"] {
+                assert_eq!(probe.values.get(name), Some(&[false, false, false]));
+            }
+            assert_eq!(
+                probe.values.get(b"text".as_slice()),
+                Some(&[!remove_form_values; 3])
+            );
+            assert_eq!(
+                probe.values.get(b"override".as_slice()),
+                Some(&[!remove_form_values, false, false])
+            );
+            assert_eq!(
+                probe.values.get(b"unrelated".as_slice()),
+                Some(&[true, false, false])
+            );
+            assert_eq!(
+                probe.signature_dictionaries,
+                usize::from(!remove_signatures)
+            );
+            assert_eq!(
+                stats
+                    .removed
+                    .get("signature-values")
+                    .copied()
+                    .unwrap_or_default(),
+                if remove_signatures { 2 } else { 0 }
+            );
+            assert_eq!(
+                stats.removed.get("form-value").copied().unwrap_or_default(),
+                if remove_form_values {
+                    if remove_signatures { 4 } else { 6 }
+                } else {
+                    0
+                }
+            );
+        }
         Ok(())
     }
 
