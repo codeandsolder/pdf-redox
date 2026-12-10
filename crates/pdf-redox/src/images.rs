@@ -5,6 +5,7 @@ use crate::{
         resource_xobject_bindings,
     },
     paper_indexed,
+    source::{CurrentChildKey, CurrentChildren, CurrentValue, NumericValue},
     stream_codec::{decode_image_stream, decode_stream, encode_flate, is_unfiltered_or_lone_flate},
 };
 use fast_image_resize::{
@@ -17,7 +18,7 @@ use libjpeg_turbo_rs::{
     },
     read_coefficients,
 };
-use num_traits::ToPrimitive;
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 const LOCAL_PALETTE_LAYER_OVERHEAD_BYTES: usize = 512;
@@ -279,82 +280,96 @@ fn dimension(
     dictionary: &OwnedDictionary,
     key: &[u8],
 ) -> Result<Option<u32>> {
-    let Some(value) = resolved_number(document, dictionary.get(key))? else {
+    let Some(value) = dictionary.get(key) else {
         return Ok(None);
     };
-    if value.is_nan() {
-        return Ok(Some(0));
-    }
-    Ok(value.clamp(0.0, f64::from(u32::MAX)).to_u32())
-}
-
-fn direct_resource_owner(object: &OwnedObject) -> bool {
-    let Some(dictionary) = object.as_dictionary() else {
-        return false;
+    let Some(value) = document.resolve_current_value(CurrentValue::Owned(value))? else {
+        return Ok(None);
     };
-    matches!(
-        dictionary.get(b"Type".as_slice()),
-        Some(OwnedObject::Name(name)) if matches!(name.as_slice(), b"Page" | b"Pages")
-    ) || matches!(
-        dictionary.get(b"Subtype".as_slice()),
-        Some(OwnedObject::Name(name)) if name.as_slice() == b"Form"
-    )
+    Ok(match value.number() {
+        Some(NumericValue::Integer(value)) => u32::try_from(value).ok().filter(|value| *value != 0),
+        _ => None,
+    })
 }
 
-fn collect_resource_references(resources: &OwnedDictionary, out: &mut HashSet<ObjectHandle>) {
-    for (key, value) in resources {
-        if key.as_slice() == b"XObject"
-            && let OwnedObject::Dictionary(xobjects) = value
-        {
-            for entry in xobjects.values() {
-                if !matches!(entry, OwnedObject::Reference(_)) {
-                    collect_non_xobject_references(entry, false, out);
-                }
+#[derive(Clone, Copy)]
+enum BindingScope {
+    ResourceOwner,
+    Resources,
+    XObjects,
+    Other,
+}
+
+impl BindingScope {
+    fn child(self, key: CurrentChildKey<'_>, value: &CurrentValue<'_>) -> Self {
+        match (self, key) {
+            (Self::ResourceOwner, CurrentChildKey::Dictionary(name))
+                if name.as_ref() == b"Resources" && value.is_dictionary() =>
+            {
+                Self::Resources
             }
-            continue;
+            (Self::Resources, CurrentChildKey::Dictionary(name))
+                if name.as_ref() == b"XObject" && value.is_dictionary() =>
+            {
+                Self::XObjects
+            }
+            _ => Self::Other,
         }
-        collect_non_xobject_references(value, false, out);
     }
 }
 
 fn collect_non_xobject_references(
-    value: &OwnedObject,
-    allow_direct_resources: bool,
+    root: &CurrentValue<'_>,
+    scope: BindingScope,
     out: &mut HashSet<ObjectHandle>,
 ) {
-    match value {
-        OwnedObject::Reference(handle) => {
-            out.insert(*handle);
-        }
-        OwnedObject::Array(values) => {
-            for value in values {
-                collect_non_xobject_references(value, false, out);
+    if let Some(handle) = root.reference() {
+        out.insert(handle);
+        return;
+    }
+    let mut frames = SmallVec::<[(CurrentChildren<'_>, BindingScope); 4]>::new();
+    if let Some(children) = root.children(true) {
+        frames.push((children, scope));
+    }
+    while let Some((children, scope)) = frames.last_mut() {
+        let Some((key, value)) = children.next() else {
+            frames.pop();
+            continue;
+        };
+        if let Some(handle) = value.reference() {
+            if !matches!(scope, BindingScope::XObjects) {
+                out.insert(handle);
+            }
+        } else {
+            let child_scope = scope.child(key, &value);
+            if let Some(children) = value.children(true) {
+                frames.push((children, child_scope));
             }
         }
-        OwnedObject::Dictionary(dictionary) | OwnedObject::Stream { dictionary, .. } => {
-            for (key, value) in dictionary {
-                if allow_direct_resources
-                    && key.as_slice() == b"Resources"
-                    && let OwnedObject::Dictionary(resources) = value
-                {
-                    collect_resource_references(resources, out);
-                    continue;
-                }
-                collect_non_xobject_references(value, false, out);
-            }
-        }
-        _ => {}
     }
 }
 
 fn non_xobject_reference_targets(document: &EditDocument) -> Result<HashSet<ObjectHandle>> {
     let mut unsafe_targets = document.output_roots().into_iter().collect::<HashSet<_>>();
     for handle in document.reachable_output_objects()? {
-        let Some(object) = document.current_owned_object_cow(handle)? else {
+        let Some(object) = document.current_value(handle)? else {
             continue;
         };
-        let allow_direct_resources = direct_resource_owner(&object);
-        collect_non_xobject_references(&object, allow_direct_resources, &mut unsafe_targets);
+        let resource_owner = (object.is_dictionary()
+            && matches!(
+                object
+                    .resolved_entry(document, b"Type")?
+                    .as_ref()
+                    .and_then(CurrentValue::name),
+                Some(b"Page" | b"Pages")
+            ))
+            || (object.is_stream() && object.resolved_name_is(document, b"Subtype", b"Form")?);
+        let scope = if resource_owner {
+            BindingScope::ResourceOwner
+        } else {
+            BindingScope::Other
+        };
+        collect_non_xobject_references(&object, scope, &mut unsafe_targets);
     }
     Ok(unsafe_targets)
 }
@@ -1120,6 +1135,19 @@ fn decoded_pixels(
     let OwnedObject::Stream { dictionary, data } = image else {
         return Ok(None);
     };
+    let Some(expected) = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|pixels| pixels.checked_mul(components))
+        .filter(|&bytes| {
+            bytes != 0
+                && hayro_syntax::Limits::DEFAULT
+                    .max_decoded_stream_size
+                    .permits(bytes)
+        })
+    else {
+        return Ok(None);
+    };
     let encoded = data.bytes(document.source())?;
     let components_u8 = u8::try_from(components)
         .map_err(|_| Error::Invalid("image component count exceeds u8".to_owned()))?;
@@ -1134,11 +1162,7 @@ fn decoded_pixels(
     ) else {
         return Ok(None);
     };
-    let expected = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        .and_then(|pixels| pixels.checked_mul(components));
-    Ok((expected == Some(decoded.len())).then_some(decoded))
+    Ok((expected == decoded.len()).then_some(decoded))
 }
 
 fn direct_jpeg_is_strictly_finer_than_target(
@@ -1185,15 +1209,15 @@ fn direct_jpeg_is_strictly_finer_than_target(
     strictly_finer
 }
 
-const fn meets_image_optimization_size(
+fn meets_image_optimization_size(
     width: u32,
     height: u32,
     options: ImageOptimizationOptions,
 ) -> bool {
-    let area = width.wrapping_mul(height);
+    let area = u64::from(width) * u64::from(height);
     (options.min_width == 0 || width > options.min_width)
         && (options.min_height == 0 || height > options.min_height)
-        && (options.min_area == 0 || area > options.min_area)
+        && (options.min_area == 0 || area > u64::from(options.min_area))
 }
 
 fn transcode_image(
@@ -2472,6 +2496,66 @@ mod tests {
         };
         assert_eq!(after_dictionary.get(b"SMask".as_slice()), Some(&smask));
         assert!(redundant_opaque_smask(&document, after_dictionary)?);
+        Ok(())
+    }
+
+    #[test]
+    fn raster_dimensions_and_admission_use_exact_positive_integer_arithmetic() -> Result<()> {
+        let mut document = EditDocument::from_bytes(direct_jpeg_pdf(&rgb_jpeg(85)?, b"")?)?;
+        let image = document
+            .reachable_streams_with_subtype(b"Image")?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Invalid("image missing".into()))?;
+        for invalid in [
+            OwnedObject::Integer(-1),
+            OwnedObject::Integer(0),
+            OwnedObject::Integer(i64::MAX),
+            OwnedObject::Real(64.5),
+        ] {
+            let object = document.edit_handle(image)?;
+            let dictionary = object
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("image dictionary missing".into()))?;
+            dictionary.insert(b"Width".to_vec(), invalid);
+            let image = fixture_image(&document)?;
+            let dictionary = image
+                .as_dictionary()
+                .ok_or_else(|| Error::Invalid("image dictionary missing".into()))?;
+            assert_eq!(dimension(&document, dictionary, b"Width")?, None);
+        }
+        let options = ImageOptimizationOptions {
+            min_width: 0,
+            min_height: 0,
+            min_area: u32::MAX,
+            ..ImageOptimizationOptions::default()
+        };
+        assert!(meets_image_optimization_size(65_536, 65_536, options));
+        assert!(!meets_image_optimization_size(65_535, 65_537, options));
+        Ok(())
+    }
+
+    #[test]
+    fn layered_reference_guard_handles_deep_direct_edges_without_materializing_the_graph()
+    -> Result<()> {
+        let mut document = EditDocument::from_bytes(direct_jpeg_pdf(&rgb_jpeg(85)?, b"")?)?;
+        let image = document
+            .reachable_streams_with_subtype(b"Image")?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Invalid("image missing".into()))?;
+        assert!(!non_xobject_reference_targets(&document)?.contains(&image));
+        let page = document.page_handles()?[0];
+        let mut nested = OwnedObject::Reference(image);
+        for _ in 0..20_000 {
+            nested = OwnedObject::array(vec![nested]);
+        }
+        document
+            .edit_handle(page)?
+            .as_dictionary_mut()
+            .ok_or_else(|| Error::Invalid("page dictionary missing".into()))?
+            .insert(b"Private".to_vec(), nested);
+        assert!(non_xobject_reference_targets(&document)?.contains(&image));
         Ok(())
     }
 
