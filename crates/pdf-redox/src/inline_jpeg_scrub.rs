@@ -484,6 +484,70 @@ fn plan_page_rewrite(
     }))
 }
 
+/// Diagnostic inventory of default-privacy markers in semantic inline images.
+#[derive(Default)]
+pub struct InlineJpegInventory {
+    pub markers: usize,
+    pub incomplete_scopes: usize,
+}
+
+impl InlineJpegInventory {
+    fn record_content(&mut self, document: &EditDocument, content: Option<&[u8]>) -> Result<()> {
+        let Some(content) = content else {
+            self.incomplete_scopes += 1;
+            return Ok(());
+        };
+        let incomplete = crate::content_stream::visit_instructions(content, |instruction| {
+            if &instruction.operator[..] == b"BI"
+                && let Some(Object::Stream(stream)) = instruction.operands().next()
+                && let Some(config) = InlineFilterConfiguration::from_inline_image(stream.dict())
+                && let Ok(Some(jpeg)) = config.dct_payload(document, stream.raw_data())
+            {
+                self.markers =
+                    self.markers
+                        .saturating_add(crate::jpeg::private_metadata_marker_count(
+                            jpeg.bytes.as_ref(),
+                        ));
+            }
+            Ok(())
+        })?;
+        self.incomplete_scopes += usize::from(incomplete);
+        Ok(())
+    }
+}
+
+/// Follow the same semantic content scopes as the scrubber, not arbitrary
+/// reachable streams that happen to contain BI-like bytes. Shared resource
+/// streams are counted once; logical page content is counted per page.
+pub fn inventory_inline_jpegs(document: &EditDocument) -> Result<InlineJpegInventory> {
+    let (pages, nodes) = crate::preservation::preservation_page_tree_targets(document)?;
+    let mut inventory = InlineJpegInventory::default();
+    for page in &pages {
+        let Some(value) = page.current(document)? else {
+            inventory.incomplete_scopes += 1;
+            continue;
+        };
+        let Some(contents) = value.dictionary_entry(b"Contents") else {
+            continue;
+        };
+        let content = crate::content::verified_content_value(document, contents)?;
+        inventory.record_content(document, content.as_deref().map(Vec::as_slice))?;
+    }
+    let scopes = ContentScopes::collect(document, &pages, &nodes)?;
+    for target in scopes.streams() {
+        let Some(value) = target.current(document)? else {
+            inventory.incomplete_scopes += 1;
+            continue;
+        };
+        let content = crate::content::content_evidence(document.content_snapshot_with_mode(
+            &value,
+            crate::source::ContentDecodeMode::VerifiedLosslessFilters,
+        ))?;
+        inventory.record_content(document, content.as_deref().map(Vec::as_slice))?;
+    }
+    Ok(inventory)
+}
+
 /// Rewrite only content reached through semantic page/resource/appearance
 /// bindings. The graph copies changed streams and their affected ancestors.
 pub fn scrub_inline_jpegs(
@@ -775,6 +839,31 @@ mod tests {
             pdf.object(page, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents {stream} 0 R >>").as_bytes())?;
             pdf.stream(stream, b"", &image)?;
         }
+        let single = fixture(&image)?.write_compact()?;
+        let (single_output, single_report) = crate::optimize_pdf(&single, &cfg)?;
+        assert_eq!(single_report.jpeg_metadata_bytes_removed, private.len());
+        assert_eq!(single_report.inline_image_occurrences_externalized, 0);
+        let single_document = EditDocument::from_bytes(single_output)?;
+        assert_eq!(inventory_inline_jpegs(&single_document)?.markers, 0);
+        let single_content =
+            crate::content::page_content(&single_document, single_document.page_handles()?[0])?;
+        let mut inline_pixels = None;
+        crate::content_stream::visit_instructions(&single_content, |instruction| {
+            if &instruction.operator[..] == b"BI"
+                && let Some(Object::Stream(stream)) = instruction.operands().next()
+                && let Some(config) = InlineFilterConfiguration::from_inline_image(stream.dict())
+                && let Some(jpeg) = config.dct_payload(&single_document, stream.raw_data())?
+            {
+                inline_pixels = Some(
+                    decompress(jpeg.bytes.as_ref())
+                        .map_err(|error| Error::Invalid(error.to_string()))?
+                        .data,
+                );
+            }
+            Ok(())
+        })?;
+        assert_eq!(inline_pixels.as_deref(), Some(before.data.as_slice()));
+
         let duplicated = pdf.finish(1)?;
         let (output, report) = crate::optimize_pdf(&duplicated, &cfg)?;
         assert_eq!(report.jpeg_metadata_bytes_removed, private.len() * 2);
@@ -834,6 +923,18 @@ mod tests {
         pdf.stream(13, b"/BBox [0 0 1 1]", &content)?;
         pdf.stream(14, b"", &content)?;
         let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let source = document.write_compact()?;
+        for analysis in [
+            crate::analyze_pdf_preflight(&source)?,
+            crate::analyze_pdf(&source)?,
+        ] {
+            let risk = analysis
+                .report()
+                .risks
+                .iter()
+                .find(|risk| risk.kind == crate::RiskKind::JpegMetadata);
+            assert_eq!(risk.map(|risk| risk.count), Some(6));
+        }
         let stats = scrub(&mut document)?;
         assert_eq!(stats.jpeg_metadata_bytes_removed, 48);
         assert_eq!(stats.removed.get("jpeg-metadata-inline"), Some(&6));
@@ -865,6 +966,15 @@ mod tests {
             );
         }
         assert_eq!(scrub(&mut rewritten)?.jpeg_metadata_bytes_removed, 0);
+        let output = rewritten.write_compact()?;
+        let analysis = crate::analyze_pdf_preflight(&output)?;
+        assert!(
+            !analysis
+                .report()
+                .risks
+                .iter()
+                .any(|risk| risk.kind == crate::RiskKind::JpegMetadata)
+        );
         Ok(())
     }
 }

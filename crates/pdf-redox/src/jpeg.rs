@@ -102,13 +102,29 @@ pub fn append_excluding_markers<'a>(
     output.extend_from_slice(&data[cursor..range.end]);
 }
 
+/// APP1, APP13 and COM are the default privacy policy's metadata markers.
+pub const fn is_private_metadata_marker(code: u8) -> bool {
+    matches!(code, 0xe1 | 0xed | 0xfe)
+}
+
+/// Count structurally verified default-privacy markers, including between scans.
+pub fn private_metadata_marker_count(data: &[u8]) -> usize {
+    jpeg_metadata(data).map_or(0, |metadata| {
+        metadata
+            .segments
+            .iter()
+            .filter(|marker| is_private_metadata_marker(marker.code))
+            .count()
+    })
+}
+
 /// Strip metadata-only JPEG marker segments without touching quantized DCT
 /// coefficients or entropy-coded scan data. Returns None when the input is not
 /// a structurally recognizable JPEG or no bytes would be removed.
 pub fn strip_jpeg_metadata(data: &[u8], aggressive: bool) -> Option<(Vec<u8>, usize)> {
     let metadata = jpeg_metadata(data)?;
     let removed = metadata.segments.iter().filter(|marker| {
-        matches!(marker.code, 0xe1 | 0xed | 0xfe)
+        is_private_metadata_marker(marker.code)
             || (aggressive
                 && matches!(marker.code, 0xe0..=0xef)
                 && !matches!(marker.code, 0xe0 | 0xe2 | 0xee))
