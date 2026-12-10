@@ -64,7 +64,9 @@ The inspector never overwrites an existing file.
 The viewport is rendered in 512-pixel tiles with gutters, at the physical
 pixel density requested by zoom and display scaling. Tiles are rendered in fixed, page-aligned groups of up to 2 × 2 tiles.
 Adjacent tiles in each group are prefetched and cached, independent of page
-dimensions and viewport history. Visible-contribution picking renders just the
+dimensions and viewport history. The four most recently inspected page trees
+per document are retained independently of the tile cache, avoiding repeated
+interpretation when revisiting nearby pages. Visible-contribution picking renders just the
 queried pixel with the same group extent as the displayed tile.
 Display tile ownership rectangles align to the physical pixel grid, including
 the canvas origin and DPI scale. Image sampling transforms stay unchanged,

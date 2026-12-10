@@ -769,12 +769,12 @@ fn content_panel(s: &State) -> View {
         }),
         flex_row((
             text_button("Find previous", |s: &mut State| {
-                s.find_content(SearchDirection::Backward)
+                s.find_content(SearchDirection::Backward);
             })
             .disabled(s.query.is_empty() || s.content.is_none())
             .flex(1.0),
             text_button("Find next", |s: &mut State| {
-                s.find_content(SearchDirection::Forward)
+                s.find_content(SearchDirection::Forward);
             })
             .disabled(s.query.is_empty() || s.content.is_none())
             .flex(1.0),

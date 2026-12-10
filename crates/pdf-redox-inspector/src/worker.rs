@@ -8,7 +8,13 @@ use pdf_redox::{
     Config, HiddenTextFinding, ObjectId, OptimizationReport, SourcePdf, analyze_pdf_hidden_text,
     cos_inspection::CosInspection, inspection::PageInspection, optimize_pdf,
 };
-use std::{collections::HashMap, fs, io::Write as _, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs,
+    io::Write as _,
+    path::PathBuf,
+    sync::Arc,
+};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use yarugc_app::kurbo::{Point, Rect};
 use yarugc_app::peniko::{ImageAlphaType, ImageBrush, ImageData, ImageFormat};
@@ -113,9 +119,46 @@ pub struct RenderResult {
 struct Document {
     source: SourcePdf,
     path: Option<PathBuf>,
-    inspection: Option<(usize, Arc<PageInspection>)>,
+    inspections: VecDeque<(usize, Arc<PageInspection>)>,
     tiles: HashMap<TileKey, CachedTile>,
     clock: u64,
+}
+
+/// Keep the current and recently visited page trees, independently of tiles.
+const INSPECTION_CACHE_PAGES: usize = 4;
+
+impl Document {
+    fn new(source: SourcePdf, path: Option<PathBuf>) -> Self {
+        Self {
+            source,
+            path,
+            inspections: VecDeque::new(),
+            tiles: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn inspect(&mut self, index: usize) -> Result<Arc<PageInspection>, String> {
+        let cached = self
+            .inspections
+            .iter()
+            .position(|(page, _)| *page == index)
+            .and_then(|position| self.inspections.remove(position));
+        let inspection = if let Some((_, inspection)) = cached {
+            inspection
+        } else {
+            Arc::new(
+                self.source
+                    .inspect_page(index)
+                    .map_err(|error| error.to_string())?,
+            )
+        };
+        self.inspections.push_back((index, inspection.clone()));
+        if self.inspections.len() > INSPECTION_CACHE_PAGES {
+            self.inspections.pop_front();
+        }
+        Ok(inspection)
+    }
 }
 
 // Fixed grid-aligned groups are independent of viewport history: the same
@@ -203,26 +246,11 @@ fn render(
     keys: &[TileKey],
     sampling_extent: Option<Rect>,
 ) -> Result<Option<RenderedPage>, String> {
-    let Some(page) = document.source.syntax().pages().get(page_index) else {
+    if page_index >= document.source.syntax().pages().len() {
         return Ok(None);
-    };
-    if document
-        .inspection
-        .as_ref()
-        .is_none_or(|(index, _)| *index != page_index)
-    {
-        let inspection = document
-            .source
-            .inspect_page(page_index)
-            .map_err(|e| e.to_string())?;
-        document.inspection = Some((page_index, Arc::new(inspection)));
     }
-    let inspection = document
-        .inspection
-        .as_ref()
-        .ok_or("Missing inspection")?
-        .1
-        .clone();
+    let inspection = document.inspect(page_index)?;
+    let page = &document.source.syntax().pages()[page_index];
     fill_tiles(
         page,
         sampling_extent.unwrap_or(inspection.extent),
@@ -460,27 +488,17 @@ impl PixelProbe {
     }
 }
 
-fn pick(document: &Document, request: &PickRequest) -> Result<Option<usize>, String> {
+fn pick(document: &mut Document, request: &PickRequest) -> Result<Option<usize>, String> {
     pick_with(document, request, true)
 }
 
 fn pick_with(
-    document: &Document,
+    document: &mut Document,
     request: &PickRequest,
     cutout: bool,
 ) -> Result<Option<usize>, String> {
-    let page = document
-        .source
-        .syntax()
-        .pages()
-        .get(request.tile.page)
-        .ok_or("Page no longer exists")?;
-    let inspection = document
-        .inspection
-        .as_ref()
-        .filter(|(index, _)| *index == request.tile.page)
-        .map(|(_, inspection)| inspection)
-        .ok_or("Page inspection not available")?;
+    let inspection = document.inspect(request.tile.page)?;
+    let page = &document.source.syntax().pages()[request.tile.page];
     if !inspection.extent.contains(request.point) {
         return Ok(None);
     }
@@ -539,13 +557,7 @@ fn pick_with(
 fn open(path: PathBuf) -> Result<Document, String> {
     let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let source = SourcePdf::from_bytes(bytes).map_err(|e| e.to_string())?;
-    Ok(Document {
-        source,
-        path: Some(path),
-        inspection: None,
-        tiles: HashMap::new(),
-        clock: 0,
-    })
+    Ok(Document::new(source, Some(path)))
 }
 
 fn optimize(
@@ -555,16 +567,7 @@ fn optimize(
     let before = before.ok_or_else(|| "Open an input PDF first".to_owned())?;
     let (bytes, report) = optimize_pdf(before.source.bytes(), config).map_err(|e| e.to_string())?;
     let source = SourcePdf::from_bytes(bytes).map_err(|e| e.to_string())?;
-    Ok((
-        Document {
-            source,
-            path: None,
-            inspection: None,
-            tiles: HashMap::new(),
-            clock: 0,
-        },
-        report,
-    ))
+    Ok((Document::new(source, None), report))
 }
 
 fn save(documents: &[Option<Document>; 2], path: &PathBuf) -> Result<(), String> {
@@ -698,7 +701,7 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
             }
             Request::Pick(request) => {
                 let result = documents[request.side.index()]
-                    .as_ref()
+                    .as_mut()
                     .ok_or_else(|| "Document not loaded".to_owned())
                     .and_then(|document| pick(document, &request));
                 Reply::Picked(request.ticket, request.side, request.tile.page, result)
@@ -785,13 +788,62 @@ mod tests {
             .into_bytes(),
             stream("", content),
         ];
-        Ok(Document {
-            source: SourcePdf::from_bytes(pdf(&objects)?)?,
-            path: None,
-            inspection: None,
-            tiles: HashMap::new(),
-            clock: 0,
-        })
+        Ok(Document::new(SourcePdf::from_bytes(pdf(&objects)?)?, None))
+    }
+
+    fn multi_page_document(count: usize) -> Result<Document, Box<dyn std::error::Error>> {
+        let kids = (0..count)
+            .map(|index| format!("{} 0 R", 3 + index * 2))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {count} >>").into_bytes(),
+        ];
+        for index in 0..count {
+            let contents = 4 + index * 2;
+            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents {contents} 0 R >>").into_bytes());
+            let commands = format!("0 0 0 rg {} 10 5 5 re f", 10 + index * 10);
+            objects.push(stream("", commands.as_bytes()));
+        }
+        Ok(Document::new(SourcePdf::from_bytes(pdf(&objects)?)?, None))
+    }
+
+    #[test]
+    fn revisiting_pages_reuses_inspections_and_preserves_page_specific_picking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut document = multi_page_document(INSPECTION_CACHE_PAGES + 1)?;
+        let point = Point::new(12.0, 87.0);
+        let tile = TileKey::at(0, 1.0, point);
+        let first = render(&mut document, 0, &[tile], None)?.ok_or("first page missing")?;
+        let second = render(&mut document, 1, &[], None)?.ok_or("second page missing")?;
+        assert_ne!(first.inspection.page_object, second.inspection.page_object);
+        let request = PickRequest {
+            ticket: 0,
+            side: Side::Before,
+            tile,
+            point,
+            previous: None,
+        };
+        let selected = pick(&mut document, &request)?
+            .ok_or("first page paint missing after visiting second")?;
+        assert_eq!(first.inspection.nodes[selected].kind, PaintKind::Vector);
+        let revisited = render(&mut document, 0, &[tile], None)?.ok_or("revisited page missing")?;
+        assert!(Arc::ptr_eq(&first.inspection, &revisited.inspection));
+        for index in 2..=INSPECTION_CACHE_PAGES {
+            render(&mut document, index, &[], None)?;
+        }
+        // The least recently visited second page is evicted, but the
+        // refreshed first page is still reusable.
+        let retained = render(&mut document, 0, &[], None)?.ok_or("first page missing")?;
+        assert!(Arc::ptr_eq(&first.inspection, &retained.inspection));
+        let reloaded = render(&mut document, 1, &[], None)?.ok_or("second page missing")?;
+        assert!(!Arc::ptr_eq(&second.inspection, &reloaded.inspection));
+        assert_eq!(
+            second.inspection.page_object,
+            reloaded.inspection.page_object
+        );
+        Ok(())
     }
 
     #[test]
@@ -842,13 +894,7 @@ mod tests {
     fn grouped_raster_and_pixel_probes_agree_across_tile_boundaries()
     -> Result<(), Box<dyn std::error::Error>> {
         let source = SourcePdf::from_bytes(fixture()?)?;
-        let mut document = Document {
-            source,
-            path: None,
-            inspection: None,
-            tiles: HashMap::new(),
-            clock: 0,
-        };
+        let mut document = Document::new(source, None);
         let points = [
             Point::new(25.0, 25.0),
             Point::new(75.0, 25.0),
@@ -881,8 +927,8 @@ mod tests {
                 &cached.image.image.data.data()[offset..offset + 4]
             );
             assert_eq!(
-                pick(&document, &request)?,
-                pick_with(&document, &request, false)?
+                pick(&mut document, &request)?,
+                pick_with(&mut document, &request, false)?
             );
         }
         Ok(())
@@ -891,19 +937,13 @@ mod tests {
     #[test]
     fn visible_pick_respects_image_alpha_and_occlusion() -> Result<(), Box<dyn std::error::Error>> {
         let source = SourcePdf::from_bytes(fixture()?)?;
-        let mut document = Document {
-            source,
-            path: None,
-            inspection: None,
-            tiles: HashMap::new(),
-            clock: 0,
-        };
+        let mut document = Document::new(source, None);
         let tile = TileKey::at(0, 1.0, Point::new(25.0, 25.0));
         let rendered = render(&mut document, 0, &[tile], None)?.ok_or("missing rendered page")?;
         let nodes = &rendered.inspection.nodes;
-        let pick_at = |point| {
+        let mut pick_at = |point| {
             pick(
-                &document,
+                &mut document,
                 &PickRequest {
                     ticket: 1,
                     side: Side::Before,

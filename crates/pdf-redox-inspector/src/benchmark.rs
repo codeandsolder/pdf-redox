@@ -4,9 +4,8 @@ use super::{
     render, render_tile, tile_image,
 };
 use crate::tiles;
-use pdf_redox::inspection::PageInspection;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{path::PathBuf, time::Instant};
 use yarugc_app::{
     kurbo::{Rect, Vec2},
     peniko::ImageBrush,
@@ -66,7 +65,7 @@ fn standalone(document: &Document, index: usize, keys: &[TileKey]) -> Vec<ImageB
 }
 
 fn pick_samples(
-    document: &Document,
+    document: &mut Document,
     index: usize,
     extent: Rect,
     scale: f64,
@@ -145,17 +144,6 @@ fn sample(
     )
 }
 
-fn inspect(document: &mut Document, index: usize) -> Result<Arc<PageInspection>, String> {
-    let inspection = Arc::new(
-        document
-            .source
-            .inspect_page(index)
-            .map_err(|error| error.to_string())?,
-    );
-    document.inspection = Some((index, inspection.clone()));
-    Ok(inspection)
-}
-
 pub fn run(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
     let first = arguments
         .next()
@@ -173,7 +161,7 @@ pub fn run(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<()
             Ok::<_, String>((document, info))
         });
         let (mut document, info) = opened?;
-        let (inspection, inspection_ms) = timed(|| inspect(&mut document, index));
+        let (inspection, inspection_ms) = timed(|| document.inspect(index));
         let inspection = inspection?;
         let mut samples = Vec::new();
         for scale in [1.0, 4.0, 16.0] {
