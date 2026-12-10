@@ -81,7 +81,7 @@ impl ContentView {
         }
     }
 
-    /// UntypedIter consumes complete instructions monotonically. Its spans
+    /// `UntypedIter` consumes complete instructions monotonically. Its spans
     /// are ordered and disjoint, including inline image instructions.
     fn overlapping_operator(&self, span: &Range<usize>) -> Option<usize> {
         if span.is_empty() {

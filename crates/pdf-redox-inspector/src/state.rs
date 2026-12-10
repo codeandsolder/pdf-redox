@@ -330,7 +330,7 @@ impl State {
 
     /// Any newer explicit selection supersedes asynchronous paint and
     /// hidden-source reveals, regardless of which inspector tab is active.
-    fn supersede_selection(&mut self) {
+    const fn supersede_selection(&mut self) {
         self.pick_ticket = self.pick_ticket.wrapping_add(1);
         self.pending_hidden = None;
     }
