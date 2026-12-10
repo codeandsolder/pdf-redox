@@ -113,6 +113,7 @@ pub struct ContentScopes {
     streams: BTreeSet<DirectObjectTarget>,
     type3_fonts: BTreeSet<DirectObjectTarget>,
     resources: BTreeSet<DirectObjectTarget>,
+    xobject_maps: BTreeSet<DirectObjectTarget>,
     resource_owners: BTreeMap<ObjectHandle, ResourceOwnerPaths>,
     implicit_streams: BTreeSet<(DirectObjectTarget, Role)>,
     annotation_pages: BTreeMap<DirectObjectTarget, BTreeSet<DirectObjectTarget>>,
@@ -195,7 +196,10 @@ impl Inventory<'_> {
                     self.key(target, key, role)?;
                 }
             }
-            Role::XObjects => self.map(target, &value, Role::Form)?,
+            Role::XObjects => {
+                self.graph.xobject_maps.insert(target.clone());
+                self.map(target, &value, Role::Form)?;
+            }
             Role::Patterns => self.map(target, &value, Role::Pattern)?,
             Role::Fonts => self.map(target, &value, Role::Type3)?,
             Role::ExtGStates => self.map(target, &value, Role::ExtGState)?,
@@ -318,6 +322,33 @@ impl ContentScopes {
             inventory.visit(&target, role)?;
         }
         Ok(inventory.graph)
+    }
+
+    /// Count distinct actual resource bindings, rather than counting a shared
+    /// inherited dictionary again for each page or Form that borrows it.
+    pub fn image_binding_counts(
+        &self,
+        document: &EditDocument,
+    ) -> Result<BTreeMap<ObjectHandle, usize>> {
+        let mut counts = BTreeMap::<ObjectHandle, usize>::new();
+        for map in &self.xobject_maps {
+            let Some(entries) = map.dictionary_entries(document)? else {
+                continue;
+            };
+            for (name, _) in entries {
+                let Some((target, value)) = property(map, name.as_ref()).resolve(document)? else {
+                    continue;
+                };
+                if target.path.is_empty()
+                    && value.is_stream()
+                    && value.resolved_name_is(document, b"Subtype", b"Image")?
+                {
+                    let count = counts.entry(target.root).or_default();
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        Ok(counts)
     }
 
     pub fn resource_owners(&self, root: ObjectHandle) -> Option<&ResourceOwnerPaths> {

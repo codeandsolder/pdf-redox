@@ -1,9 +1,6 @@
 use crate::{
     EditDocument, Error, ObjectHandle, OwnedDictionary, OwnedObject, Result, StreamData,
-    content::{
-        object_subtype, page_xobject_bindings, resolved_bool, resolved_integer, resolved_name,
-        resolved_non_null, resolved_number, resource_xobject_bindings,
-    },
+    content::{resolved_bool, resolved_integer, resolved_name, resolved_non_null, resolved_number},
     content_scopes::{ContentScopes, ResourceOwnerPaths, ResourceOwnerProperties},
     direct_object::DirectPathStep,
     paper_indexed,
@@ -25,7 +22,7 @@ use libjpeg_turbo_rs::{
     read_coefficients,
 };
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 
 const LOCAL_PALETTE_LAYER_OVERHEAD_BYTES: usize = 512;
 const LOCAL_PALETTE_FORM_OVERHEAD_BYTES: usize = 256;
@@ -234,51 +231,14 @@ fn is_image_value(document: &EditDocument, object: &OwnedObject) -> Result<bool>
     )
 }
 
-fn accumulate_xobject_bindings(
-    document: &EditDocument,
-    xobjects: &BTreeMap<Vec<u8>, ObjectHandle>,
-    counts: &mut BTreeMap<ObjectHandle, usize>,
-    forms: &mut VecDeque<(ObjectHandle, BTreeMap<Vec<u8>, ObjectHandle>)>,
-) -> Result<()> {
-    for handle in xobjects.values().copied() {
-        match object_subtype(document, handle)?.as_deref() {
-            Some(b"Image") => *counts.entry(handle).or_default() += 1,
-            Some(b"Form") => forms.push_back((handle, xobjects.clone())),
-            _ => {}
-        }
-    }
-    Ok(())
+fn image_content_scopes(document: &EditDocument) -> Result<ContentScopes> {
+    let (pages, nodes) = crate::preservation::preservation_page_tree_targets(document)?;
+    ContentScopes::collect(document, &pages, &nodes)
 }
 
-fn image_binding_counts(
-    document: &EditDocument,
-    pages: &[ObjectHandle],
-) -> Result<BTreeMap<ObjectHandle, usize>> {
-    let mut counts = BTreeMap::new();
-    for &page in pages {
-        let page_xobjects = page_xobject_bindings(document, page)?.handles;
-        let mut forms = VecDeque::new();
-        accumulate_xobject_bindings(document, &page_xobjects, &mut counts, &mut forms)?;
-        let mut seen_forms = HashSet::new();
-        while let Some((form, inherited_xobjects)) = forms.pop_front() {
-            if !seen_forms.insert(form) {
-                continue;
-            }
-            let Some(object) = document.current_value(form)? else {
-                continue;
-            };
-            if !object.has_dictionary() {
-                continue;
-            }
-            let xobjects = if let Some(resources) = object.dictionary_entry(b"Resources") {
-                resource_xobject_bindings(document, Some(resources))?.handles
-            } else {
-                inherited_xobjects
-            };
-            accumulate_xobject_bindings(document, &xobjects, &mut counts, &mut forms)?;
-        }
-    }
-    Ok(counts)
+#[cfg(test)]
+fn image_binding_counts(document: &EditDocument) -> Result<BTreeMap<ObjectHandle, usize>> {
+    image_content_scopes(document)?.image_binding_counts(document)
 }
 
 pub fn dimension(
@@ -330,9 +290,10 @@ impl BindingScope {
 /// reached both as a resource map and through another semantic property is
 /// visited in both roles; one non-binding use is sufficient to block an
 /// lossy image transformation. The finite role state space also bounds cycles.
-fn non_xobject_reference_targets(document: &EditDocument) -> Result<HashSet<ObjectHandle>> {
-    let (pages, nodes) = crate::preservation::preservation_page_tree_targets(document)?;
-    let graph = ContentScopes::collect(document, &pages, &nodes)?;
+fn non_xobject_reference_targets_in(
+    document: &EditDocument,
+    graph: &ContentScopes,
+) -> Result<HashSet<ObjectHandle>> {
     let roots = document.output_roots();
     let mut unsafe_targets = roots.iter().copied().collect::<HashSet<_>>();
     let mut pending = roots
@@ -362,6 +323,11 @@ fn non_xobject_reference_targets(document: &EditDocument) -> Result<HashSet<Obje
         );
     }
     Ok(unsafe_targets)
+}
+
+#[cfg(test)]
+fn non_xobject_reference_targets(document: &EditDocument) -> Result<HashSet<ObjectHandle>> {
+    non_xobject_reference_targets_in(document, &image_content_scopes(document)?)
 }
 
 /// Keep one cursor per active direct container. Only roots containing a
@@ -1506,9 +1472,37 @@ fn resize_image(
     }))
 }
 
-struct ImageTransformSafety<'a> {
-    binding_count: usize,
-    non_xobject_references: &'a mut Option<HashSet<ObjectHandle>>,
+struct ImageTransformSafety {
+    scopes: ContentScopes,
+    binding_counts: BTreeMap<ObjectHandle, usize>,
+    non_xobject_references: Option<HashSet<ObjectHandle>>,
+}
+
+impl ImageTransformSafety {
+    fn new(document: &EditDocument) -> Result<Self> {
+        let scopes = image_content_scopes(document)?;
+        let binding_counts = scopes.image_binding_counts(document)?;
+        Ok(Self {
+            scopes,
+            binding_counts,
+            non_xobject_references: None,
+        })
+    }
+
+    fn binding_count(&self, image: ObjectHandle) -> usize {
+        self.binding_counts.get(&image).copied().unwrap_or_default()
+    }
+
+    fn permits(&mut self, document: &EditDocument, image: ObjectHandle) -> Result<bool> {
+        if self.non_xobject_references.is_none() {
+            self.non_xobject_references =
+                Some(non_xobject_reference_targets_in(document, &self.scopes)?);
+        }
+        Ok(self
+            .non_xobject_references
+            .as_ref()
+            .is_some_and(|targets| !targets.contains(&image)))
+    }
 }
 
 fn transform_one(
@@ -1517,18 +1511,22 @@ fn transform_one(
     options: ImageOptimizationOptions,
     target: Option<ImageResizeTarget>,
     flate_level: crate::FlateLevel,
-    transform_safety: &mut ImageTransformSafety<'_>,
+    transform_safety: &mut ImageTransformSafety,
     stats: &mut ImageOptimizationStats,
-) -> Result<bool> {
+) -> Result<()> {
+    let binding_count = transform_safety.binding_count(handle);
+    if binding_count == 0 {
+        return Ok(());
+    }
     let transform = {
         // Read source/overlay data only once and avoid cloning the entire
         // encoded payload, including images that fail eligibility checks.
         // End this borrow before editing or layered-reference installation.
         let Some(image) = document.current_owned_object_cow(handle)? else {
-            return Ok(false);
+            return Ok(());
         };
         if !is_image_value(document, &image)? {
-            return Ok(false);
+            return Ok(());
         }
         match target {
             Some(target) => resize_image(document, &image, options, target, flate_level)?,
@@ -1536,20 +1534,10 @@ fn transform_one(
         }
     };
     let Some(transform) = transform else {
-        return Ok(false);
+        return Ok(());
     };
-    if transform.layered_indexed.is_some() && transform_safety.binding_count == 0 {
-        return Ok(false);
-    }
-    if transform_safety.non_xobject_references.is_none() {
-        *transform_safety.non_xobject_references = Some(non_xobject_reference_targets(document)?);
-    }
-    if transform_safety
-        .non_xobject_references
-        .as_ref()
-        .is_some_and(|targets| targets.contains(&handle))
-    {
-        return Ok(false);
+    if !transform_safety.permits(document, handle)? {
+        return Ok(());
     }
     stats.images_optimized = stats.images_optimized.saturating_add(1);
     if transform.paper_indexed {
@@ -1590,45 +1578,33 @@ fn transform_one(
         .optimized_pixels
         .saturating_add(transform.optimized_pixels);
     install_transform(document, handle, transform)?;
-    Ok(true)
+    stats.references_reused = stats
+        .references_reused
+        .saturating_add(binding_count.saturating_sub(1));
+    Ok(())
 }
 
 pub fn optimize_images(
     document: &mut EditDocument,
-    pages: &[ObjectHandle],
     options: ImageOptimizationOptions,
     flate_level: crate::FlateLevel,
 ) -> Result<ImageOptimizationStats> {
-    let binding_counts = image_binding_counts(document, pages)?;
-    let mut non_xobject_references = None;
     let mut stats = ImageOptimizationStats::default();
-    let images = document
-        .reachable_streams_with_subtype(b"Image")?
-        .into_iter()
-        .collect::<BTreeSet<_>>();
+    let mut safety = ImageTransformSafety::new(document)?;
+    // The graph is fixed for the candidate set. Installing a transformed
+    // image either retains its bindings or introduces only fresh layer
+    // objects, never references to another candidate image.
+    let images = safety.binding_counts.keys().copied().collect::<Vec<_>>();
     for image in images {
-        let binding_count = binding_counts.get(&image).copied().unwrap_or(0);
-        let mut transform_safety = ImageTransformSafety {
-            binding_count,
-            non_xobject_references: &mut non_xobject_references,
-        };
-        if transform_one(
+        transform_one(
             document,
             image,
             options,
             None,
             flate_level,
-            &mut transform_safety,
+            &mut safety,
             &mut stats,
-        )? {
-            stats.references_reused = stats.references_reused.saturating_add(
-                binding_counts
-                    .get(&image)
-                    .copied()
-                    .unwrap_or(1)
-                    .saturating_sub(1),
-            );
-        }
+        )?;
     }
     Ok(stats)
 }
@@ -1637,53 +1613,20 @@ pub fn optimize_images_with_resize_targets(
     document: &mut EditDocument,
     options: ImageOptimizationOptions,
     flate_level: crate::FlateLevel,
-    targets: &HashMap<(ObjectHandle, ObjectHandle), ImageResizeTarget>,
+    targets: &BTreeMap<ObjectHandle, ImageResizeTarget>,
 ) -> Result<ImageOptimizationStats> {
-    let mut by_image = BTreeMap::<ObjectHandle, ImageResizeTarget>::new();
-    let mut binding_counts = BTreeMap::<ObjectHandle, usize>::new();
-    for (&(_page, image), &target) in targets {
-        match by_image.get(&image).copied() {
-            None => {
-                by_image.insert(image, target);
-            }
-            Some(existing) if existing == target => {}
-            Some(existing) => {
-                by_image.insert(
-                    image,
-                    ImageResizeTarget {
-                        width: existing.width.max(target.width),
-                        height: existing.height.max(target.height),
-                        encoding: existing.encoding,
-                    },
-                );
-            }
-        }
-        *binding_counts.entry(image).or_default() += 1;
-    }
     let mut stats = ImageOptimizationStats::default();
-    let mut non_xobject_references = None;
-    for (image, target) in by_image {
-        let mut transform_safety = ImageTransformSafety {
-            binding_count: 0,
-            non_xobject_references: &mut non_xobject_references,
-        };
-        if transform_one(
+    let mut safety = ImageTransformSafety::new(document)?;
+    for (&image, &target) in targets {
+        transform_one(
             document,
             image,
             options,
             Some(target),
             flate_level,
-            &mut transform_safety,
+            &mut safety,
             &mut stats,
-        )? {
-            stats.references_reused = stats.references_reused.saturating_add(
-                binding_counts
-                    .get(&image)
-                    .copied()
-                    .unwrap_or(1)
-                    .saturating_sub(1),
-            );
-        }
+        )?;
     }
     Ok(stats)
 }
@@ -1691,6 +1634,7 @@ pub fn optimize_images_with_resize_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::content::{object_subtype, page_xobject_bindings};
 
     fn rgb_jpeg(quality: u8) -> Result<Vec<u8>> {
         let width = 64usize;
@@ -1781,8 +1725,8 @@ mod tests {
             );
             assert_eq!(source.page_handles()?, overlay.page_handles()?);
             assert_eq!(
-                image_binding_counts(&source, &source.page_handles()?)?,
-                image_binding_counts(&overlay, &overlay.page_handles()?)?
+                image_binding_counts(&source)?,
+                image_binding_counts(&overlay)?
             );
             assert_eq!(
                 non_xobject_reference_targets(&source)?,
@@ -1795,11 +1739,9 @@ mod tests {
                 assert_eq!(source_stats, overlay_stats);
                 assert_eq!(source_stats.streams_considered, 1);
             } else {
-                let pages = source.page_handles()?;
-                let source_stats =
-                    optimize_images(&mut source, &pages, options, crate::FlateLevel::SIZE)?;
+                let source_stats = optimize_images(&mut source, options, crate::FlateLevel::SIZE)?;
                 let overlay_stats =
-                    optimize_images(&mut overlay, &pages, options, crate::FlateLevel::SIZE)?;
+                    optimize_images(&mut overlay, options, crate::FlateLevel::SIZE)?;
                 assert_eq!(source_stats, overlay_stats);
                 assert_eq!(source_stats.images_optimized, 1);
             }
@@ -2625,8 +2567,7 @@ mod tests {
         let Some(&image) = images.first() else {
             return Err(Error::Invalid("test image is unreachable".to_owned()));
         };
-        let pages = document.page_handles()?;
-        let bindings = image_binding_counts(&document, &pages)?;
+        let bindings = image_binding_counts(&document)?;
         let unsafe_targets = non_xobject_reference_targets(&document)?;
         assert!(bindings.get(&image).copied().unwrap_or(0) > 0);
         assert!(!unsafe_targets.contains(&image));
@@ -2641,8 +2582,7 @@ mod tests {
         let Some(&image) = images.first() else {
             return Err(Error::Invalid("test image is unreachable".to_owned()));
         };
-        let pages = document.page_handles()?;
-        let bindings = image_binding_counts(&document, &pages)?;
+        let bindings = image_binding_counts(&document)?;
         let unsafe_targets = non_xobject_reference_targets(&document)?;
         assert!(bindings.get(&image).copied().unwrap_or(0) > 0);
         assert!(unsafe_targets.contains(&image));
@@ -2658,8 +2598,7 @@ mod tests {
         let Some(&image) = images.first() else {
             return Err(Error::Invalid("test image is unreachable".to_owned()));
         };
-        let pages = document.page_handles()?;
-        let bindings = image_binding_counts(&document, &pages)?;
+        let bindings = image_binding_counts(&document)?;
         let unsafe_targets = non_xobject_reference_targets(&document)?;
         assert!(bindings.get(&image).copied().unwrap_or(0) > 0);
         assert!(!unsafe_targets.contains(&image));
@@ -2727,10 +2666,8 @@ mod tests {
             assert!(unsafe_targets.contains(&existing(6)));
             assert!(!unsafe_targets.contains(&existing(8)));
             assert!(!unsafe_targets.contains(&existing(9)));
-            let pages = document.page_handles()?;
             let stats = optimize_images(
                 &mut document,
-                &pages,
                 ImageOptimizationOptions {
                     min_width: 0,
                     min_height: 0,
@@ -2792,8 +2729,7 @@ mod tests {
         let Some(mask) = mask else {
             return Err(Error::Invalid("test SMask image is unreachable".to_owned()));
         };
-        let pages = document.page_handles()?;
-        let bindings = image_binding_counts(&document, &pages)?;
+        let bindings = image_binding_counts(&document)?;
         let unsafe_targets = non_xobject_reference_targets(&document)?;
         assert!(bindings.get(&mask).copied().unwrap_or(0) > 0);
         assert!(unsafe_targets.contains(&mask));
@@ -2815,7 +2751,6 @@ mod tests {
             pdf.stream(number, format!("{base} {extra}").as_bytes(), &pixels)?;
         }
         let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
-        let pages = document.page_handles()?;
         let options = ImageOptimizationOptions {
             min_width: 0,
             min_height: 0,
@@ -2823,7 +2758,7 @@ mod tests {
             jpeg_quality: 85,
             ..Default::default()
         };
-        optimize_images(&mut document, &pages, options, crate::FlateLevel::SIZE)?;
+        optimize_images(&mut document, options, crate::FlateLevel::SIZE)?;
         let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
         let bindings = page_xobject_bindings(&output, output.page_handles()?[0])?;
         for (name, expected) in [

@@ -289,12 +289,11 @@ fn cow_scan_form(
 #[derive(Debug, Default)]
 pub struct PrintPlanHayro {
     pub stats: PrintPlacementStats,
-    pub resize_targets: HashMap<(crate::ObjectHandle, crate::ObjectHandle), ImageResizeTarget>,
+    pub resize_targets: BTreeMap<crate::ObjectHandle, ImageResizeTarget>,
 }
 
 struct ExplicitPlacements {
     placements: HashMap<crate::ObjectHandle, ImagePlacement>,
-    direct_page_bindings: HashMap<crate::ObjectHandle, Vec<crate::ObjectHandle>>,
     complete: bool,
 }
 
@@ -303,18 +302,12 @@ fn explicit_placements(
     pages: &[crate::ObjectHandle],
 ) -> Result<ExplicitPlacements> {
     let mut placements = HashMap::new();
-    let mut direct_page_bindings = HashMap::<_, Vec<_>>::new();
     let mut complete = true;
     for &page in pages {
         let bindings = page_xobject_bindings(document, page)?;
         let (xobjects, scope_complete) = (bindings.handles, bindings.complete);
         if !scope_complete {
             complete = false;
-        }
-        for handle in xobjects.values() {
-            if object_subtype(document, *handle)?.as_deref() == Some(b"Image") {
-                direct_page_bindings.entry(*handle).or_default().push(page);
-            }
         }
         let mut base_ctm = Matrix::default();
         let Some(user_unit) = page_user_unit(document, page)? else {
@@ -352,7 +345,6 @@ fn explicit_placements(
 
     Ok(ExplicitPlacements {
         placements,
-        direct_page_bindings,
         complete,
     })
 }
@@ -364,7 +356,6 @@ pub fn plan_print_downsampling(
 ) -> Result<PrintPlanHayro> {
     let ExplicitPlacements {
         placements,
-        direct_page_bindings,
         mut complete,
     } = explicit_placements(document, pages)?;
     let (all_pages, nodes) = crate::preservation::preservation_page_tree_targets(document)?;
@@ -382,7 +373,7 @@ pub fn plan_print_downsampling(
             unproven_placement_images: unproven.len(),
             ..Default::default()
         },
-        resize_targets: HashMap::new(),
+        resize_targets: BTreeMap::new(),
     };
     for (image, placement) in placements {
         plan.stats.image_uses = plan.stats.image_uses.saturating_add(placement.uses);
@@ -420,11 +411,7 @@ pub fn plan_print_downsampling(
         let Some(target) = target else {
             continue;
         };
-        if let Some(pages) = direct_page_bindings.get(&image) {
-            for &page in pages {
-                plan.resize_targets.insert((page, image), target);
-            }
-        }
+        plan.resize_targets.insert(image, target);
     }
     Ok(plan)
 }
@@ -476,7 +463,20 @@ mod tests {
         )?;
         pdf.stream(13, b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Group << /S /Transparency >> /Resources << /XObject << /Inner 14 0 R >> >>", if kind == b"mask" { b"/Inner Do".as_slice() } else { empty.as_slice() })?;
         pdf.stream(14, b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Shared 5 0 R >> >>", paint)?;
-        pdf.stream(15, if invalid_matrix { b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [1 0] /Resources << /XObject << /Shared 5 0 R >> >>".as_slice() } else { b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Shared 5 0 R >> >>".as_slice() }, empty)?;
+        let nested_dictionary = if invalid_matrix {
+            b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [1 0] /Resources << /XObject << /Shared 5 0 R >> >>".as_slice()
+        } else if kind == b"nested" {
+            pdf.stream(16, image, &bytes)?;
+            b"/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /Only 16 0 R >> >>".as_slice()
+        } else {
+            b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Shared 5 0 R >> >>".as_slice()
+        };
+        let nested_content = if kind == b"nested" {
+            b"q 10 0 0 10 0 0 cm /Only Do Q".as_slice()
+        } else {
+            empty.as_slice()
+        };
+        pdf.stream(15, nested_dictionary, nested_content)?;
         pdf.finish(1)
     }
 
@@ -503,14 +503,11 @@ mod tests {
             let shared = ObjectHandle::Existing(ObjectId::new(5, 0));
             let safe = ObjectHandle::Existing(ObjectId::new(6, 0));
             assert_eq!(
-                plan.resize_targets.contains_key(&(pages[0], shared)),
+                plan.resize_targets.contains_key(&shared),
                 !implicit,
                 "{kind:?}"
             );
-            assert!(
-                plan.resize_targets.contains_key(&(pages[0], safe)),
-                "{kind:?}"
-            );
+            assert!(plan.resize_targets.contains_key(&safe), "{kind:?}");
 
             let stats = crate::images::optimize_images_with_resize_targets(
                 &mut document,
@@ -548,6 +545,40 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn print_resizes_images_bound_only_inside_verified_forms() -> Result<()> {
+        let mut document = EditDocument::from_bytes(image_fixture(b"nested", false)?)?;
+        let plan = plan_print_downsampling(&document, &document.page_handles()?, 72)?;
+        let only = ObjectHandle::Existing(ObjectId::new(16, 0));
+        assert_eq!(
+            plan.resize_targets.get(&only),
+            Some(&ImageResizeTarget::flate(10, 10))
+        );
+        let stats = crate::images::optimize_images_with_resize_targets(
+            &mut document,
+            crate::images::ImageOptimizationOptions::default(),
+            crate::FlateLevel::SIZE,
+            &plan.resize_targets,
+        )?;
+        assert_eq!(stats.images_resized, 3);
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        let page = output.page_handles()?[0];
+        let bindings = page_xobject_bindings(&output, page)?.handles;
+        let form = bindings[b"Nested".as_slice()];
+        let resources = crate::content::form_resources(&output, form)?
+            .ok_or_else(|| crate::Error::Invalid("nested resources missing".into()))?;
+        let only = crate::content::xobject_handles(&output, &resources)?[b"Only".as_slice()];
+        let object = output
+            .current_owned_object(only)?
+            .ok_or_else(|| crate::Error::Invalid("nested image missing".into()))?;
+        let dictionary = object
+            .as_dictionary()
+            .ok_or_else(|| crate::Error::Invalid("nested image dictionary missing".into()))?;
+        assert_eq!(dimension(&output, dictionary, b"Width")?, Some(10));
+        assert_eq!(dimension(&output, dictionary, b"Height")?, Some(10));
         Ok(())
     }
 
