@@ -2,9 +2,10 @@
 
 use crate::{
     EditDocument, ObjectHandle, OwnedDictionary, OwnedObject, Result, StreamData,
-    content::decoded_content_value,
+    content::{DecodedContentChunk, append_decoded_content, visit_decoded_content_chunks},
     content_scopes::ContentScopes,
     content_stream::apply_replacements,
+    direct_object::DirectObjectTarget,
     jpeg::strip_jpeg_metadata,
     source::CurrentValue,
     stream_codec::{InlineFilterConfiguration, write_resolved_value},
@@ -20,14 +21,14 @@ use std::{
     ops::Range,
 };
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct InlineJpegStats {
     pub images: usize,
     pub bytes: usize,
 }
 
 impl InlineJpegStats {
-    fn add(&mut self, other: Self) {
+    const fn add(&mut self, other: Self) {
         self.images += other.images;
         self.bytes += other.bytes;
     }
@@ -117,26 +118,22 @@ fn rewrite_instruction(
     instruction: &Instruction<'_, '_>,
     aggressive: bool,
     encoding: InlineEncoding,
-) -> Result<Option<InlineRewrite>> {
+) -> Option<InlineRewrite> {
     if &instruction.operator[..] != b"BI" {
-        return Ok(None);
+        return None;
     }
     let Some(Object::Stream(stream)) = instruction.operands().next() else {
-        return Ok(None);
+        return None;
     };
     let Cow::Borrowed(raw) = stream.raw_data() else {
-        return Ok(None);
+        return None;
     };
     let span = instruction.span();
     let operator = instruction.operator_span();
     // The parser exposes the borrowed payload, not its offset. Recover that
     // exact range from the same backing slice, never by searching its bytes.
-    let Some(start) = raw.as_ptr().addr().checked_sub(content.as_ptr().addr()) else {
-        return Ok(None);
-    };
-    let Some(end) = start.checked_add(raw.len()) else {
-        return Ok(None);
-    };
+    let start = raw.as_ptr().addr().checked_sub(content.as_ptr().addr())?;
+    let end = start.checked_add(raw.len())?;
     if span.start != operator.start
         || operator.end > start
         || end > span.end
@@ -150,23 +147,16 @@ fn rewrite_instruction(
                     .all(|byte| matches!(byte, 0 | 9 | 10 | 12 | 13 | 32))
         })
     {
-        return Ok(None);
+        return None;
     }
-    let Some(config) = InlineFilterConfiguration::from_inline_image(stream.dict()) else {
-        return Ok(None);
-    };
-    let Ok(Some(jpeg)) = config.dct_payload(document, Cow::Borrowed(raw)) else {
-        return Ok(None);
-    };
-    let Some(header) = content.get(operator.end..start) else {
-        return Ok(None);
-    };
-    let Some(filter_spans) = header_filters(header) else {
-        return Ok(None);
-    };
-    let Some((clean, removed)) = strip_jpeg_metadata(jpeg.bytes.as_ref(), aggressive) else {
-        return Ok(None);
-    };
+    let config = InlineFilterConfiguration::from_inline_image(stream.dict())?;
+    let jpeg = config
+        .dct_payload(document, Cow::Borrowed(raw))
+        .ok()
+        .flatten()?;
+    let header = content.get(operator.end..start)?;
+    let filter_spans = header_filters(header)?;
+    let (clean, removed) = strip_jpeg_metadata(jpeg.bytes.as_ref(), aggressive)?;
 
     let (replacement, payload) = match encoding {
         InlineEncoding::OriginalOrDct => (jpeg.replacement_filters(), clean),
@@ -177,17 +167,13 @@ fn rewrite_instruction(
     };
     let mut output = content[span.start..operator.end].to_vec();
     if let Some(replacement) = replacement {
-        let Some(first) = filter_spans.first() else {
-            return Ok(None);
-        };
+        let first = filter_spans.first()?;
         let mut canonical = Vec::new();
         for (name, value) in &replacement {
             canonical.push(b' ');
             crate::writer::write_pdf_name(&mut canonical, name);
             canonical.push(b' ');
-            if write_resolved_value(document, CurrentValue::Owned(value), &mut canonical).is_err() {
-                return Ok(None);
-            }
+            write_resolved_value(document, CurrentValue::Owned(value), &mut canonical).ok()?;
             canonical.push(b' ');
         }
         output.extend_from_slice(&header[..first.start]);
@@ -209,11 +195,11 @@ fn rewrite_instruction(
         output.push(b'\n');
     }
     output.extend_from_slice(&content[end..span.end]);
-    Ok(Some(InlineRewrite {
+    Some(InlineRewrite {
         span,
         instruction: output,
         removed,
-    }))
+    })
 }
 
 /// Verify the parser still sees exactly the original instruction sequence,
@@ -251,10 +237,21 @@ fn boundaries_preserved(input: &[u8], output: &[u8], rewrites: &[InlineRewrite])
         && replacements.next().is_none()
 }
 
+struct OffsetEdit {
+    span: Range<usize>,
+    new_len: usize,
+}
+
+struct ScrubbedContent {
+    bytes: Vec<u8>,
+    stats: InlineJpegStats,
+    edits: Vec<OffsetEdit>,
+}
+
 enum RewriteAttempt {
     Unchanged,
     AmbiguousBoundary,
-    Rewritten(Vec<u8>, InlineJpegStats),
+    Rewritten(ScrubbedContent),
 }
 
 fn scrub_content_with_encoding(
@@ -262,18 +259,18 @@ fn scrub_content_with_encoding(
     input: &[u8],
     aggressive: bool,
     encoding: InlineEncoding,
-) -> Result<RewriteAttempt> {
+) -> RewriteAttempt {
     let mut iter = UntypedIter::new(input);
     let mut rewrites = Vec::new();
     while let Some(instruction) = iter.next() {
         if let Some(rewrite) =
-            rewrite_instruction(document, input, &instruction, aggressive, encoding)?
+            rewrite_instruction(document, input, &instruction, aggressive, encoding)
         {
             rewrites.push(rewrite);
         }
     }
     if rewrites.is_empty() || !iter.is_at_end() {
-        return Ok(RewriteAttempt::Unchanged);
+        return RewriteAttempt::Unchanged;
     }
     let replacements: Vec<_> = rewrites
         .iter()
@@ -286,41 +283,205 @@ fn scrub_content_with_encoding(
         })
         .collect();
     let Some(output) = apply_replacements(input, &replacements) else {
-        return Ok(RewriteAttempt::AmbiguousBoundary);
+        return RewriteAttempt::AmbiguousBoundary;
     };
     if !boundaries_preserved(input, &output, &rewrites) {
-        return Ok(RewriteAttempt::AmbiguousBoundary);
+        return RewriteAttempt::AmbiguousBoundary;
     }
     let stats = InlineJpegStats {
         images: rewrites.len(),
         bytes: rewrites.iter().map(|rewrite| rewrite.removed).sum(),
     };
-    Ok(RewriteAttempt::Rewritten(output, stats))
+    let edits = rewrites
+        .into_iter()
+        .map(|rewrite| OffsetEdit {
+            span: rewrite.span,
+            new_len: rewrite.instruction.len(),
+        })
+        .collect();
+    RewriteAttempt::Rewritten(ScrubbedContent {
+        bytes: output,
+        stats,
+        edits,
+    })
 }
 
 fn scrub_content(
     document: &EditDocument,
     input: &[u8],
     aggressive: bool,
-) -> Result<Option<(Vec<u8>, InlineJpegStats)>> {
+) -> Option<ScrubbedContent> {
     let attempt = match scrub_content_with_encoding(
         document,
         input,
         aggressive,
         InlineEncoding::OriginalOrDct,
-    )? {
+    ) {
         RewriteAttempt::AmbiguousBoundary => {
             // A binary payload can look like the terminator to a heuristic
             // parser. Retry with a textual, reversible wrapper instead of
             // leaving otherwise valid metadata behind.
-            scrub_content_with_encoding(document, input, aggressive, InlineEncoding::AsciiHex)?
+            scrub_content_with_encoding(document, input, aggressive, InlineEncoding::AsciiHex)
         }
         other => other,
     };
-    Ok(match attempt {
-        RewriteAttempt::Rewritten(bytes, stats) => Some((bytes, stats)),
+    match attempt {
+        RewriteAttempt::Rewritten(content) => Some(content),
         RewriteAttempt::Unchanged | RewriteAttempt::AmbiguousBoundary => None,
-    })
+    }
+}
+
+/// Map stream boundaries through the byte-range edits. Choose preceding
+/// newline boundaries so concatenation cannot introduce synthetic whitespace.
+fn remap_boundaries(boundaries: &[usize], content: &ScrubbedContent) -> Option<Vec<usize>> {
+    let mut old_cursor = 0;
+    let mut new_cursor = 0_usize;
+    let mut edits = content.edits.iter().peekable();
+    let mut searched = 0;
+    let mut last_newline = 0;
+    let mut output = Vec::with_capacity(boundaries.len());
+    for &boundary in boundaries {
+        while edits.peek().is_some_and(|edit| edit.span.end <= boundary) {
+            let edit = edits.next()?;
+            new_cursor = new_cursor
+                .checked_add(edit.span.start.checked_sub(old_cursor)?)?
+                .checked_add(edit.new_len)?;
+            old_cursor = edit.span.end;
+        }
+        let mapped = match edits.peek() {
+            Some(edit) if edit.span.start < boundary => new_cursor
+                .checked_add(edit.span.start.checked_sub(old_cursor)?)?
+                .checked_add(edit.new_len)?,
+            _ => new_cursor.checked_add(boundary.checked_sub(old_cursor)?)?,
+        };
+        if let Some(index) = content
+            .bytes
+            .get(searched..mapped)?
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+        {
+            last_newline = searched + index + 1;
+        }
+        searched = mapped;
+        output.push(last_newline);
+    }
+    Some(output)
+}
+
+fn stream_with_content(mut stream: OwnedObject, bytes: Vec<u8>) -> Result<OwnedObject> {
+    let OwnedObject::Stream { dictionary, data } = &mut stream else {
+        return Err(crate::Error::Invalid(
+            "content scope is not a stream".into(),
+        ));
+    };
+    dictionary.remove(b"Filter".as_slice());
+    dictionary.remove(b"DecodeParms".as_slice());
+    *data = StreamData::Owned(bytes.into());
+    Ok(stream)
+}
+
+struct PageRewrite {
+    page: DirectObjectTarget,
+    streams: Vec<OwnedObject>,
+    array: bool,
+    stats: InlineJpegStats,
+}
+
+impl PageRewrite {
+    fn install(self, document: &mut EditDocument) -> Result<InlineJpegStats> {
+        let streams: Vec<_> = self
+            .streams
+            .into_iter()
+            .map(|stream| {
+                if matches!(stream, OwnedObject::Reference(_)) {
+                    stream
+                } else {
+                    OwnedObject::Reference(ObjectHandle::New(document.add_object(stream)))
+                }
+            })
+            .collect();
+        let contents = if self.array {
+            OwnedObject::array(streams)
+        } else {
+            streams
+                .into_iter()
+                .next()
+                .ok_or_else(|| crate::Error::Invalid("page content rewrite has no stream".into()))?
+        };
+        let Some(dictionary) = self.page.dictionary_mut(document)? else {
+            return Err(crate::Error::Invalid("inline JPEG page disappeared".into()));
+        };
+        dictionary.insert(b"Contents".to_vec(), contents);
+        Ok(self.stats)
+    }
+}
+
+fn plan_page_rewrite(
+    document: &EditDocument,
+    page: &DirectObjectTarget,
+    aggressive: bool,
+) -> Result<Option<PageRewrite>> {
+    let Some(value) = page.current(document)? else {
+        return Ok(None);
+    };
+    let Some(contents) = value.dictionary_entry(b"Contents") else {
+        return Ok(None);
+    };
+    let array = value
+        .resolved_entry(document, b"Contents")?
+        .is_some_and(|value| value.array_items().is_some());
+    let mut chunks = Vec::new();
+    let mut joined = None;
+    let mut boundaries = Vec::new();
+    // Decode using the same concatenation rule as every other content pass.
+    // The boundary preceding a chunk includes any synthetic newline.
+    let decoded = visit_decoded_content_chunks(document, contents, |chunk| {
+        let length = chunk.bytes().len();
+        append_decoded_content(&mut joined, std::sync::Arc::clone(chunk.bytes()));
+        let end = joined.as_ref().map_or(0, |bytes| bytes.len());
+        if !chunks.is_empty() {
+            boundaries.push(end - length);
+        }
+        chunks.push(chunk);
+        Ok(())
+    });
+    if decoded.is_err() {
+        return Ok(None);
+    }
+    let Some(joined) = joined else {
+        return Ok(None);
+    };
+    let Some(content) = scrub_content(document, &joined, aggressive) else {
+        return Ok(None);
+    };
+    let Some(mut boundaries) = remap_boundaries(&boundaries, &content) else {
+        return Ok(None);
+    };
+    boundaries.push(content.bytes.len());
+    let mut cursor = 0;
+    let mut streams = Vec::with_capacity(chunks.len());
+    for (chunk, end) in chunks.into_iter().zip(boundaries) {
+        let Some(bytes) = content.bytes.get(cursor..end) else {
+            return Ok(None);
+        };
+        cursor = end;
+        if let DecodedContentChunk::Indirect(handle, original) = &chunk
+            && bytes == original.as_slice()
+        {
+            streams.push(OwnedObject::Reference(*handle));
+        } else {
+            let Some(stream) = chunk.into_owned_stream(document)? else {
+                return Ok(None);
+            };
+            streams.push(stream_with_content(stream, bytes.to_vec())?);
+        }
+    }
+    Ok(Some(PageRewrite {
+        page: page.clone(),
+        streams,
+        array,
+        stats: content.stats,
+    }))
 }
 
 /// Rewrite only content reached through semantic page/resource/appearance
@@ -334,17 +495,8 @@ pub fn scrub_inline_jpegs(
         crate::preservation::preservation_page_tree_targets(document)?;
     let mut pages = Vec::new();
     for page in &page_targets {
-        let Some(value) = page.current(document)? else {
-            continue;
-        };
-        let Some(contents) = value.dictionary_entry(b"Contents") else {
-            continue;
-        };
-        let Ok(content) = decoded_content_value(document, contents) else {
-            continue;
-        };
-        if let Some((output, delta)) = scrub_content(document, &content, aggressive)? {
-            pages.push((page.clone(), output, delta));
+        if let Some(plan) = plan_page_rewrite(document, page, aggressive)? {
+            pages.push(plan);
         }
     }
     let scopes = ContentScopes::collect(document, &page_targets, &page_tree_nodes)?;
@@ -356,34 +508,16 @@ pub fn scrub_inline_jpegs(
         let Ok(content) = document.content_snapshot(&value) else {
             continue;
         };
-        let Some((output, delta)) = scrub_content(document, &content, aggressive)? else {
+        let Some(content) = scrub_content(document, &content, aggressive) else {
             continue;
         };
-        let OwnedObject::Stream { mut dictionary, .. } = value.into_cow().into_owned() else {
-            continue;
-        };
-        dictionary.remove(b"Filter".as_slice());
-        dictionary.remove(b"DecodeParms".as_slice());
-        replacements.insert(
-            target.clone(),
-            OwnedObject::Stream {
-                dictionary,
-                data: StreamData::Owned(output.into()),
-            },
-        );
-        stats.add(delta);
+        let stream = stream_with_content(value.into_cow().into_owned(), content.bytes)?;
+        replacements.insert(target.clone(), stream);
+        stats.add(content.stats);
     }
     scopes.replace_streams(document, replacements)?;
-    for (page, output, delta) in pages {
-        let stream = ObjectHandle::New(document.add_object(OwnedObject::Stream {
-            dictionary: OwnedDictionary::new(),
-            data: StreamData::Owned(output.into()),
-        }));
-        let Some(dictionary) = page.dictionary_mut(document)? else {
-            return Err(crate::Error::Invalid("inline JPEG page disappeared".into()));
-        };
-        dictionary.insert(b"Contents".to_vec(), OwnedObject::Reference(stream));
-        stats.add(delta);
+    for page in pages {
+        stats.add(page.install(document)?);
     }
     Ok(stats)
 }
@@ -392,8 +526,8 @@ pub fn scrub_inline_jpegs(
 mod tests {
     use super::*;
     use crate::{
-        Error, ObjectId, PrivacyConfig, scrub::scrub_edit_document_cos_privacy,
-        test_support::ClassicPdfBuilder,
+        Error, ObjectId, PrivacyConfig, content::decoded_content_value,
+        scrub::scrub_edit_document_cos_privacy, test_support::ClassicPdfBuilder,
     };
 
     const JPEG: &[u8] = &[
@@ -533,16 +667,18 @@ mod tests {
     #[test]
     fn inline_scrub_covers_direct_page_and_split_content_array() -> Result<()> {
         let mut pdf = ClassicPdfBuilder::new();
-        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R /Private 4 0 R >>")?;
         pdf.object(2, b"<< /Type /Pages /Kids [<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 5 0 R >>] /Count 1 >>")?;
-        pdf.stream(3, b"", b"q 1 0 0 1 0 0 cm")?;
+        pdf.stream(3, b"/Metadata 6 0 R", b"q 1 0 0 1 0 0 cm")?;
         let image = inline(b"/F /DCT", JPEG);
         let begin = image
             .windows(2)
             .position(|bytes| bytes == b"BI")
             .ok_or_else(|| Error::Invalid("missing fixture image".into()))?;
-        pdf.stream(4, b"", &image[begin..])?;
+        pdf.stream(4, b"/Metadata 7 0 R", &image[begin..])?;
         pdf.object(5, b"[3 0 R 4 0 R]")?;
+        pdf.stream(6, b"/Type /Metadata /Subtype /XML", b"<first/>")?;
+        pdf.stream(7, b"/Type /Metadata /Subtype /XML", b"<second/>")?;
         let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
         assert_eq!(scrub(&mut document)?.jpeg_metadata_bytes_removed, 8);
         let rewritten = EditDocument::from_bytes(document.write_compact()?)?;
@@ -555,6 +691,28 @@ mod tests {
             .dictionary_entry(b"Contents")
             .ok_or_else(|| Error::Invalid("direct page contents missing".into()))?;
         let actual = decoded_content_value(&rewritten, contents)?;
+        let streams = page
+            .resolved_entry(&rewritten, b"Contents")?
+            .and_then(|value| value.array_items())
+            .ok_or_else(|| Error::Invalid("content array was flattened".into()))?;
+        let mut metadata = Vec::new();
+        for stream in streams {
+            let stream = rewritten
+                .resolve_current_value(stream)?
+                .ok_or_else(|| Error::Invalid("content stream missing".into()))?;
+            let metadata_stream = stream
+                .resolved_entry(&rewritten, b"Metadata")?
+                .ok_or_else(|| Error::Invalid("content metadata missing".into()))?;
+            metadata.push(rewritten.decoded_stream_value(&metadata_stream)?);
+        }
+        assert_eq!(metadata, [b"<first/>".to_vec(), b"<second/>".to_vec()]);
+        let catalog = rewritten
+            .current_value(ObjectHandle::Existing(rewritten.source().catalog_id()))?
+            .ok_or_else(|| Error::Invalid("catalog missing".into()))?;
+        let private = catalog
+            .resolved_entry(&rewritten, b"Private")?
+            .ok_or_else(|| Error::Invalid("private stream missing".into()))?;
+        assert_eq!(rewritten.decoded_stream_value(&private)?, &image[begin..]);
         assert_eq!(actual.as_slice(), inline(b"/F /DCT", CLEAN));
         Ok(())
     }
@@ -607,7 +765,14 @@ mod tests {
 
         let mut cfg = crate::Config::optimize_only();
         cfg.privacy.strip_jpeg_metadata = true;
-        let duplicated = fixture(&[image.as_slice(), &image].concat())?.write_compact()?;
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>")?;
+        for (page, stream) in [(3, 5), (4, 6)] {
+            pdf.object(page, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents {stream} 0 R >>").as_bytes())?;
+            pdf.stream(stream, b"", &image)?;
+        }
+        let duplicated = pdf.finish(1)?;
         let (output, report) = crate::optimize_pdf(&duplicated, &cfg)?;
         assert_eq!(report.jpeg_metadata_bytes_removed, private.len() * 2);
         assert_eq!(report.inline_image_occurrences_externalized, 2);

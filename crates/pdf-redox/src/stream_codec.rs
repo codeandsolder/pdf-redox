@@ -327,20 +327,19 @@ impl<'a> InlineFilterConfiguration<'a> {
             dictionary: &hayro_syntax::object::Dict<'a>,
             full: &[u8],
             short: &[u8],
-        ) -> Option<Option<CurrentValue<'a>>> {
+        ) -> std::result::Result<Option<CurrentValue<'a>>, ()> {
             let full = dictionary.get_raw(full);
             let short = dictionary.get_raw(short);
             match (full, short) {
-                (Some(_), Some(_)) => None,
-                (full, short) => Some(
-                    full.or(short)
-                        .map(|value| CurrentValue::Source(value, None)),
-                ),
+                (Some(_), Some(_)) => Err(()),
+                (full, short) => Ok(full
+                    .or(short)
+                    .map(|value| CurrentValue::Source(value, None))),
             }
         }
         Some(Self {
-            filter: entry(dictionary, b"Filter", b"F")?,
-            parameters: entry(dictionary, b"DecodeParms", b"DP")?,
+            filter: entry(dictionary, b"Filter", b"F").ok()?,
+            parameters: entry(dictionary, b"DecodeParms", b"DP").ok()?,
         })
     }
 
