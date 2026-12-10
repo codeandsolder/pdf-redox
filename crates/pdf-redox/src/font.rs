@@ -567,7 +567,7 @@ fn editable_font_stream(
     };
     let raw = stream.stream_bytes(document.source())?;
     let raw_len = raw.len();
-    let Ok(decoded) = pipeline.decode_with_complete_lossless_filters(document, raw, None) else {
+    let Ok(decoded) = pipeline.decode_with_complete_lossless_filters(document, raw) else {
         return Ok(None);
     };
     Ok(Some(EditableFontStream {

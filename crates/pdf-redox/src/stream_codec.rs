@@ -4,6 +4,7 @@ use crate::{
     EditDocument, Error, ObjectHandle, OwnedDictionary, OwnedObject, Result,
     source::{CurrentChildKey, CurrentChildren, CurrentValue},
 };
+use hayro_syntax::object::stream::{ImageData, ImageDecodeParams};
 use smallvec::SmallVec;
 use std::{borrow::Cow, collections::HashSet};
 
@@ -66,17 +67,10 @@ impl FilterStage<'_> {
         )
     }
 
-    /// Delegate complete-member verification and predictors to the shared
-    /// decoder. Image codecs retain their own interpretation semantics.
-    fn decode_verified(
-        &self,
-        document: &EditDocument,
-        encoded: &[u8],
-        image: Option<&hayro_syntax::object::stream::ImageDecodeParams>,
-    ) -> Result<Vec<u8>> {
+    /// Complete byte-filter proof cannot consume an image codec.
+    fn decode_verified_bytes(&self, document: &EditDocument, encoded: &[u8]) -> Result<Vec<u8>> {
         use hayro_syntax::object::stream::{
-            decode_standalone_image_stream, decode_standalone_lossless_filter,
-            decode_standalone_stream,
+            decode_standalone_lossless_filter, decode_standalone_stream,
         };
         let dictionary = self.serialize(document)?;
         let result = if self.is_lossless_byte_filter() {
@@ -84,14 +78,31 @@ impl FilterStage<'_> {
         } else if self.name == b"Crypt" {
             // The source payload has already passed through decryption.
             decode_standalone_stream(&dictionary, encoded)
-        } else if let Some(params) = image {
-            decode_standalone_image_stream(&dictionary, encoded, params)
         } else {
             return Err(Error::Invalid(
                 "image codec cannot establish complete byte-stream evidence".into(),
             ));
         };
         result.map_err(|error| Error::Invalid(format!("failed to decode stream filter: {error:?}")))
+    }
+
+    fn decode_verified_image(
+        &self,
+        document: &EditDocument,
+        encoded: &[u8],
+        params: &ImageDecodeParams,
+    ) -> Result<DecodedImageSamples> {
+        let dictionary = self.serialize(document)?;
+        let result = hayro_syntax::object::stream::decode_standalone_complete_image_filter(
+            &dictionary,
+            encoded,
+            params,
+        )
+        .map_err(|error| Error::Invalid(format!("failed to decode image filter: {error:?}")))?;
+        let metadata = result
+            .image_data
+            .ok_or_else(|| Error::Invalid("image codec returned no sample metadata".into()))?;
+        DecodedImageSamples::from_codec(result.data.into_owned(), metadata, params)
     }
 }
 
@@ -185,18 +196,47 @@ impl<'a> FilterPipeline<'a> {
     }
 
     /// Decode rewrite inputs with complete verification of every lossless
-    /// byte-filter member. Image codecs are permitted only with image
-    /// metadata, and retain their existing interpretation semantics.
+    /// byte-filter member.
     pub fn decode_with_complete_lossless_filters<'b>(
         self,
         document: &EditDocument,
         mut bytes: Cow<'b, [u8]>,
-        image: Option<&hayro_syntax::object::stream::ImageDecodeParams>,
     ) -> Result<Cow<'b, [u8]>> {
         for stage in self.stages {
-            bytes = Cow::Owned(stage.decode_verified(document, bytes.as_ref(), image)?);
+            bytes = Cow::Owned(stage.decode_verified_bytes(document, bytes.as_ref())?);
         }
         Ok(bytes)
+    }
+
+    /// Image codecs are terminal stages: their output has a sample layout
+    /// and possibly an alpha plane, neither of which may be discarded by
+    /// treating the result as an ordinary byte-filter payload.
+    fn decode_image(
+        mut self,
+        document: &EditDocument,
+        encoded: &[u8],
+        params: &ImageDecodeParams,
+    ) -> Result<DecodedImageSamples> {
+        let terminal = self
+            .stages
+            .last()
+            .is_some_and(|stage| !stage.is_lossless_byte_filter() && stage.name != b"Crypt")
+            .then(|| self.stages.pop())
+            .flatten();
+        let data = self.decode_with_complete_lossless_filters(document, Cow::Borrowed(encoded))?;
+        match terminal {
+            Some(stage) => stage.decode_verified_image(document, data.as_ref(), params),
+            None => Ok(DecodedImageSamples {
+                data: data.into_owned(),
+                embedded_alpha: None,
+            }),
+        }
+    }
+
+    pub fn contains_compact_image_codec(&self) -> bool {
+        self.stages
+            .iter()
+            .any(|stage| matches!(stage.name, b"DCTDecode" | b"JPXDecode"))
     }
 
     pub fn contains_dct(&self) -> bool {
@@ -219,7 +259,7 @@ impl<'a> FilterPipeline<'a> {
         }
         let wrapped = !self.stages.is_empty();
         for stage in self.stages {
-            let Ok(decoded) = stage.decode_verified(document, bytes.as_ref(), None) else {
+            let Ok(decoded) = stage.decode_verified_bytes(document, bytes.as_ref()) else {
                 return None;
             };
             bytes = Cow::Owned(decoded);
@@ -249,10 +289,7 @@ impl DctPayload<'_> {
         candidate: &[u8],
         params: &hayro_syntax::object::stream::ImageDecodeParams,
     ) -> Result<bool> {
-        let dictionary = self.terminal.serialize(document)?;
-        let decode = |data| {
-            hayro_syntax::object::stream::decode_standalone_image_stream(&dictionary, data, params)
-        };
+        let decode = |data| self.terminal.decode_verified_image(document, data, params);
         let Ok(before) = decode(self.bytes.as_ref()) else {
             return Ok(false);
         };
@@ -604,33 +641,111 @@ pub fn decode_stream(
     Ok(InlineFilterConfiguration::from_dictionary(dictionary)?
         .pipeline(document)?
         .ok_or_else(|| Error::Invalid("invalid or unsupported stream filter pipeline".into()))?
-        .decode_with_complete_lossless_filters(document, Cow::Borrowed(encoded), None)?
+        .decode_with_complete_lossless_filters(document, Cow::Borrowed(encoded))?
         .into_owned())
 }
 
-/// Decode image-stream bytes with the image metadata required by DCT/JPX/etc.
+/// Color samples in the declared packed PDF layout. Embedded codec alpha
+/// remains a separate plane until the caller applies the PDF SMaskInData policy.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DecodedImageSamples {
+    pub data: Vec<u8>,
+    pub embedded_alpha: Option<Vec<u8>>,
+}
+
+impl DecodedImageSamples {
+    fn from_codec(data: Vec<u8>, metadata: ImageData, params: &ImageDecodeParams) -> Result<Self> {
+        let components = metadata.color_space.map(|space| space.num_components());
+        let Some(components) = components.filter(|&count| count != 0) else {
+            return Err(Error::Invalid(
+                "image codec returned unknown sample layout".into(),
+            ));
+        };
+        if (params.width != 0 && metadata.width != params.width)
+            || (params.height != 0 && metadata.height != params.height)
+            || params
+                .bpc
+                .is_some_and(|bpc| bpc != metadata.bits_per_component)
+            || params
+                .num_components
+                .is_some_and(|count| count != components)
+        {
+            return Err(Error::Invalid(
+                "decoded image layout differs from PDF image dictionary".into(),
+            ));
+        }
+        let expected = packed_image_bytes(
+            metadata.width,
+            metadata.height,
+            metadata.bits_per_component,
+            components,
+        )
+        .ok_or_else(|| Error::Invalid("decoded image exceeds sample layout limits".into()))?;
+        let pixels = u64::from(metadata.width) * u64::from(metadata.height);
+        if data.len() != expected
+            || metadata
+                .alpha
+                .as_ref()
+                .is_some_and(|alpha| u64::try_from(alpha.len()).ok() != Some(pixels))
+        {
+            return Err(Error::Invalid(
+                "decoded image planes do not match reported layout".into(),
+            ));
+        }
+        Ok(Self {
+            data,
+            embedded_alpha: metadata.alpha,
+        })
+    }
+}
+
+/// Checked row-aligned PDF sample size, bounded before allocation.
+pub fn packed_image_bytes(width: u32, height: u32, bpc: u8, components: u8) -> Option<usize> {
+    let limits = hayro_syntax::Limits::DEFAULT;
+    if width == 0
+        || height == 0
+        || components == 0
+        || !matches!(bpc, 1 | 2 | 4 | 8 | 16)
+        || !limits.permits_image(width, height)
+    {
+        return None;
+    }
+    let row_bits = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::from(bpc))?
+        .checked_mul(usize::from(components))?;
+    let size = row_bits
+        .div_ceil(8)
+        .checked_mul(usize::try_from(height).ok()?)?;
+    limits.max_decoded_stream_size.permits(size).then_some(size)
+}
+
+/// Decode image-stream bytes using complete filter evidence and retain any
+/// codec-supplied alpha. Byte-only streams must cover at least the declared
+/// sample grid; PDF renderers ignore trailing decoded sample bytes.
 pub fn decode_image_stream(
     document: &EditDocument,
     dictionary: &OwnedDictionary,
     encoded: &[u8],
-    width: u32,
-    height: u32,
-    bits_per_component: u8,
-    components: u8,
-) -> Result<Vec<u8>> {
-    let params = hayro_syntax::object::stream::ImageDecodeParams {
-        is_indexed: false,
-        bpc: Some(bits_per_component),
-        num_components: Some(components),
-        target_dimension: None,
-        width,
-        height,
-    };
-    Ok(InlineFilterConfiguration::from_dictionary(dictionary)?
+    params: &ImageDecodeParams,
+) -> Result<DecodedImageSamples> {
+    let expected = params
+        .bpc
+        .zip(params.num_components)
+        .and_then(|(bpc, components)| {
+            packed_image_bytes(params.width, params.height, bpc, components)
+        })
+        .ok_or_else(|| Error::Invalid("invalid or oversized PDF image sample layout".into()))?;
+    let decoded = InlineFilterConfiguration::from_dictionary(dictionary)?
         .pipeline(document)?
-        .ok_or_else(|| Error::Invalid("invalid or unsupported image filter pipeline".into()))?
-        .decode_with_complete_lossless_filters(document, Cow::Borrowed(encoded), Some(&params))?
-        .into_owned())
+        .ok_or_else(|| Error::Invalid("invalid or unsupported stream filter pipeline".into()))?
+        .decode_image(document, encoded, params)?;
+    if decoded.data.len() < expected {
+        return Err(Error::Invalid(
+            "decoded image does not cover the declared sample grid".into(),
+        ));
+    }
+    Ok(decoded)
 }
 
 fn flate_config(level: crate::FlateLevel) -> zlib_rs::DeflateConfig {
@@ -833,6 +948,16 @@ pub fn set_plain_flate(dictionary: &mut OwnedDictionary) {
 mod tests {
     use super::*;
 
+    fn image_params(width: u32, height: u32, bpc: u8, components: u8) -> ImageDecodeParams {
+        ImageDecodeParams {
+            width,
+            height,
+            bpc: Some(bpc),
+            num_components: Some(components),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn external_file_streams_are_not_decoded_or_used_as_flate_inputs() -> Result<()> {
         use crate::test_support::ClassicPdfBuilder;
@@ -849,7 +974,7 @@ mod tests {
         let mut ordinary = OwnedDictionary::new();
         assert_eq!(decode_stream(&document, &ordinary, payload)?, payload);
         assert_eq!(
-            decode_image_stream(&document, &ordinary, payload, 1, 1, 8, 3)?,
+            decode_image_stream(&document, &ordinary, payload, &image_params(1, 1, 8, 3))?.data,
             payload
         );
         assert!(is_unfiltered_or_lone_flate(&document, &ordinary)?);
@@ -872,7 +997,8 @@ mod tests {
                     "external entry {key:?}, filtered={filtered} decoded as inline stream"
                 );
                 assert!(
-                    decode_image_stream(&document, &ordinary, payload, 1, 1, 8, 3).is_err(),
+                    decode_image_stream(&document, &ordinary, payload, &image_params(1, 1, 8, 3))
+                        .is_err(),
                     "external entry {key:?}, filtered={filtered} decoded as inline image"
                 );
                 ordinary.remove(b"Filter".as_slice());
@@ -967,7 +1093,8 @@ mod tests {
             ]);
             assert_eq!(decode_stream(&document, &dictionary, &encoded)?, raw);
             assert_eq!(
-                decode_image_stream(&document, &dictionary, &encoded, 1, 1, 8, 1)?,
+                decode_image_stream(&document, &dictionary, &encoded, &image_params(1, 1, 8, 1))?
+                    .data,
                 raw
             );
         }
@@ -1013,7 +1140,7 @@ mod tests {
         let expected = [10, 20, 30, 15, 26, 37];
         assert_eq!(decode_stream(&document, &valid, ascii)?, expected);
         assert_eq!(
-            decode_image_stream(&document, &valid, ascii, 3, 2, 8, 1)?,
+            decode_image_stream(&document, &valid, ascii, &image_params(3, 2, 8, 1))?.data,
             expected
         );
 
@@ -1040,7 +1167,10 @@ mod tests {
             ),
         ] {
             assert!(decode_stream(&document, &malformed, ascii).is_err());
-            assert!(decode_image_stream(&document, &malformed, ascii, 3, 2, 8, 1).is_err());
+            assert!(
+                decode_image_stream(&document, &malformed, ascii, &image_params(3, 2, 8, 1))
+                    .is_err()
+            );
         }
         let unknown = OwnedDictionary::from([(b"Filter".to_vec(), name(b"UnknownFilter"))]);
         assert!(decode_stream(&document, &unknown, b"not decoded").is_err());
@@ -1119,7 +1249,10 @@ mod tests {
         ] {
             let encoded = encode_flate(raw, crate::FlateLevel::SIZE)?;
             assert!(decode_stream(&document, &dictionary, &encoded).is_err());
-            assert!(decode_image_stream(&document, &dictionary, &encoded, 3, 1, 8, 1).is_err());
+            assert!(
+                decode_image_stream(&document, &dictionary, &encoded, &image_params(3, 1, 8, 1))
+                    .is_err()
+            );
         }
         let params = dictionary
             .get_mut(b"DecodeParms".as_slice())

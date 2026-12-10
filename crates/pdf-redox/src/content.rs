@@ -170,6 +170,22 @@ pub fn resolved_number(
     resolved_number_value(document, CurrentValue::Owned(value))
 }
 
+/// Resolve an integral COS number without rounding or saturating.
+pub fn resolved_integer(
+    document: &EditDocument,
+    value: Option<&OwnedObject>,
+) -> Result<Option<i64>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    Ok(document
+        .resolve_current_value(CurrentValue::Owned(value))?
+        .and_then(|value| match value.number() {
+            Some(crate::source::NumericValue::Integer(integer)) => Some(integer),
+            _ => None,
+        }))
+}
+
 /// Resolve an array containing exactly `N` numeric values.
 pub fn resolved_number_array<const N: usize>(
     document: &EditDocument,

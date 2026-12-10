@@ -1470,7 +1470,7 @@ impl EditDocument {
         Ok(InlineFilterConfiguration::from_stream(stream)?
             .pipeline(self)?
             .ok_or_else(|| Error::Invalid("invalid or unsupported stream filter pipeline".into()))?
-            .decode_with_complete_lossless_filters(self, stream.stream_bytes(self.source())?, None)?
+            .decode_with_complete_lossless_filters(self, stream.stream_bytes(self.source())?)?
             .into_owned())
     }
 
@@ -1530,7 +1530,7 @@ impl EditDocument {
                 .ok_or_else(|| {
                     Error::Invalid("invalid or unsupported stream filter pipeline".into())
                 })?
-                .decode_with_complete_lossless_filters(self, encoded, None)?
+                .decode_with_complete_lossless_filters(self, encoded)?
                 .into_owned(),
         });
         if let Some(id) = cache_id
