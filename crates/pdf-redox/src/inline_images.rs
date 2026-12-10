@@ -45,6 +45,22 @@ pub enum ContentTarget {
     Form(ObjectHandle),
 }
 
+impl ContentTarget {
+    fn resources(self, document: &EditDocument) -> Result<Option<OwnedDictionary>> {
+        match self {
+            Self::Page(page) => page_resources(document, page),
+            Self::Form(form) => form_resources(document, form),
+        }
+    }
+
+    fn verified_content(self, document: &EditDocument) -> Result<Option<std::sync::Arc<Vec<u8>>>> {
+        match self {
+            Self::Page(page) => verified_page_content(document, page),
+            Self::Form(form) => verified_form_content(document, form),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct TargetSummary {
     target: ContentTarget,
@@ -342,17 +358,10 @@ fn summary_for_target(
     document: &EditDocument,
     target: ContentTarget,
 ) -> Result<Option<TargetSummary>> {
-    let resources = match target {
-        ContentTarget::Page(page) => page_resources(document, page)?,
-        ContentTarget::Form(form) => form_resources(document, form)?,
-    };
-    let Some(resources) = resources else {
+    let Some(resources) = target.resources(document)? else {
         return Ok(None);
     };
-    let Some(content) = (match target {
-        ContentTarget::Page(page) => verified_page_content(document, page)?,
-        ContentTarget::Form(form) => verified_form_content(document, form)?,
-    }) else {
+    let Some(content) = target.verified_content(document)? else {
         return Ok(None);
     };
     let counts = inspect_inline_images(document, &resources, &content)?;
@@ -579,17 +588,10 @@ pub fn externalize_fragmented_inline_target(
     min_occurrences: usize,
 ) -> Result<FragmentedInlineExternalization> {
     let mut result = FragmentedInlineExternalization::default();
-    let resources = match target {
-        ContentTarget::Page(page) => page_resources(document, page)?,
-        ContentTarget::Form(form) => form_resources(document, form)?,
-    };
-    let Some(resources) = resources else {
+    let Some(resources) = target.resources(document)? else {
         return Ok(result);
     };
-    let Some(content) = (match target {
-        ContentTarget::Page(page) => verified_page_content(document, page)?,
-        ContentTarget::Form(form) => verified_form_content(document, form)?,
-    }) else {
+    let Some(content) = target.verified_content(document)? else {
         return Ok(result);
     };
     let names = direct_resource_names(document, &resources)?;
@@ -697,11 +699,7 @@ pub fn cleanup_fragmented_inline_staging(
     let mut result = FragmentedInlineCleanup::default();
     for staged in staging {
         let target = staged.target;
-        let mut resources = match target {
-            ContentTarget::Page(page) => page_resources(document, page)?,
-            ContentTarget::Form(form) => form_resources(document, form)?,
-        }
-        .unwrap_or_default();
+        let mut resources = target.resources(document)?.unwrap_or_default();
         let Some(value) = resources.get(b"XObject".as_slice()).cloned() else {
             continue;
         };
@@ -719,10 +717,7 @@ pub fn cleanup_fragmented_inline_staging(
                 replacements.insert(image.name.clone(), image.original_inline.clone());
             }
         }
-        let Some(content) = (match target {
-            ContentTarget::Page(page) => verified_page_content(document, page)?,
-            ContentTarget::Form(form) => verified_form_content(document, form)?,
-        }) else {
+        let Some(content) = target.verified_content(document)? else {
             continue;
         };
         let Some((rewritten, restored)) = restore_staged_inline_references(&content, &replacements)
