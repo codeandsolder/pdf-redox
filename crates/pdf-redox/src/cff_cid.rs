@@ -4,7 +4,11 @@
 //! global subroutine indexes. Only addressing tables and relocated DICT
 //! offsets change, so Type 2 subroutine biases remain unchanged.
 
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 const OP_CHARSET: u16 = 15;
 const OP_ENCODING: u16 = 16;
@@ -19,8 +23,23 @@ const OP_FD_SELECT: u16 = 0x0c25;
 
 #[derive(Debug)]
 struct CffIndex<'a> {
-    items: Vec<&'a [u8]>,
+    offsets: &'a [u8],
+    data: &'a [u8],
+    off_size: usize,
+    count: usize,
     end: usize,
+}
+
+impl<'a> CffIndex<'a> {
+    fn get(&self, index: usize) -> Option<&'a [u8]> {
+        if index >= self.count {
+            return None;
+        }
+        let mut cursor = index.checked_mul(self.off_size)?;
+        let start = read_offset(self.offsets, &mut cursor, self.off_size)?.checked_sub(1)?;
+        let end = read_offset(self.offsets, &mut cursor, self.off_size)?.checked_sub(1)?;
+        self.data.get(start..end)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -33,7 +52,7 @@ enum DictNumber {
 struct DictEntry<'a> {
     op: u16,
     raw: &'a [u8],
-    numbers: Vec<DictNumber>,
+    numbers: smallvec::SmallVec<[DictNumber; 4]>,
 }
 
 fn read_offset(bytes: &[u8], offset: &mut usize, size: usize) -> Option<usize> {
@@ -49,47 +68,50 @@ fn read_offset(bytes: &[u8], offset: &mut usize, size: usize) -> Option<usize> {
     Some(value)
 }
 
+/// Validate the complete INDEX but borrow its offsets and payload. Local
+/// subroutine pools can contain tens of thousands of entries and callers
+/// relocating them do not need a separately allocated item directory.
 fn parse_index(bytes: &[u8], start: usize) -> Option<CffIndex<'_>> {
     let count = usize::from(u16::from_be_bytes(
         bytes.get(start..start.checked_add(2)?)?.try_into().ok()?,
     ));
+    let off_size_pos = start.checked_add(2)?;
     if count == 0 {
         return Some(CffIndex {
-            items: Vec::new(),
-            end: start.checked_add(2)?,
+            offsets: &[],
+            data: &[],
+            off_size: 0,
+            count,
+            end: off_size_pos,
         });
     }
-
-    let off_size_pos = start.checked_add(2)?;
     let off_size = usize::from(*bytes.get(off_size_pos)?);
     if !(1..=4).contains(&off_size) {
         return None;
     }
-    let mut cursor = off_size_pos.checked_add(1)?;
-    let mut offsets = Vec::with_capacity(count.checked_add(1)?);
-    for _ in 0..=count {
-        offsets.push(read_offset(bytes, &mut cursor, off_size)?);
-    }
-    if offsets.first().copied() != Some(1) {
+    let offset_start = off_size_pos.checked_add(1)?;
+    let data_start = offset_start.checked_add(count.checked_add(1)?.checked_mul(off_size)?)?;
+    let offsets = bytes.get(offset_start..data_start)?;
+    let mut cursor = 0;
+    let mut previous = read_offset(offsets, &mut cursor, off_size)?;
+    if previous != 1 {
         return None;
     }
-    let data_start = cursor;
-    let data_len = offsets.last()?.checked_sub(1)?;
-    let end = data_start.checked_add(data_len)?;
-    if end > bytes.len() {
-        return None;
-    }
-
-    let mut items = Vec::with_capacity(count);
-    for pair in offsets.windows(2) {
-        let item_start = data_start.checked_add(pair[0].checked_sub(1)?)?;
-        let item_end = data_start.checked_add(pair[1].checked_sub(1)?)?;
-        if item_start > item_end || item_end > end {
+    for _ in 0..count {
+        let next = read_offset(offsets, &mut cursor, off_size)?;
+        if next < previous {
             return None;
         }
-        items.push(bytes.get(item_start..item_end)?);
+        previous = next;
     }
-    Some(CffIndex { items, end })
+    let end = data_start.checked_add(previous.checked_sub(1)?)?;
+    Some(CffIndex {
+        offsets,
+        data: bytes.get(data_start..end)?,
+        off_size,
+        count,
+        end,
+    })
 }
 
 fn parse_dict_number(bytes: &[u8], cursor: &mut usize) -> Option<DictNumber> {
@@ -138,13 +160,6 @@ fn parse_dict_number(bytes: &[u8], cursor: &mut usize) -> Option<DictNumber> {
                 -(i32::from(first) - 251) * 256 - second - 108,
             ))
         }
-        255 => {
-            let start = cursor.checked_add(1)?;
-            let end = start.checked_add(4)?;
-            let _raw = i32::from_be_bytes(bytes.get(start..end)?.try_into().ok()?);
-            *cursor = end;
-            Some(DictNumber::Other)
-        }
         _ => None,
     }
 }
@@ -153,7 +168,7 @@ fn parse_dict(bytes: &[u8]) -> Option<Vec<DictEntry<'_>>> {
     let mut entries = Vec::new();
     let mut cursor = 0usize;
     let mut entry_start = 0usize;
-    let mut numbers = Vec::new();
+    let mut numbers = smallvec::SmallVec::new();
     let mut seen = BTreeSet::new();
 
     while cursor < bytes.len() {
@@ -177,6 +192,10 @@ fn parse_dict(bytes: &[u8]) -> Option<Vec<DictEntry<'_>>> {
             });
             entry_start = cursor;
         } else {
+            // The CFF1 DICT operand stack holds at most 48 operands.
+            if numbers.len() == 48 {
+                return None;
+            }
             numbers.push(parse_dict_number(bytes, &mut cursor)?);
         }
     }
@@ -211,9 +230,7 @@ fn two_integers(entry: &DictEntry<'_>) -> Option<(usize, usize)> {
 }
 
 fn find_entry<'a>(entries: &'a [DictEntry<'a>], op: u16) -> Option<&'a DictEntry<'a>> {
-    let mut matches = entries.iter().filter(|entry| entry.op == op);
-    let entry = matches.next()?;
-    matches.next().is_none().then_some(entry)
+    entries.iter().find(|entry| entry.op == op)
 }
 
 fn parse_charset(bytes: &[u8], offset: usize, glyph_count: usize) -> Option<(Vec<u16>, usize)> {
@@ -471,18 +488,162 @@ fn build_fd_select(selection: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-struct FontDict<'a> {
-    entries: Vec<DictEntry<'a>>,
-    private: Vec<u8>,
-    subrs: &'a [u8],
+/// Track nonoverlapping physical regions before interpreting their contents.
+/// Exact aliases are accepted only through the typed private/subroutine caches,
+/// not between unrelated tables that happen to occupy the same byte range.
+#[derive(Default)]
+struct Regions(BTreeMap<usize, usize>);
+
+impl Regions {
+    fn insert(&mut self, range: Range<usize>) -> Option<()> {
+        if range.is_empty() {
+            return Some(());
+        }
+        if self
+            .0
+            .range(..=range.start)
+            .next_back()
+            .is_some_and(|(_, &end)| end > range.start)
+            || self
+                .0
+                .range(range.start..)
+                .next()
+                .is_some_and(|(&start, _)| start < range.end)
+        {
+            return None;
+        }
+        self.0.insert(range.start, range.end);
+        Some(())
+    }
 }
 
-impl FontDict<'_> {
-    fn encoded(&self, offset: usize) -> Option<Vec<u8>> {
-        rebuilt_fd_dict(&self.entries, self.private.len(), offset)
+struct FontDict<'a> {
+    entries: Vec<DictEntry<'a>>,
+    private: usize,
+}
+
+struct SubrRelocation {
+    index: usize,
+    operand: usize,
+}
+
+struct PrivateBlock<'a> {
+    data: Cow<'a, [u8]>,
+    subrs: Option<SubrRelocation>,
+}
+
+/// Preserve exact sharing of private dictionaries and local subroutine INDEXes.
+/// Place all unique DICTs before all unique INDEXes; every local Subrs offset
+/// is therefore forward from its own private DICT and remains relative to it.
+#[derive(Default)]
+struct PrivateStorage<'a> {
+    blocks: Vec<PrivateBlock<'a>>,
+    by_range: BTreeMap<(usize, usize), usize>,
+    subrs: Vec<&'a [u8]>,
+    subrs_by_offset: BTreeMap<usize, usize>,
+    total: usize,
+}
+
+impl<'a> PrivateStorage<'a> {
+    fn load_subrs(
+        &mut self,
+        bytes: &'a [u8],
+        start: usize,
+        regions: &mut Regions,
+    ) -> Option<usize> {
+        if let Some(&index) = self.subrs_by_offset.get(&start) {
+            return Some(index);
+        }
+        let index = parse_index(bytes, start)?;
+        regions.insert(start..index.end)?;
+        let data = bytes.get(start..index.end)?;
+        self.total = self.total.checked_add(data.len())?;
+        let index = self.subrs.len();
+        self.subrs.push(data);
+        self.subrs_by_offset.insert(start, index);
+        Some(index)
     }
-    const fn len(&self) -> Option<usize> {
-        self.private.len().checked_add(self.subrs.len())
+
+    fn load_block(
+        &mut self,
+        bytes: &'a [u8],
+        size: usize,
+        offset: usize,
+        regions: &mut Regions,
+    ) -> Option<usize> {
+        if let Some(&index) = self.by_range.get(&(offset, size)) {
+            return Some(index);
+        }
+        let end = offset.checked_add(size)?;
+        let original = bytes.get(offset..end)?;
+        regions.insert(offset..end)?;
+        let entries = parse_dict(original)?;
+        if entries.iter().any(|entry| {
+            !matches!(
+                entry.op, 6..=11 | 19..=21 | 0x0c09..=0x0c0e | 0x0c11..=0x0c13
+            )
+        }) {
+            return None;
+        }
+
+        let (data, subrs) = if let Some(entry) = find_entry(&entries, OP_SUBRS) {
+            let relative = one_integer(entry)?;
+            if relative < size {
+                return None;
+            }
+            let start = offset.checked_add(relative)?;
+            let index = self.load_subrs(bytes, start, regions)?;
+            let mut private = Vec::new();
+            for entry in &entries {
+                if entry.op != OP_SUBRS {
+                    private.extend_from_slice(entry.raw);
+                }
+            }
+            let operand = private.len().checked_add(1)?;
+            encode_offset(0, &mut private)?;
+            append_operator(&mut private, OP_SUBRS)?;
+            (Cow::Owned(private), Some(SubrRelocation { index, operand }))
+        } else {
+            (Cow::Borrowed(original), None)
+        };
+        self.total = self.total.checked_add(data.len())?;
+        let index = self.blocks.len();
+        self.blocks.push(PrivateBlock { data, subrs });
+        self.by_range.insert((offset, size), index);
+        Some(index)
+    }
+
+    fn block_offsets(&self, mut offset: usize) -> Option<(Vec<usize>, usize)> {
+        let mut offsets = Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
+            offsets.push(offset);
+            offset = offset.checked_add(block.data.len())?;
+        }
+        Some((offsets, offset))
+    }
+
+    fn write(&self, output: &mut Vec<u8>) -> Option<()> {
+        let (block_offsets, mut offset) = self.block_offsets(output.len())?;
+        let mut subr_offsets = Vec::with_capacity(self.subrs.len());
+        for data in &self.subrs {
+            subr_offsets.push(offset);
+            offset = offset.checked_add(data.len())?;
+        }
+        for (block, start) in self.blocks.iter().zip(block_offsets) {
+            output.extend_from_slice(&block.data);
+            if let Some(relocation) = &block.subrs {
+                let relative = subr_offsets.get(relocation.index)?.checked_sub(start)?;
+                let encoded = i32::try_from(relative).ok()?.to_be_bytes();
+                let operand = start.checked_add(relocation.operand)?;
+                output
+                    .get_mut(operand..operand.checked_add(4)?)?
+                    .copy_from_slice(&encoded);
+            }
+        }
+        for data in &self.subrs {
+            output.extend_from_slice(data);
+        }
+        (output.len() == offset).then_some(())
     }
 }
 
@@ -496,7 +657,8 @@ const fn top_dict_operator(op: u16) -> bool {
 fn parse_font_dict<'a>(
     bytes: &'a [u8],
     data: &'a [u8],
-    regions: &mut Vec<Range<usize>>,
+    regions: &mut Regions,
+    storage: &mut PrivateStorage<'a>,
 ) -> Option<FontDict<'a>> {
     let entries = parse_dict(data)?;
     if entries.iter().any(|entry| {
@@ -510,68 +672,29 @@ fn parse_font_dict<'a>(
                     | OP_FD_SELECT
                     | OP_SYNTHETIC_BASE
             )
-    }) {
-        return None;
-    }
-    if find_entry(&entries, OP_CHARSTRING_TYPE).is_some_and(|entry| one_integer(entry) != Some(2)) {
+    }) || find_entry(&entries, OP_CHARSTRING_TYPE)
+        .is_some_and(|entry| one_integer(entry) != Some(2))
+    {
         return None;
     }
     let (size, offset) = two_integers(find_entry(&entries, OP_PRIVATE)?)?;
-    let end = offset.checked_add(size)?;
-    let original = bytes.get(offset..end)?;
-    regions.push(offset..end);
-    let private_entries = parse_dict(original)?;
-    if private_entries.iter().any(|entry| {
-        !matches!(
-            entry.op, 6..=11 | 19..=21 | 0x0c09..=0x0c0e | 0x0c11..=0x0c13
-        )
-    }) {
-        return None;
-    }
-    let mut private = original.to_vec();
-    let mut subrs = &[][..];
-    if let Some(entry) = find_entry(&private_entries, OP_SUBRS) {
-        let relative = one_integer(entry)?;
-        if relative < size {
-            return None;
-        }
-        let start = offset.checked_add(relative)?;
-        let index = parse_index(bytes, start)?;
-        subrs = bytes.get(start..index.end)?;
-        regions.push(start..index.end);
-        // Keep all subroutines, but place the INDEX immediately after the
-        // rebuilt private DICT. Its count and bias remain exactly the same.
-        private.clear();
-        for entry in &private_entries {
-            if entry.op != OP_SUBRS {
-                private.extend_from_slice(entry.raw);
-            }
-        }
-        let relative = private.len().checked_add(6)?;
-        encode_offset(relative, &mut private)?;
-        append_operator(&mut private, OP_SUBRS)?;
-    }
-    Some(FontDict {
-        entries,
-        private,
-        subrs,
-    })
+    let private = storage.load_block(bytes, size, offset, regions)?;
+    Some(FontDict { entries, private })
 }
 
-fn disjoint_regions(mut regions: Vec<Range<usize>>) -> bool {
-    // Exact aliases are valid for shared private DICTs or subroutine INDEXes.
-    regions.retain(|range| !range.is_empty());
-    regions.sort_unstable_by_key(|range| (range.start, range.end));
-    regions.dedup();
-    regions.windows(2).all(|pair| pair[0].end <= pair[1].start)
-}
-
-fn build_fd_array(dicts: &[FontDict<'_>], mut private_offset: usize) -> Option<Vec<u8>> {
-    let mut items = Vec::with_capacity(dicts.len());
-    for dict in dicts {
-        items.push(dict.encoded(private_offset)?);
-        private_offset = private_offset.checked_add(dict.len()?)?;
-    }
+fn build_fd_array(
+    dicts: &[FontDict<'_>],
+    storage: &PrivateStorage<'_>,
+    private_offset: usize,
+) -> Option<Vec<u8>> {
+    let (offsets, _) = storage.block_offsets(private_offset)?;
+    let items = dicts
+        .iter()
+        .map(|dict| {
+            let size = storage.blocks.get(dict.private)?.data.len();
+            rebuilt_fd_dict(&dict.entries, size, *offsets.get(dict.private)?)
+        })
+        .collect::<Option<Vec<_>>>()?;
     build_index(&items.iter().map(Vec::as_slice).collect::<Vec<_>>())
 }
 
@@ -592,12 +715,12 @@ pub fn subset_cid_font(bytes: &[u8], requested_cids: &BTreeSet<u16>) -> Option<(
     }
     let name_index = parse_index(bytes, header_size)?;
     let top_index = parse_index(bytes, name_index.end)?;
-    if name_index.items.len() != 1 || top_index.items.len() != 1 {
+    if name_index.count != 1 || top_index.count != 1 {
         return None;
     }
     let string_index = parse_index(bytes, top_index.end)?;
     let global_subrs = parse_index(bytes, string_index.end)?;
-    let top_entries = parse_dict(top_index.items[0])?;
+    let top_entries = parse_dict(top_index.get(0)?)?;
     if find_entry(&top_entries, OP_CHARSTRING_TYPE)
         .is_some_and(|entry| one_integer(entry) != Some(2))
         || find_entry(&top_entries, OP_ROS)?.numbers.len() != 3
@@ -613,52 +736,46 @@ pub fn subset_cid_font(bytes: &[u8], requested_cids: &BTreeSet<u16>) -> Option<(
     let fd_array_offset = one_integer(find_entry(&top_entries, OP_FD_ARRAY)?)?;
     let fd_select_offset = one_integer(find_entry(&top_entries, OP_FD_SELECT)?)?;
     let char_strings = parse_index(bytes, char_strings_offset)?;
-    let glyph_count = char_strings.items.len();
+    let glyph_count = char_strings.count;
     let (charset, charset_end) = parse_charset(bytes, charset_offset, glyph_count)?;
     let present: BTreeSet<_> = charset.iter().copied().collect();
     if !requested_cids.is_subset(&present) {
         return None;
     }
     let fd_array = parse_index(bytes, fd_array_offset)?;
-    let fd_count = fd_array.items.len();
+    let fd_count = fd_array.count;
     if fd_count == 0 || fd_count > 256 {
         return None;
     }
     let (selection, fd_select_end) =
         parse_fd_select(bytes, fd_select_offset, glyph_count, fd_count)?;
-    let mut regions = vec![
+    let mut regions = Regions::default();
+    for range in [
         0..global_subrs.end,
         charset_offset..charset_end,
         char_strings_offset..char_strings.end,
         fd_array_offset..fd_array.end,
         fd_select_offset..fd_select_end,
-    ];
+    ] {
+        regions.insert(range)?;
+    }
     let mut dicts = Vec::with_capacity(fd_count);
-    let mut private_total = 0_usize;
-    for data in fd_array.items {
-        let dict = parse_font_dict(bytes, data, &mut regions)?;
-        private_total = private_total.checked_add(dict.len()?)?;
-        if private_total >= bytes.len() {
+    let mut storage = PrivateStorage::default();
+    for index in 0..fd_count {
+        let dict = parse_font_dict(bytes, fd_array.get(index)?, &mut regions, &mut storage)?;
+        if storage.total >= bytes.len() {
             return None;
         }
         dicts.push(dict);
-    }
-    if !disjoint_regions(regions) {
-        return None;
     }
 
     let mut kept_cids = Vec::new();
     let mut kept_charstrings = Vec::new();
     let mut kept_fds = Vec::new();
-    for (gid, ((&cid, charstring), &fd)) in charset
-        .iter()
-        .zip(&char_strings.items)
-        .zip(&selection)
-        .enumerate()
-    {
+    for (gid, (&cid, &fd)) in charset.iter().zip(&selection).enumerate() {
         if gid == 0 || requested_cids.contains(&cid) {
             kept_cids.push(cid);
-            kept_charstrings.push(*charstring);
+            kept_charstrings.push(char_strings.get(gid)?);
             kept_fds.push(fd);
         }
     }
@@ -672,7 +789,7 @@ pub fn subset_cid_font(bytes: &[u8], requested_cids: &BTreeSet<u16>) -> Option<(
     // All relocated offsets use the same fixed-width DICT encoding; sizing
     // placeholder INDEXes yields exact final offsets in one pass.
     let top_placeholder = build_index(&[rebuilt_top_dict(&top_entries, 0, 0, 0, 0)?.as_slice()])?;
-    let fd_placeholder = build_fd_array(&dicts, 0)?;
+    let fd_placeholder = build_fd_array(&dicts, &storage, 0)?;
     let prefix = name_index
         .end
         .checked_add(top_placeholder.len())?
@@ -682,7 +799,7 @@ pub fn subset_cid_font(bytes: &[u8], requested_cids: &BTreeSet<u16>) -> Option<(
     let char_strings_at = fd_select_at.checked_add(fd_select_bytes.len())?;
     let fd_array_at = char_strings_at.checked_add(char_strings_bytes.len())?;
     let private_at = fd_array_at.checked_add(fd_placeholder.len())?;
-    let output_len = private_at.checked_add(private_total)?;
+    let output_len = private_at.checked_add(storage.total)?;
     let removed = bytes.len().checked_sub(output_len)?;
     if removed == 0 {
         return None;
@@ -695,7 +812,7 @@ pub fn subset_cid_font(bytes: &[u8], requested_cids: &BTreeSet<u16>) -> Option<(
         fd_select_at,
     )?
     .as_slice()])?;
-    let fd = build_fd_array(&dicts, private_at)?;
+    let fd = build_fd_array(&dicts, &storage, private_at)?;
     if top.len() != top_placeholder.len() || fd.len() != fd_placeholder.len() {
         return None;
     }
@@ -707,10 +824,7 @@ pub fn subset_cid_font(bytes: &[u8], requested_cids: &BTreeSet<u16>) -> Option<(
     output.extend_from_slice(&fd_select_bytes);
     output.extend_from_slice(&char_strings_bytes);
     output.extend_from_slice(&fd);
-    for dict in dicts {
-        output.extend_from_slice(&dict.private);
-        output.extend_from_slice(dict.subrs);
-    }
+    storage.write(&mut output)?;
     (output.len() == output_len).then_some((output, removed))
 }
 
@@ -864,6 +978,100 @@ mod tests {
         Ok(())
     }
 
+    fn fixture_fd_dict(source: &[u8], fd: usize) -> Option<&[u8]> {
+        let names = parse_index(source, usize::from(*source.get(2)?))?;
+        let top = parse_index(source, names.end)?;
+        let entries = parse_dict(top.get(0)?)?;
+        let offset = one_integer(find_entry(&entries, OP_FD_ARRAY)?)?;
+        parse_index(source, offset)?.get(fd)
+    }
+
+    fn fixture_private(source: &[u8], fd: usize) -> Option<(usize, usize)> {
+        let entries = parse_dict(fixture_fd_dict(source, fd)?)?;
+        two_integers(find_entry(&entries, OP_PRIVATE)?)
+    }
+
+    #[test]
+    fn exact_private_dictionary_alias_is_preserved_in_subsets() -> TestResult {
+        use write_fonts::read::ps::cff::CffFontRef;
+        let (mut source, _, _) = cid_fixture(3).ok_or("CFF fixture")?;
+        let first = fixture_fd_dict(&source, 0).ok_or("first FD")?.to_vec();
+        let second = fixture_fd_dict(&source, 1).ok_or("second FD")?;
+        let range = source.subslice_range(second).ok_or("FD range")?;
+        assert_eq!(first.len(), range.end - range.start);
+        source[range.start..range.end].copy_from_slice(&first);
+
+        let (output, _) =
+            subset_cid_font(&source, &BTreeSet::from([42, 99])).ok_or("CFF subset")?;
+        let before = CffFontRef::new(&source, 0, None)?;
+        let after = CffFontRef::new(&output, 0, None)?;
+        assert_eq!(fixture_private(&output, 0), fixture_private(&output, 1));
+        for fd in [0, 1] {
+            let original = before.subfont(fd, &[])?;
+            let reduced = after.subfont(fd, &[])?;
+            assert_eq!(original.default_width(), reduced.default_width());
+        }
+        assert_eq!(
+            after.subfont(0, &[])?.subrs_offset(),
+            after.subfont(1, &[])?.subrs_offset()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn different_private_dicts_can_share_one_relocated_subroutine_pool() -> TestResult {
+        use write_fonts::read::ps::{Sid, cff::CffFontRef};
+        let (mut source, _, _) = cid_fixture(0).ok_or("CFF fixture")?;
+        let second_subrs = usize::try_from(
+            CffFontRef::new(&source, 0, None)?
+                .subfont(1, &[])?
+                .subrs_offset(),
+        )?;
+        let (first_size, first_start) = fixture_private(&source, 0).ok_or("first private DICT")?;
+        let entries =
+            parse_dict(&source[first_start..first_start + first_size]).ok_or("private DICT")?;
+        let entry = find_entry(&entries, OP_SUBRS).ok_or("Subrs operator")?;
+        let range = source.subslice_range(entry.raw).ok_or("Subrs range")?;
+        assert_eq!(entry.raw[0], 29);
+        let relative = i32::try_from(second_subrs - first_start)?.to_be_bytes();
+        source[range.start + 1..range.start + 5].copy_from_slice(&relative);
+
+        let (output, _) =
+            subset_cid_font(&source, &BTreeSet::from([42, 99])).ok_or("CFF subset")?;
+        let before = CffFontRef::new(&source, 0, None)?;
+        let after = CffFontRef::new(&output, 0, None)?;
+        assert_ne!(fixture_private(&output, 0), fixture_private(&output, 1));
+        assert_eq!(
+            after.subfont(0, &[])?.subrs_offset(),
+            after.subfont(1, &[])?.subrs_offset()
+        );
+        let original_charset = before.charset().ok_or("source charset")?;
+        let reduced_charset = after.charset().ok_or("output charset")?;
+        for (fd, cid) in [(0, 42), (1, 99)] {
+            let old = original_charset
+                .glyph_id(Sid::new(cid))
+                .ok_or("source glyph")?;
+            let new = reduced_charset
+                .glyph_id(Sid::new(cid))
+                .ok_or("output glyph")?;
+            let old_fd = before.subfont(fd, &[])?;
+            let new_fd = after.subfont(fd, &[])?;
+            assert_eq!(
+                before.evaluate_width(&old_fd, old, &[])?,
+                after.evaluate_width(&new_fd, new, &[])?
+            );
+            assert_eq!(
+                before.evaluate_extents(&old_fd, old, &[])?,
+                after.evaluate_extents(&new_fd, new, &[])?
+            );
+        }
+        assert_ne!(
+            after.subfont(0, &[])?.default_width(),
+            after.subfont(1, &[])?.default_width()
+        );
+        Ok(())
+    }
+
     #[test]
     fn malformed_cid_mappings_are_not_rewritten() -> TestResult {
         let (source, charset, selection) = cid_fixture(0).ok_or("CFF fixture")?;
@@ -883,17 +1091,20 @@ mod tests {
     }
 
     #[test]
-    fn cff_index_round_trip_shape() {
+    fn cff_index_preserves_empty_entries_and_rejects_nonmonotonic_offsets() -> TestResult {
         let items = [b"abc".as_slice(), b"".as_slice(), b"defgh".as_slice()];
-        let encoded = build_index(&items).unwrap_or_default();
-        let parsed = parse_index(&encoded, 0);
-        assert!(parsed.is_some());
-        let parsed = parsed.unwrap_or(CffIndex {
-            items: Vec::new(),
-            end: 0,
-        });
-        assert_eq!(parsed.items, items);
+        let encoded = build_index(&items).ok_or("INDEX fixture")?;
+        let parsed = parse_index(&encoded, 0).ok_or("INDEX parse")?;
+        assert_eq!(parsed.count, items.len());
         assert_eq!(parsed.end, encoded.len());
+        for (index, item) in items.into_iter().enumerate() {
+            assert_eq!(parsed.get(index), Some(item));
+        }
+        assert!(parsed.get(items.len()).is_none());
+        let mut invalid = encoded;
+        invalid[5] = 2;
+        assert!(parse_index(&invalid, 0).is_none());
+        Ok(())
     }
 
     #[test]
