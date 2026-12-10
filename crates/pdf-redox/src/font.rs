@@ -726,16 +726,10 @@ fn resolved_descriptor_program_ref(
 }
 
 fn is_cidfont_type0c_program(document: &EditDocument, program: CowObjectHandle) -> Result<bool> {
-    let Some(object) = document.current_owned_object_cow(program)? else {
+    let Some(object) = document.current_value(program)? else {
         return Ok(false);
     };
-    let OwnedObject::Stream { dictionary, .. } = object.as_ref() else {
-        return Ok(false);
-    };
-    Ok(
-        resolved_name(document, dictionary.get(b"Subtype".as_slice()))?.as_deref()
-            == Some(b"CIDFontType0C"),
-    )
+    Ok(object.is_stream() && object.resolved_name_is(document, b"Subtype", b"CIDFontType0C")?)
 }
 
 fn union_fontfile2_program(
@@ -3129,15 +3123,34 @@ mod tests {
     #[test]
     fn malformed_multiple_descendants_do_not_supply_a_false_glyph_proof() -> Result<()> {
         let mut document = EditDocument::from_bytes(dense_cidfont_fixture()?)?;
+        let program = CowObjectHandle::Existing(ObjectId::new(5, 0));
+        let (before, _) = font_glyph_usage(&document)?;
+        assert_eq!(before.get(&program), Some(&BTreeSet::from([3])));
+
         let descendant = OwnedObject::Reference(CowObjectHandle::Existing(ObjectId::new(7, 0)));
-        document
-            .edit_object(ObjectId::new(6, 0))?
+        let malformed = CowObjectHandle::New(document.add_object(OwnedObject::Dictionary(
+            OwnedDictionary::from([
+                (b"Type".to_vec(), OwnedObject::Name(b"Font".to_vec())),
+                (b"Subtype".to_vec(), OwnedObject::Name(b"Type0".to_vec())),
+                (
+                    b"Encoding".to_vec(),
+                    OwnedObject::Name(b"Identity-H".to_vec()),
+                ),
+                (
+                    b"DescendantFonts".to_vec(),
+                    OwnedObject::array(vec![descendant.clone(), descendant]),
+                ),
+            ]),
+        )));
+        let fonts = document
+            .edit_object(ObjectId::new(3, 0))?
             .as_dictionary_mut()
-            .ok_or_else(|| Error::Invalid("fixture font missing".into()))?
-            .insert(
-                b"DescendantFonts".to_vec(),
-                OwnedObject::array(vec![descendant.clone(), descendant]),
-            );
+            .and_then(|page| page.get_mut(b"Resources".as_slice()))
+            .and_then(OwnedObject::as_dictionary_mut)
+            .and_then(|resources| resources.get_mut(b"Font".as_slice()))
+            .and_then(OwnedObject::as_dictionary_mut)
+            .ok_or_else(|| Error::Invalid("fixture font resources missing".into()))?;
+        fonts.insert(b"Malformed".to_vec(), OwnedObject::Reference(malformed));
         let (identity, _) = font_glyph_usage(&document)?;
         assert!(identity.is_empty());
         Ok(())

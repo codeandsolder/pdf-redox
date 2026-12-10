@@ -657,10 +657,10 @@ impl PlannedScan {
                 let Some(stream) = document.resolve_current_value(value)? else {
                     return Ok(true);
                 };
-                let Ok(content) = document.decoded_stream_value(&stream) else {
+                let Ok(content) = document.content_snapshot(&stream) else {
                     return Ok(true);
                 };
-                std::sync::Arc::new(content)
+                content
             }
         };
         let mut scanner = GlyphUsageScanner {
@@ -1113,6 +1113,21 @@ mod tests {
         assert_eq!(identity.get(&program(20)), Some(&BTreeSet::from([1, 2])));
         assert_eq!(identity.get(&program(21)), Some(&BTreeSet::from([1, 2])));
         Ok(())
+    }
+
+    #[test]
+    fn raw_literal_cr_decoder_preserves_raw_bytes_and_pdf_escapes() {
+        let raw = b"[(A\\(B\\)) 10 (\x02\r) (\\101\\n)]";
+        assert!(raw_operand_contains_unescaped_literal_cr(raw));
+        assert_eq!(
+            decode_raw_literal_strings_preserving_cr(raw),
+            Some(vec![b"A(B)".to_vec(), b"\x02\r".to_vec(), b"A\n".to_vec()])
+        );
+        assert!(!raw_operand_contains_unescaped_literal_cr(b"(\\rB)"));
+        assert!(!raw_operand_contains_unescaped_literal_cr(b"(A)\r(B)"));
+        assert!(!raw_operand_contains_unescaped_literal_cr(b"(A\\\rB)"));
+        assert_eq!(decode_raw_literal_strings_preserving_cr(b"(A\r\nB)"), None);
+        assert_eq!(decode_raw_literal_strings_preserving_cr(b"(\\777)"), None);
     }
 
     #[test]
