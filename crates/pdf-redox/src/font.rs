@@ -91,6 +91,11 @@ fn sfnt_for_pdf_rendering(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
 fn composite_components(glyph: &[u8]) -> Option<Vec<u16>> {
     use write_fonts::read::{FontData, FontRead, tables::glyf::Glyph};
 
+    // Empty glyphs are a valid loca interval, including an empty .notdef.
+    // They have no component edges and must not invalidate sparse union.
+    if glyph.is_empty() {
+        return Some(Vec::new());
+    }
     let glyph = Glyph::read(FontData::new(glyph)).ok()?;
     match glyph {
         Glyph::Simple(_) => Some(Vec::new()),
@@ -133,10 +138,14 @@ pub fn sparse_cid_union_skeleton_hash(bytes: &[u8]) -> Option<[u8; 32]> {
         return None;
     }
     let mut tables = Vec::new();
+    let mut seen = BTreeSet::new();
     let mut required = [false; 6];
     for record in font.table_directory().table_records() {
         let tag = record.tag();
-        let mut data = font.data_for_tag(tag)?.as_bytes().to_vec();
+        if !seen.insert(tag) {
+            return None;
+        }
+        let data = font.data_for_tag(tag)?.as_bytes();
         match &tag.to_be_bytes() {
             b"glyf" => {
                 required[0] = true;
@@ -151,7 +160,6 @@ pub fn sparse_cid_union_skeleton_hash(bytes: &[u8]) -> Option<[u8; 32]> {
                 if data.len() < 54 {
                     return None;
                 }
-                data[8..12].fill(0);
             }
             b"maxp" => required[3] = true,
             b"hhea" => required[4] = true,
@@ -170,7 +178,13 @@ pub fn sparse_cid_union_skeleton_hash(bytes: &[u8]) -> Option<[u8; 32]> {
     for (tag, data) in tables {
         hasher.update(tag.to_be_bytes());
         hasher.update((data.len() as u64).to_le_bytes());
-        hasher.update(data);
+        if tag.to_be_bytes() == *b"head" {
+            hasher.update(&data[..8]);
+            hasher.update([0; 4]);
+            hasher.update(&data[12..]);
+        } else {
+            hasher.update(data);
+        }
     }
     Some(hasher.finalize().into())
 }
@@ -296,7 +310,7 @@ fn sfnt_union_sparse_glyphs(fonts: &[(&[u8], &BTreeSet<u16>)]) -> Option<Vec<u8>
         _ => return None,
     };
 
-    let mut union_glyphs = vec![None::<Vec<u8>>; glyph_count];
+    let mut union_glyphs = vec![None::<&[u8]>; glyph_count];
     for (font, _) in fonts {
         if sparse_cid_union_skeleton_hash(font)? != base_hash {
             return None;
@@ -313,9 +327,9 @@ fn sfnt_union_sparse_glyphs(fonts: &[(&[u8], &BTreeSet<u16>)]) -> Option<Vec<u8>
                 continue;
             }
             match &union_glyphs[gid] {
-                Some(existing) if existing.as_slice() != glyph => return None,
+                Some(existing) if *existing != glyph => return None,
                 Some(_) => {}
-                None => union_glyphs[gid] = Some(glyph.to_vec()),
+                None => union_glyphs[gid] = Some(glyph),
             }
         }
     }
@@ -342,7 +356,7 @@ fn sfnt_union_sparse_glyphs(fonts: &[(&[u8], &BTreeSet<u16>)]) -> Option<Vec<u8>
                 continue;
             }
             let source_glyph = glyf.get(offsets[gid]..offsets[gid + 1])?;
-            let union_glyph = union_glyphs[gid].as_deref().unwrap_or_default();
+            let union_glyph = union_glyphs[gid].unwrap_or_default();
             if source_glyph != union_glyph {
                 return None;
             }
@@ -1506,51 +1520,46 @@ fn tiling_pattern_handles(document: &EditDocument) -> Result<Vec<CowObjectHandle
     Ok(patterns)
 }
 
-fn collect_type3_font_dictionaries(
-    document: &EditDocument,
-    object: &OwnedObject,
-    fonts: &mut Vec<OwnedDictionary>,
-) -> Result<()> {
-    match object {
-        OwnedObject::Dictionary(dictionary) | OwnedObject::Stream { dictionary, .. } => {
-            if resolved_name(document, dictionary.get(b"Subtype".as_slice()))?.as_deref()
-                == Some(b"Type3")
-            {
-                fonts.push(dictionary.clone());
-            }
-            for value in dictionary.values() {
-                if !matches!(value, OwnedObject::Reference(_)) {
-                    collect_type3_font_dictionaries(document, value, fonts)?;
-                }
-            }
+#[derive(Default)]
+struct Type3FontDictionaries {
+    fonts: Vec<OwnedDictionary>,
+}
+
+impl DirectObjectVisitor for Type3FontDictionaries {
+    fn visit_dictionary(
+        &mut self,
+        document: &EditDocument,
+        _: CowObjectHandle,
+        _: &[DirectPathStep],
+        dictionary: DirectDictionaryView<'_, '_>,
+    ) -> Result<DirectWalkControl> {
+        if dictionary.resolved_name_is(document, b"Subtype", b"Type3")? {
+            // Only these two entries are needed by glyph-scope scanning.
+            // Retain references and materialize their direct definitions,
+            // not unrelated font data or arbitrary surrounding COS trees.
+            self.fonts.push(
+                [b"Resources".as_slice(), b"CharProcs"]
+                    .into_iter()
+                    .filter_map(|key| {
+                        dictionary
+                            .raw_value(key)
+                            .map(|value| (key.to_vec(), value.into_cow().into_owned()))
+                    })
+                    .collect(),
+            );
         }
-        OwnedObject::Array(values) => {
-            for value in values {
-                if !matches!(value, OwnedObject::Reference(_)) {
-                    collect_type3_font_dictionaries(document, value, fonts)?;
-                }
-            }
-        }
-        OwnedObject::Reference(_)
-        | OwnedObject::Null
-        | OwnedObject::Boolean(_)
-        | OwnedObject::Integer(_)
-        | OwnedObject::Real(_)
-        | OwnedObject::Name(_)
-        | OwnedObject::String(_) => {}
+        Ok(DirectWalkControl::Descend)
     }
-    Ok(())
+
+    fn visit_source_stream_length(&self) -> bool {
+        false
+    }
 }
 
 fn type3_font_dictionaries(document: &EditDocument) -> Result<Vec<OwnedDictionary>> {
-    let mut fonts = Vec::new();
-    for handle in document.reachable_output_objects()? {
-        let Some(object) = document.current_owned_object_cow(handle)? else {
-            continue;
-        };
-        collect_type3_font_dictionaries(document, &object, &mut fonts)?;
-    }
-    Ok(fonts)
+    let mut visitor = Type3FontDictionaries::default();
+    walk_direct_output_objects(document, &mut visitor)?;
+    Ok(visitor.fonts)
 }
 
 fn poison_font_usage_scope(
@@ -1933,73 +1942,6 @@ struct DenseCidProgramUsers {
     unsafe_mapping: bool,
 }
 
-fn collect_dense_cidfont_users_from_object(
-    document: &EditDocument,
-    object: &OwnedObject,
-    users: &mut HashMap<CowObjectHandle, DenseCidProgramUsers>,
-) -> Result<()> {
-    match object {
-        OwnedObject::Dictionary(dictionary) | OwnedObject::Stream { dictionary, .. } => {
-            if resolved_name(document, dictionary.get(b"Subtype".as_slice()))?.as_deref()
-                == Some(b"CIDFontType2")
-                && let Some(program) =
-                    descriptor_program_ref(document, dictionary.get(b"FontDescriptor".as_slice()))?
-            {
-                let entry = users.entry(program).or_default();
-                match dictionary.get(b"CIDToGIDMap".as_slice()) {
-                    Some(OwnedObject::Reference(map))
-                        if document
-                            .current_value(*map)?
-                            .is_some_and(|object| object.is_stream()) =>
-                    {
-                        entry.maps.insert(*map);
-                    }
-                    _ => entry.unsafe_mapping = true,
-                }
-            }
-            for value in dictionary.values() {
-                if !matches!(value, OwnedObject::Reference(_)) {
-                    collect_dense_cidfont_users_from_object(document, value, users)?;
-                }
-            }
-        }
-        OwnedObject::Array(values) => {
-            for value in values {
-                if !matches!(value, OwnedObject::Reference(_)) {
-                    collect_dense_cidfont_users_from_object(document, value, users)?;
-                }
-            }
-        }
-        OwnedObject::Null
-        | OwnedObject::Boolean(_)
-        | OwnedObject::Integer(_)
-        | OwnedObject::Real(_)
-        | OwnedObject::Name(_)
-        | OwnedObject::String(_)
-        | OwnedObject::Reference(_) => {}
-    }
-    Ok(())
-}
-
-fn dense_cid_program_users(
-    document: &EditDocument,
-) -> Result<HashMap<CowObjectHandle, DenseCidProgramUsers>> {
-    let mut users = HashMap::new();
-    for handle in document.reachable_output_objects()? {
-        let Some(object) = document.current_owned_object_cow(handle)? else {
-            continue;
-        };
-        collect_dense_cidfont_users_from_object(document, &object, &mut users)?;
-    }
-    Ok(users)
-}
-
-fn current_font_program_usage(
-    document: &EditDocument,
-) -> Result<HashMap<CowObjectHandle, FontProgramUsage>> {
-    Ok(collect_font_usage_graph(document)?.program_usage())
-}
-
 fn decoded_u16_mapping(
     document: &EditDocument,
     handle: CowObjectHandle,
@@ -2077,8 +2019,8 @@ pub fn dense_compact_cidfont_type2_programs(
     document: &mut EditDocument,
     flate_level: crate::FlateLevel,
 ) -> Result<FontOptimizationStats> {
-    let program_usage = current_font_program_usage(document)?;
-    dense_compact_cidfont_type2_programs_with_usage(document, flate_level, &program_usage, None)
+    let graph = collect_font_usage_graph(document)?;
+    dense_compact_cidfont_type2_programs_with_graph(document, flate_level, &graph)
 }
 
 pub fn dense_compact_cidfont_type2_programs_with_graph(
@@ -2091,7 +2033,7 @@ pub fn dense_compact_cidfont_type2_programs_with_graph(
         document,
         flate_level,
         &program_usage,
-        Some(&graph.dense_cid_program_users),
+        &graph.dense_cid_program_users,
     )
 }
 
@@ -2103,15 +2045,8 @@ fn dense_compact_cidfont_type2_programs_with_usage(
     document: &mut EditDocument,
     flate_level: crate::FlateLevel,
     program_usage: &HashMap<CowObjectHandle, FontProgramUsage>,
-    users_hint: Option<&HashMap<CowObjectHandle, DenseCidProgramUsers>>,
+    users: &HashMap<CowObjectHandle, DenseCidProgramUsers>,
 ) -> Result<FontOptimizationStats> {
-    let fresh_users;
-    let users = if let Some(users) = users_hint {
-        users
-    } else {
-        fresh_users = dense_cid_program_users(document)?;
-        &fresh_users
-    };
     if users.is_empty() {
         return Ok(FontOptimizationStats::default());
     }
@@ -3685,6 +3620,40 @@ mod tests {
         let glyf = glyf.offset_data().as_bytes();
         assert_eq!(&glyf[offsets[1]..offsets[2]], glyph1.as_slice());
         assert_eq!(&glyf[offsets[2]..offsets[3]], glyph2.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_cid_union_preserves_empty_notdef_and_addressable_empty_glyphs() -> Result<()> {
+        use write_fonts::read::{FontRef, TableProvider};
+        let bbox = [0_i16, 0, 100, 100];
+        let glyph1 = simple_test_glyph(1);
+        let glyph2 = simple_test_glyph(2);
+        let left = sparse_union_test_font(&[None, Some(glyph1.clone()), None, None], bbox)?;
+        let right = sparse_union_test_font(&[None, None, Some(glyph2.clone()), None], bbox)?;
+        let left_used = BTreeSet::from([1_u16, 3]);
+        let right_used = BTreeSet::from([2_u16, 3]);
+        let union = sfnt_union_sparse_glyphs(&[(&left, &left_used), (&right, &right_used)])
+            .ok_or_else(|| Error::Invalid("empty glyphs must not block union".into()))?;
+        let offsets = sfnt_glyph_offsets(&union)
+            .ok_or_else(|| Error::Invalid("invalid union loca".into()))?;
+        let font = FontRef::new(&union).map_err(|error| Error::Invalid(error.to_string()))?;
+        let glyf = font
+            .glyf()
+            .map_err(|error| Error::Invalid(error.to_string()))?
+            .offset_data()
+            .as_bytes();
+        assert_eq!(offsets[0], offsets[1]);
+        assert_eq!(&glyf[offsets[1]..offsets[2]], glyph1);
+        assert_eq!(&glyf[offsets[2]..offsets[3]], glyph2);
+        assert_eq!(offsets[3], offsets[4]);
+
+        // If a glyph is empty in a program that actually addresses it, it
+        // must not acquire another program's nonempty outline.
+        let conflicting = BTreeSet::from([1_u16, 2]);
+        assert!(
+            sfnt_union_sparse_glyphs(&[(&left, &conflicting), (&right, &right_used)]).is_none()
+        );
         Ok(())
     }
 
