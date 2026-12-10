@@ -3,8 +3,9 @@ use crate::images::ImageResizeTarget;
 use crate::{
     Result,
     content::{
-        object_subtype, page_content, page_user_unit, page_xobject_bindings, resolved_number,
-        resolved_number_array, resource_xobject_bindings,
+        object_subtype, page_user_unit, page_xobject_bindings, resolved_number,
+        resolved_number_array, resource_xobject_bindings, verified_form_content,
+        verified_page_content,
     },
 };
 use num_traits::ToPrimitive;
@@ -271,7 +272,10 @@ fn cow_scan_form(
         if !scope_complete {
             *state.complete = false;
         }
-        let content = document.decoded_stream_data(form)?;
+        let Some(content) = verified_form_content(document, form)? else {
+            *state.complete = false;
+            return Ok(());
+        };
         let mut scanner = CowPlacementScanner::new(xobjects, base_ctm, scope_complete);
         if scanner.scan(&content).is_err() || !scanner.complete {
             *state.complete = false;
@@ -401,7 +405,10 @@ pub fn plan_print_downsampling(
         let mut base_ctm = Matrix::default();
         let user_unit = page_user_unit(document, page)?.unwrap_or(1.0);
         base_ctm.scale(user_unit, user_unit);
-        let content = page_content(document, page)?;
+        let Some(content) = verified_page_content(document, page)? else {
+            complete = false;
+            continue;
+        };
         let mut scanner = CowPlacementScanner::new(xobjects, base_ctm, scope_complete);
         if scanner.scan(&content).is_err() || !scanner.complete {
             complete = false;

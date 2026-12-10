@@ -4,7 +4,7 @@
 use crate::{
     EditDocument, Error, GlyphCatalog, GlyphLabelReport, GlyphLabels, GlyphTemplate, ObjectHandle,
     Result,
-    content::{decoded_content_value, effective_page_resources, replace_page_content_flate},
+    content::{effective_page_resources, replace_page_content_flate},
     digest::sha256_hex,
     geometry::compose_affine_matrix,
     source::{CurrentValue, NumericValue},
@@ -219,7 +219,7 @@ fn verify_glyph_resources(
             .resolved_entry(document, &name)?
             .filter(CurrentValue::is_stream)
             .ok_or_else(|| invalid("missing Type3 glyph program"))?;
-        if document.decoded_stream_value(&stream)? != glyph.charproc.as_bytes() {
+        if document.verified_lossless_stream_value(&stream)? != glyph.charproc.as_bytes() {
             return Err(invalid("glyph program does not match catalog"));
         }
     }
@@ -426,7 +426,11 @@ pub fn apply_glyph_labels(
         let Some(contents) = dict.get(b"Contents".as_slice()) else {
             continue;
         };
-        let decoded = decoded_content_value(&doc, crate::source::CurrentValue::Owned(contents))?;
+        let decoded = crate::content::decoded_content_value_with_mode(
+            &doc,
+            crate::source::CurrentValue::Owned(contents),
+            crate::source::ContentDecodeMode::VerifiedLosslessFilters,
+        )?;
         if let Some(rewritten) =
             amend_page(&decoded, page_index + 1, &context, &mut seen, &mut report)?
         {

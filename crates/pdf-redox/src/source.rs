@@ -1475,6 +1475,7 @@ impl EditDocument {
     }
 
     /// Decode a current indirect stream through the standalone filter-codec bridge.
+    #[cfg(test)]
     pub(crate) fn decoded_stream_data(&self, handle: ObjectHandle) -> Result<Vec<u8>> {
         let Some(stream) = self.current_value(handle)? else {
             return Err(Error::Invalid(
@@ -1552,6 +1553,7 @@ impl EditDocument {
     }
 
     /// Resolve a page/Form content reference without copying shared bytes.
+    #[cfg(test)]
     pub(crate) fn content_read(&self, handle: ObjectHandle) -> Result<Option<ContentRead<'_>>> {
         self.content_read_with_mode(handle, ContentDecodeMode::Recovering)
     }
@@ -1582,6 +1584,7 @@ impl EditDocument {
     }
 
     /// Read decoded content as a stable snapshot, including after later edits.
+    #[cfg(test)]
     pub(crate) fn decoded_content_stream_data(&self, handle: ObjectHandle) -> Result<Arc<Vec<u8>>> {
         match self.content_read(handle)? {
             Some(ContentRead::Bytes(bytes)) => Ok(bytes),

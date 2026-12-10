@@ -702,7 +702,12 @@ fn analyze_page_content(
     out: &mut ContentAnalysisStats,
 ) -> Result<()> {
     for &page in pages {
-        let content = page_content(document, page)?;
+        let verified = crate::content::verified_page_content(document, page)?;
+        let complete_decode = verified.is_some();
+        let content = match verified {
+            Some(content) => content,
+            None => page_content(document, page)?,
+        };
         let resources = page_resources(document, page)?.unwrap_or_default();
         let mut classifier = crate::page_representation::begin_page_classifier(document, page)?;
         let mut page_stats = PageInstructionCounter::default();
@@ -716,7 +721,8 @@ fn analyze_page_content(
             Some(&resources),
         )?;
         if let Some(classifier) = classifier {
-            out.representation.record(classifier.finish(incomplete));
+            out.representation
+                .record(classifier.finish(incomplete || !complete_decode));
         } else {
             out.representation.record_unknown_page();
         }
@@ -742,7 +748,7 @@ fn analyze_page_content(
         out.page_max_text_shows = out.page_max_text_shows.max(page_stats.text_shows);
         out.page_incomplete_parse_count = out
             .page_incomplete_parse_count
-            .saturating_add(usize::from(incomplete));
+            .saturating_add(usize::from(incomplete || !complete_decode));
     }
     out.representation.finish_document();
     Ok(())

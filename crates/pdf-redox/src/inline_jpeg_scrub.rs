@@ -505,7 +505,10 @@ pub fn scrub_inline_jpegs(
         let Some(value) = target.current(document)? else {
             continue;
         };
-        let Ok(content) = document.content_snapshot(&value) else {
+        let Ok(content) = document.content_snapshot_with_mode(
+            &value,
+            crate::source::ContentDecodeMode::VerifiedLosslessFilters,
+        ) else {
             continue;
         };
         let Some(content) = scrub_content(document, &content, aggressive) else {

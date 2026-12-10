@@ -1,4 +1,4 @@
-use crate::content::page_content_if_present;
+use crate::content::verified_page_content_if_present;
 use crate::content_stream::{instruction_number_array, operand_name};
 use crate::ext_gstate::ext_gstate_semantics;
 use crate::geometry::Matrix;
@@ -1006,7 +1006,7 @@ pub fn rasterize_pathological_microstrokes(
     let flate_level = goal.flate_level();
     let mut stats = MicrostrokeRasterStats::default();
     for &page in pages {
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         let resources = effective_page_resources(document, page)?;

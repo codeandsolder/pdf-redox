@@ -1,8 +1,8 @@
 use crate::{
     EditDocument, ObjectHandle, OwnedDictionary, OwnedObject, Result,
     content::{
-        form_content, form_resources, page_content, page_resources, resolved_dictionary,
-        xobject_handles,
+        form_resources, page_resources, resolved_dictionary, verified_form_content,
+        verified_page_content, xobject_handles,
     },
     content_stream::resource_type_for_operator,
     raster_layout::RasterLayoutStats,
@@ -148,7 +148,7 @@ fn extend_borrowed_form_usage(
     resources: &OwnedDictionary,
     root_usage: &DetachedResourceUsage,
     used_by_type: &mut ResourceNamesByType,
-) -> Result<()> {
+) -> Result<bool> {
     let mut pending = VecDeque::new();
     let mut seen = BTreeSet::new();
     let xobjects = xobject_handles(document, resources)?;
@@ -166,11 +166,11 @@ fn extend_borrowed_form_usage(
         if form_resources(document, form)?.is_some() {
             continue;
         }
-        let Ok(content) = form_content(document, form) else {
-            continue;
+        let Some(content) = verified_form_content(document, form)? else {
+            return Ok(false);
         };
         let Some(usage) = scan(&content) else {
-            continue;
+            return Ok(false);
         };
         extend_names_by_type(used_by_type, &usage.names_by_resource_type);
         if let Some(names) = usage.names_by_resource_type.get(b"XObject".as_slice()) {
@@ -181,7 +181,7 @@ fn extend_borrowed_form_usage(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn resource_entry_used(
@@ -263,7 +263,9 @@ pub fn prune_xobject_candidates_for_content(
         return Ok((resources, 0));
     };
     let mut names_by_type = usage.names_by_resource_type.clone();
-    extend_borrowed_form_usage(document, &resources, &usage, &mut names_by_type)?;
+    if !extend_borrowed_form_usage(document, &resources, &usage, &mut names_by_type)? {
+        return Ok((resources, 0));
+    }
 
     let Some(value) = resources.get(b"XObject".as_slice()).cloned() else {
         return Ok((resources, 0));
@@ -336,14 +338,16 @@ pub fn prune_resources(
         let Some(resources) = form_resources(document, form)? else {
             continue;
         };
-        let Ok(content) = form_content(document, form) else {
+        let Some(content) = verified_form_content(document, form)? else {
             continue;
         };
         let Some(usage) = scan(&content) else {
             continue;
         };
         let mut names_by_type = usage.names_by_resource_type.clone();
-        extend_borrowed_form_usage(document, &resources, &usage, &mut names_by_type)?;
+        if !extend_borrowed_form_usage(document, &resources, &usage, &mut names_by_type)? {
+            continue;
+        }
         let (resources, pruned) = pruned_resources(document, resources, &names_by_type, None)?;
         stats.merge(pruned);
         install_form_resources(document, form, resources)?;
@@ -353,14 +357,16 @@ pub fn prune_resources(
         let Some(resources) = page_resources(document, page)? else {
             continue;
         };
-        let Ok(content) = page_content(document, page) else {
+        let Some(content) = verified_page_content(document, page)? else {
             continue;
         };
         let Some(usage) = scan(&content) else {
             continue;
         };
         let mut names_by_type = usage.names_by_resource_type.clone();
-        extend_borrowed_form_usage(document, &resources, &usage, &mut names_by_type)?;
+        if !extend_borrowed_form_usage(document, &resources, &usage, &mut names_by_type)? {
+            continue;
+        }
         let (resources, pruned) = pruned_resources(document, resources, &names_by_type, None)?;
         stats.merge(pruned);
         install_page_resources(document, page, resources)?;

@@ -48,7 +48,12 @@ pub fn visit_decoded_content_chunks<'a>(
     value: CurrentValue<'a>,
     visit: impl FnMut(DecodedContentChunk<'a>) -> Result<()>,
 ) -> Result<()> {
-    visit_decoded_content_chunks_with_mode(document, value, ContentDecodeMode::Recovering, visit)
+    visit_decoded_content_chunks_with_mode(
+        document,
+        value,
+        ContentDecodeMode::VerifiedLosslessFilters,
+        visit,
+    )
 }
 
 fn visit_decoded_content_chunks_with_mode<'a>(
@@ -104,6 +109,10 @@ fn visit_decoded_content_chunks_with_mode<'a>(
         } else if value.is_stream() {
             let decoded = document.content_snapshot_with_mode(&value, mode)?;
             visit(DecodedContentChunk::Direct(value, decoded))?;
+        } else if mode == ContentDecodeMode::VerifiedLosslessFilters && !value.is_null() {
+            return Err(crate::Error::Invalid(
+                "non-stream value in page contents".into(),
+            ));
         }
     }
     Ok(())
@@ -128,6 +137,27 @@ pub fn decoded_content_value_with_mode(
         Ok(())
     })?;
     Ok(output.unwrap_or_default())
+}
+
+/// Recoverable input failures invalidate proof, without hiding overlay or
+/// writer invariants. A missing proof is not an empty content stream.
+pub fn content_evidence<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(crate::Error::Invalid(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn verified_content_value(
+    document: &EditDocument,
+    value: CurrentValue<'_>,
+) -> Result<Option<Arc<Vec<u8>>>> {
+    content_evidence(decoded_content_value_with_mode(
+        document,
+        value,
+        ContentDecodeMode::VerifiedLosslessFilters,
+    ))
 }
 
 pub fn append_decoded_content(out: &mut Option<Arc<Vec<u8>>>, decoded: Arc<Vec<u8>>) {
@@ -297,6 +327,58 @@ pub fn page_content(document: &EditDocument, page: ObjectHandle) -> Result<Arc<V
     Ok(page_content_if_present(document, page)?.unwrap_or_default())
 }
 
+/// Content proof for a page with an explicit Contents entry. Absent or
+/// unverified content has no rewrite candidate.
+pub fn verified_page_content_if_present(
+    document: &EditDocument,
+    page: ObjectHandle,
+) -> Result<Option<Arc<Vec<u8>>>> {
+    let Some(page) = document.current_value(page)? else {
+        return Ok(None);
+    };
+    let Some(contents) = page.dictionary_entry(b"Contents") else {
+        return Ok(None);
+    };
+    verified_content_value(document, contents)
+}
+
+/// A valid blank page has empty verified content. An undecodable page does not.
+pub fn verified_page_content(
+    document: &EditDocument,
+    page: ObjectHandle,
+) -> Result<Option<Arc<Vec<u8>>>> {
+    let Some(page) = document.current_value(page)? else {
+        return Ok(None);
+    };
+    if !page.is_dictionary() {
+        return Ok(None);
+    }
+    match page.dictionary_entry(b"Contents") {
+        Some(contents) => verified_content_value(document, contents),
+        None => Ok(Some(Arc::default())),
+    }
+}
+
+/// A Form must resolve to a stream, and every byte-filter stage must complete.
+pub fn verified_form_content(
+    document: &EditDocument,
+    form: ObjectHandle,
+) -> Result<Option<Arc<Vec<u8>>>> {
+    let Some(value) = document.current_value(form)? else {
+        return Ok(None);
+    };
+    let Some(stream) = document.resolve_current_value(value)? else {
+        return Ok(None);
+    };
+    if !stream.is_stream() {
+        return Ok(None);
+    }
+    content_evidence(
+        document.content_snapshot_with_mode(&stream, ContentDecodeMode::VerifiedLosslessFilters),
+    )
+}
+
+#[cfg(test)]
 pub fn form_content(document: &EditDocument, form: ObjectHandle) -> Result<Arc<Vec<u8>>> {
     document.decoded_content_stream_data(form)
 }
@@ -549,7 +631,7 @@ pub fn replace_page_content_flate(
 
 pub fn normalize_page_contents(document: &mut EditDocument, pages: &[ObjectHandle]) -> Result<()> {
     for &page in pages {
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         let Some(normalized) = crate::content_stream::normalize_content_stream(&decoded, |_, _| {})

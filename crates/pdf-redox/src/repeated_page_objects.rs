@@ -1,7 +1,9 @@
 use crate::geometry::Matrix;
 use crate::{
     EditDocument, ObjectHandle as CowObjectHandle, Result,
-    content::{PageRewriteResult, page_content, page_xobject_bindings, replace_page_content},
+    content::{
+        PageRewriteResult, page_xobject_bindings, replace_page_content, verified_page_content,
+    },
 };
 use num_traits::ToPrimitive;
 use smallvec::SmallVec;
@@ -519,7 +521,9 @@ pub fn repeated_page_objects_prefix_possible(
     let seed_pages = pages.len().min(MIN_SUPPORT_PAGES.saturating_add(1));
     let mut candidates = Vec::new();
     for (page_index, &page) in pages.iter().take(seed_pages).enumerate() {
-        let content = page_content(document, page)?;
+        let Some(content) = verified_page_content(document, page)? else {
+            continue;
+        };
         let xobjects = page_xobject_bindings(document, page)?.handles;
         let mut scanner = PageScanner::new(page_index, &xobjects);
         if scanner.scan(&content).is_ok() {
@@ -542,7 +546,10 @@ pub fn remove_repeated_page_objects(
     let mut candidates = Vec::new();
     let seed_pages = pages.len().min(MIN_SUPPORT_PAGES.saturating_add(1));
     for (page_index, &page) in pages.iter().take(seed_pages).enumerate() {
-        let content = page_content(document, page)?;
+        let Some(content) = verified_page_content(document, page)? else {
+            contents.push(std::sync::Arc::default());
+            continue;
+        };
         let xobjects = page_xobject_bindings(document, page)?.handles;
         let mut scanner = PageScanner::new(page_index, &xobjects);
         if scanner.scan(&content).is_ok() {
@@ -558,7 +565,10 @@ pub fn remove_repeated_page_objects(
         return Ok(PageRewriteResult::default());
     }
     for (page_index, &page) in pages.iter().enumerate().skip(seed_pages) {
-        let content = page_content(document, page)?;
+        let Some(content) = verified_page_content(document, page)? else {
+            contents.push(std::sync::Arc::default());
+            continue;
+        };
         let xobjects = page_xobject_bindings(document, page)?.handles;
         let mut scanner = PageScanner::new(page_index, &xobjects);
         if scanner.scan(&content).is_ok() {

@@ -9,7 +9,7 @@ use super::{
     outlined_glyph_font_dictionary, outlined_glyph_font_name, replace_page_content,
     resolved_dictionary,
 };
-use crate::content::page_content_if_present;
+use crate::content::verified_page_content_if_present;
 use crate::geometry::compose_affine_matrix;
 use crate::glyph_catalog::{GlyphCatalog, GlyphOccurrence, GlyphTemplate};
 use sha2::{Digest as _, Sha256};
@@ -608,7 +608,7 @@ fn collect_sources(
     let mut shapes = Vec::<Shape>::new();
     let mut fills = Vec::<CompoundFill>::new();
     for (actual_page_index, &page) in pages.iter().enumerate() {
-        let Some(decoded) = page_content_if_present(doc, page)? else {
+        let Some(decoded) = verified_page_content_if_present(doc, page)? else {
             continue;
         };
         let Some((found, found_fills)) = collect_compound(&decoded) else {

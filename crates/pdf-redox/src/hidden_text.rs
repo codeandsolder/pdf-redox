@@ -2,6 +2,7 @@ use crate::config::HiddenTextPolicy;
 use crate::content::{
     PageRewriteResult, effective_page_resources, page_box_numbers, page_content,
     replace_page_content, resolved_dictionary, resolved_name, resolved_number_value,
+    verified_page_content,
 };
 use crate::geometry::{Matrix, Rect, Rectangle};
 use crate::report::{
@@ -1062,6 +1063,7 @@ struct PageScan {
 
 #[derive(Debug, Clone)]
 struct ScannedPage {
+    complete: bool,
     content: std::sync::Arc<Vec<u8>>,
     scan: PageScan,
 }
@@ -1344,7 +1346,8 @@ pub fn analyze_hidden_text(document: &EditDocument) -> Result<Vec<HiddenTextFind
     let pages = document.page_handles()?;
     let mut findings = Vec::new();
     for (index, page) in pages.into_iter().enumerate() {
-        let scanned = scan_page(document, page, index + 1, &ocg)?;
+        let content = page_content(document, page)?;
+        let scanned = scan_page(document, page, index + 1, &ocg, content)?;
         findings.extend(
             scanned
                 .scan
@@ -1367,10 +1370,17 @@ pub fn apply_hidden_text_policy(
     let ocg = optional_content_state(document)?;
     let mut stats = HiddenTextApplyStats::default();
     for (index, &page) in pages.iter().enumerate() {
+        let Some(content) = verified_page_content(document, page)? else {
+            continue;
+        };
         let ScannedPage {
+            complete,
             content: decoded,
             mut scan,
-        } = scan_page(document, page, index + 1, &ocg)?;
+        } = scan_page(document, page, index + 1, &ocg, content)?;
+        if !complete {
+            continue;
+        }
         scan.findings
             .retain(|finding| policy.should_remove(&finding.public));
         if scan.findings.is_empty() {
@@ -1488,12 +1498,16 @@ pub fn remove_large_diagonal_text(
 ) -> Result<HiddenTextApplyStats> {
     let mut stats = HiddenTextApplyStats::default();
     for &page in pages {
-        let decoded = page_content(document, page)?;
+        let Some(decoded) = verified_page_content(document, page)? else {
+            continue;
+        };
         if !may_contain_diagonal_text_transform(&decoded) {
             continue;
         }
         let mut scanner = LargeDiagonalTextScanner::default();
-        let _incomplete = scanner.scan(&decoded)?;
+        if scanner.scan(&decoded)? {
+            continue;
+        }
         let mut ranges = scanner.selected_ranges();
         if ranges.is_empty() {
             continue;
@@ -1522,10 +1536,17 @@ pub fn prune_physically_hidden_text(
         if candidate_pages.is_some_and(|pages| !pages.contains(&page)) {
             continue;
         }
+        let Some(content) = verified_page_content(document, page)? else {
+            continue;
+        };
         let ScannedPage {
+            complete,
             content: decoded,
             scan,
-        } = scan_page(document, page, index + 1, &ocg)?;
+        } = scan_page(document, page, index + 1, &ocg, content)?;
+        if !complete {
+            continue;
+        }
         let ranges = physical_hidden_ranges(scan);
         if ranges.is_empty() {
             continue;
@@ -1602,7 +1623,7 @@ fn font_info(document: &EditDocument, font: &OwnedDictionary) -> Result<FontInfo
         && let Some(stream) = document.resolve_owned_value(to_unicode)?
         && matches!(stream, OwnedObject::Stream { .. })
         && let Ok(data) =
-            document.decoded_stream_value(&crate::source::CurrentValue::Owned(&stream))
+            document.verified_lossless_stream_value(&crate::source::CurrentValue::Owned(&stream))
     {
         info.unicode = parse_to_unicode(&data);
         if let Some(max) = info.unicode.keys().map(Vec::len).max() {
@@ -1946,10 +1967,10 @@ fn scan_page(
     page: CowObjectHandle,
     page_number: usize,
     ocg: &OptionalContentState,
+    content: std::sync::Arc<Vec<u8>>,
 ) -> Result<ScannedPage> {
     let crop = page_crop(document, page)?;
     let resources = build_page_resources(document, page)?;
-    let content = page_content(document, page)?;
     let mut scanner = PageScanner::new(
         page_number,
         crop,
@@ -1958,8 +1979,9 @@ fn scan_page(
         ocg.base_off,
         &ocg.on,
     );
-    let _incomplete = scanner.scan(&content)?;
+    let complete = !scanner.scan(&content)?;
     Ok(ScannedPage {
+        complete,
         content,
         scan: scanner.finish(),
     })

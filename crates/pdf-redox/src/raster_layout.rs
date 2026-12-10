@@ -8,9 +8,9 @@ use crate::{
         pack_binary_samples, set_bilevel_filter,
     },
     content::{
-        form_content, form_resources, page_box_numbers_matching, page_content, page_resources,
-        page_user_unit, resolved_bool, resolved_dictionary, resolved_integer, resolved_name,
-        resolved_non_null, resolved_number, xobject_handles,
+        form_resources, page_box_numbers_matching, page_resources, page_user_unit, resolved_bool,
+        resolved_dictionary, resolved_integer, resolved_name, resolved_non_null, resolved_number,
+        verified_form_content, verified_page_content, xobject_handles,
     },
     content_stream::{
         InstructionOperand, instruction_operands_into, normalize_content_stream, operand_numbers,
@@ -1216,13 +1216,14 @@ fn convex_polygon_intersects_rect(points: &[(f64, f64)], rect: Rect) -> bool {
     false
 }
 
+#[cfg(test)]
 fn target_content(
     document: &EditDocument,
     target: ContentTarget,
 ) -> Result<std::sync::Arc<Vec<u8>>> {
     match target {
-        ContentTarget::Page(page) => page_content(document, page),
-        ContentTarget::Form(form) => form_content(document, form),
+        ContentTarget::Page(page) => crate::content::page_content(document, page),
+        ContentTarget::Form(form) => crate::content::form_content(document, form),
     }
 }
 
@@ -1456,7 +1457,12 @@ fn load_scanned_target(
     let Some(resources) = target_resources(document, target)? else {
         return Ok(TargetLoadResult::MissingResources);
     };
-    let content = target_content(document, target)?;
+    let Some(content) = (match target {
+        ContentTarget::Page(page) => verified_page_content(document, page)?,
+        ContentTarget::Form(form) => verified_form_content(document, form)?,
+    }) else {
+        return Ok(TargetLoadResult::Incomplete);
+    };
     let scan_context = TargetScanContext {
         document,
         hidden_context,
@@ -6701,6 +6707,7 @@ pub fn normalize_raster_layout(
 mod tests {
     use super::*;
     use crate::ObjectId;
+    use crate::content::page_content;
 
     fn test_draw(object: u32, x: f64) -> RasterDraw {
         let ctm = Matrix::new(1.0, 0.0, 0.0, 1.0, x, 0.0);

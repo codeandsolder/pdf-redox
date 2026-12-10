@@ -10,8 +10,8 @@
 use crate::{
     EditDocument, ObjectHandle, OwnedObject, Result,
     content::{
-        PageRewriteResult, page_content, page_xobject_bindings, replace_page_content,
-        resolved_dictionary, resolved_finite_number_array,
+        PageRewriteResult, page_xobject_bindings, replace_page_content, resolved_dictionary,
+        resolved_finite_number_array,
     },
     content_stream::{instruction_number_array, operand_name},
 };
@@ -306,7 +306,9 @@ fn form_contains_only_opaque_image(
     };
     let xobjects =
         resolved_dictionary(document, resources.get(b"XObject".as_slice()))?.unwrap_or_default();
-    let content = document.decoded_content_stream_data(handle)?;
+    let Some(content) = crate::content::verified_form_content(document, handle)? else {
+        return Ok(false);
+    };
     let Some(draw) = single_image_form_draw(&content) else {
         return Ok(false);
     };
@@ -421,7 +423,9 @@ pub fn eliminate_dead_image_paints(
         if resources.is_empty() {
             continue;
         }
-        let content = page_content(document, page)?;
+        let Some(content) = crate::content::verified_page_content(document, page)? else {
+            continue;
+        };
         if !content.windows(2).any(|pair| pair == b"Do") {
             continue;
         }
@@ -444,6 +448,7 @@ pub fn eliminate_dead_image_paints(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::content::page_content;
     use crate::content_stream::visit_instructions;
     use crate::{Config, optimize_pdf, test_support::ClassicPdfBuilder};
 
