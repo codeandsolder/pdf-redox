@@ -292,69 +292,35 @@ fn dimension(
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum BindingScope {
     ResourceOwner,
     Resources,
     XObjects,
+    XObjectEntry,
     Other,
 }
 
 impl BindingScope {
-    fn child(self, key: CurrentChildKey<'_>, value: &CurrentValue<'_>) -> Self {
+    fn child(self, key: CurrentChildKey<'_>) -> Self {
         match (self, key) {
             (Self::ResourceOwner, CurrentChildKey::Dictionary(name))
-                if name.as_ref() == b"Resources" && value.is_dictionary() =>
+                if name.as_ref() == b"Resources" =>
             {
                 Self::Resources
             }
-            (Self::Resources, CurrentChildKey::Dictionary(name))
-                if name.as_ref() == b"XObject" && value.is_dictionary() =>
-            {
+            (Self::Resources, CurrentChildKey::Dictionary(name)) if name.as_ref() == b"XObject" => {
                 Self::XObjects
             }
+            (Self::XObjects, CurrentChildKey::Dictionary(_)) => Self::XObjectEntry,
             _ => Self::Other,
         }
     }
-}
 
-fn collect_non_xobject_references(
-    root: &CurrentValue<'_>,
-    scope: BindingScope,
-    out: &mut HashSet<ObjectHandle>,
-) {
-    if let Some(handle) = root.reference() {
-        out.insert(handle);
-        return;
-    }
-    let mut frames = SmallVec::<[(CurrentChildren<'_>, BindingScope); 4]>::new();
-    if let Some(children) = root.children(true) {
-        frames.push((children, scope));
-    }
-    while let Some((children, scope)) = frames.last_mut() {
-        let Some((key, value)) = children.next() else {
-            frames.pop();
-            continue;
-        };
-        if let Some(handle) = value.reference() {
-            if !matches!(scope, BindingScope::XObjects) {
-                out.insert(handle);
-            }
-        } else {
-            let child_scope = scope.child(key, &value);
-            if let Some(children) = value.children(true) {
-                frames.push((children, child_scope));
-            }
+    fn container(self, document: &EditDocument, object: &CurrentValue<'_>) -> Result<Self> {
+        if matches!(self, Self::Resources | Self::XObjects) && object.is_dictionary() {
+            return Ok(self);
         }
-    }
-}
-
-fn non_xobject_reference_targets(document: &EditDocument) -> Result<HashSet<ObjectHandle>> {
-    let mut unsafe_targets = document.output_roots().into_iter().collect::<HashSet<_>>();
-    for handle in document.reachable_output_objects()? {
-        let Some(object) = document.current_value(handle)? else {
-            continue;
-        };
         let resource_owner = (object.is_dictionary()
             && matches!(
                 object
@@ -364,12 +330,57 @@ fn non_xobject_reference_targets(document: &EditDocument) -> Result<HashSet<Obje
                 Some(b"Page" | b"Pages")
             ))
             || (object.is_stream() && object.resolved_name_is(document, b"Subtype", b"Form")?);
-        let scope = if resource_owner {
-            BindingScope::ResourceOwner
+        Ok(if resource_owner {
+            Self::ResourceOwner
         } else {
-            BindingScope::Other
+            Self::Other
+        })
+    }
+}
+
+/// Follow all incoming graph roles, including aliases. A shared dictionary
+/// reached both as a resource map and through another semantic property is
+/// visited in both roles; one non-binding use is sufficient to block an
+/// image-to-Form replacement. The finite role state space also bounds cycles.
+fn non_xobject_reference_targets(document: &EditDocument) -> Result<HashSet<ObjectHandle>> {
+    let roots = document.output_roots();
+    let mut unsafe_targets = roots.iter().copied().collect::<HashSet<_>>();
+    let mut pending = roots
+        .into_iter()
+        .map(|handle| (handle, BindingScope::Other))
+        .collect::<Vec<_>>();
+    let mut seen = HashSet::new();
+    while let Some((handle, scope)) = pending.pop() {
+        if !seen.insert((handle, scope)) {
+            continue;
+        }
+        let Some(object) = document.current_value(handle)? else {
+            continue;
         };
-        collect_non_xobject_references(&object, scope, &mut unsafe_targets);
+        let mut frames = SmallVec::<[(CurrentChildren<'_>, BindingScope); 4]>::new();
+        let mut next = Some((object, scope));
+        loop {
+            if let Some((value, scope)) = next.take() {
+                if let Some(target) = value.reference() {
+                    if scope != BindingScope::XObjectEntry {
+                        unsafe_targets.insert(target);
+                    }
+                    if !seen.contains(&(target, scope)) {
+                        pending.push((target, scope));
+                    }
+                } else if let Some(children) = value.children(true) {
+                    frames.push((children, scope.container(document, &value)?));
+                }
+            }
+            let Some((children, scope)) = frames.last_mut() else {
+                break;
+            };
+            if let Some((key, child)) = children.next() {
+                next = Some((child, scope.child(key)));
+            } else {
+                frames.pop();
+            }
+        }
     }
     Ok(unsafe_targets)
 }
@@ -2592,9 +2603,10 @@ mod tests {
     }
 
     #[test]
-    fn layered_indexed_reference_guard_fails_closed_on_indirect_xobject_map() -> Result<()> {
+    fn layered_indexed_reference_guard_follows_indirect_maps_and_rejects_mixed_roles() -> Result<()>
+    {
         let jpeg = rgb_jpeg(85)?;
-        let document = EditDocument::from_bytes(indirect_xobject_map_pdf(&jpeg)?)?;
+        let mut document = EditDocument::from_bytes(indirect_xobject_map_pdf(&jpeg)?)?;
         let images = document.reachable_streams_with_subtype(b"Image")?;
         let Some(&image) = images.first() else {
             return Err(Error::Invalid("test image is unreachable".to_owned()));
@@ -2603,7 +2615,20 @@ mod tests {
         let bindings = image_binding_counts(&document, &pages)?;
         let unsafe_targets = non_xobject_reference_targets(&document)?;
         assert!(bindings.get(&image).copied().unwrap_or(0) > 0);
-        assert!(unsafe_targets.contains(&image));
+        assert!(!unsafe_targets.contains(&image));
+
+        // A second incoming edge outside a resource owner changes the proof.
+        // The same indirect dictionary must be inspected in its other role.
+        let catalog = document.source().catalog_id();
+        document
+            .edit_object(catalog)?
+            .as_dictionary_mut()
+            .ok_or_else(|| Error::Invalid("catalog dictionary missing".into()))?
+            .insert(
+                b"Private".to_vec(),
+                OwnedObject::Reference(ObjectHandle::Existing(crate::ObjectId::new(7, 0))),
+            );
+        assert!(non_xobject_reference_targets(&document)?.contains(&image));
         Ok(())
     }
 
