@@ -2,7 +2,7 @@ use crate::tiles;
 use crate::{
     camera::{Camera, Pane},
     config_editor::ConfigEditor,
-    content_view::ContentView,
+    content_view::{ContentView, SearchDirection},
     report_view::{ReportMode, ReportView},
     worker::{
         DocumentInfo, PickRequest, RenderKey, RenderedPage, Reply, Request, Side,
@@ -186,6 +186,7 @@ impl State {
 
     pub fn save(&mut self) {
         if !self.busy && !self.save_path.trim().is_empty() {
+            "Saving optimized document…".clone_into(&mut self.status);
             self.busy = self.send(Request::Save(PathBuf::from(&self.save_path)));
         }
     }
@@ -228,6 +229,18 @@ impl State {
 
     pub const fn render_pending(&self) -> bool {
         self.rendering.is_some()
+    }
+
+    pub fn display_status(&self) -> String {
+        if self.busy || !self.render_pending() {
+            return self.status.clone();
+        }
+        let page = self.page + 1;
+        if self.pages.iter().all(Option::is_none) {
+            format!("Rendering page {page}…")
+        } else {
+            format!("Updating page {page} tiles…")
+        }
     }
 
     pub fn has_page(&self, side: Side) -> bool {
@@ -473,9 +486,7 @@ impl State {
         else {
             return;
         };
-        let mut view = ContentView::new(stream, content.bytes.clone(), span);
-        view.hex = view.operators.is_empty() && !view.bytes.is_empty();
-        self.content = Some(view);
+        self.content = Some(ContentView::new(stream, content.bytes.clone(), span));
         self.set_tab(Tab::Content);
         self.jump = self.content.as_ref().and_then(ContentView::jump);
         self.jump_revision = self.jump_revision.wrapping_add(1);
@@ -489,8 +500,14 @@ impl State {
             return;
         }
         let hex = self.content.as_ref().is_some_and(|content| content.hex);
+        let query = if self.tab == Tab::Content {
+            self.query.clone()
+        } else {
+            String::new()
+        };
         self.selection = None;
         self.show_content(stream, None);
+        self.query = query;
         if hex {
             self.content_hex(true);
         }
@@ -506,17 +523,45 @@ impl State {
     }
 
     pub fn select_content_row(&mut self, row: usize) {
+        let Some(span) = self.content.as_ref().and_then(|content| content.range(row)) else {
+            return;
+        };
+        self.select_content_span(span, false);
+    }
+
+    pub fn find_content(&mut self, direction: SearchDirection) {
+        let Some(content) = &self.content else {
+            return;
+        };
+        match content.search(&self.query, direction) {
+            Ok(Some(span)) => {
+                self.status = format!(
+                    "Source match at 0x{:08x} · {} bytes",
+                    span.start,
+                    span.len()
+                );
+                self.select_content_span(span, true);
+                self.jump = self.content.as_ref().and_then(ContentView::jump);
+                self.jump_revision = self.jump_revision.wrapping_add(1);
+            }
+            Ok(None) => "No matching bytes in this decoded stream".clone_into(&mut self.status),
+            Err(error) => error.clone_into(&mut self.status),
+        }
+    }
+
+    fn select_content_span(&mut self, span: std::ops::Range<usize>, reveal_exact: bool) {
         let Some(content) = &mut self.content else {
             return;
         };
-        let Some(span) = content.range(row) else {
-            return;
-        };
-        content.selected = Some(span.clone());
+        if reveal_exact {
+            content.select_span(span.clone());
+        } else {
+            content.selected = Some(span.clone());
+        }
         let Some(page) = &self.pages[self.active.index()] else {
             return;
         };
-        let found = page
+        self.selection = page
             .inspection
             .nodes
             .iter()
@@ -531,7 +576,7 @@ impl State {
                     })
             })
             .map(|(id, _)| id);
-        self.selection = found;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn review_hidden(&mut self) {
@@ -1020,6 +1065,40 @@ mod tests {
             return Err("expected replacement render".into());
         };
         assert_eq!(revisited, first);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_render_status_tracks_current_page_and_restores_last_action()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.docs[0] = Some(document("original.pdf", 2));
+        state.canvas_size = Size::new(1200.0, 800.0);
+        state.status = "Opened Before".to_owned();
+        state.schedule();
+        let Request::Render(first) = rx.try_recv()? else {
+            return Err("expected first render".into());
+        };
+        assert_eq!(state.display_status(), "Rendering page 1…");
+        state.go(1);
+        assert_eq!(state.display_status(), "Rendering page 2…");
+        let empty_result = || {
+            Box::new(crate::worker::RenderResult {
+                pages: [None, None],
+                difference: None,
+                errors: Vec::new(),
+            })
+        };
+        state.receive(Reply::Rendered(first, empty_result()));
+        let Request::Render(second) = rx.try_recv()? else {
+            return Err("expected second render".into());
+        };
+        assert_eq!(second.page, 1);
+        state.receive(Reply::Rendered(second, empty_result()));
+        assert_eq!(state.display_status(), "Opened Before");
         Ok(())
     }
 }

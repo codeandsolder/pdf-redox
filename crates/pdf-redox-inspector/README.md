@@ -51,7 +51,11 @@ The inspector never overwrites an existing file.
   Timing bars are relative to the slowest measured stage, not a sum of
   possibly overlapping stage times. Search also filters hidden-text findings.
 - Browse all interpreted decoded streams from the Source tab, with stream
-  identity, byte length, and navigation between streams.
+  identity, byte length, and navigation between streams. Find next/previous
+  searches exact decoded bytes (case-sensitive literal UTF-8 text or
+  `hex: 42 49`), including bytes outside operator previews. Matches wrap
+  at stream boundaries and preserve exact offsets; unparsed bytes are
+  revealed in hex view. Search results can reveal the associated paint.
 - Searchable configuration controls come from typed core `Config` declarations.
   Booleans, enum choices, numeric fields, optional PPI and category sets are
   edited directly. Hidden-text findings support per-occurrence keep/remove

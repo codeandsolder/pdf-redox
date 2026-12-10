@@ -1,6 +1,7 @@
 use crate::{
     camera::Camera,
     config_editor::{Field, FieldKey, FieldValue, Preset},
+    content_view::SearchDirection,
     report_view::ReportMode,
     state::{ComparisonMode, State, Tab, object_name},
     worker::{RenderedPage, Side},
@@ -762,6 +763,24 @@ fn content_panel(s: &State) -> View {
                 .disabled(stream + 1 >= streams.len()),
         )),
         prose(stream_info),
+        text_input(s.query.clone(), |s: &mut State, query| s.query = query).on_enter(|s, query| {
+            s.query = query;
+            s.find_content(SearchDirection::Forward);
+        }),
+        flex_row((
+            text_button("Find previous", |s: &mut State| {
+                s.find_content(SearchDirection::Backward)
+            })
+            .disabled(s.query.is_empty() || s.content.is_none())
+            .flex(1.0),
+            text_button("Find next", |s: &mut State| {
+                s.find_content(SearchDirection::Forward)
+            })
+            .disabled(s.query.is_empty() || s.content.is_none())
+            .flex(1.0),
+        ))
+        .gap(4.px()),
+        prose("Literal text or hex: bytes (e.g. hex: 42 49)"),
         checkbox("Hex bytes", hex, State::content_hex),
         text_button("Reveal selected paint", |s: &mut State| {
             if let Some(id) = s.selection {
@@ -1135,7 +1154,7 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
         workspace.flex(1.0),
         workspace_footer(s),
         prose(summary),
-        prose(s.status.clone()),
+        prose(s.display_status()),
     ))
     .gap(5.px())
     .padding(6.px());

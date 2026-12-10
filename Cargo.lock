@@ -2764,6 +2764,7 @@ name = "pdf-redox-inspector"
 version = "0.1.0"
 dependencies = [
  "hayro",
+ "memchr",
  "pdf-redox",
  "serde_json",
  "tokio",
