@@ -761,7 +761,7 @@ fn union_fontfile2_program(
 #[path = "font_usage.rs"]
 mod glyph_usage;
 pub use glyph_usage::FontGlyphUsageHints;
-use glyph_usage::font_glyph_usage_with_hints;
+use glyph_usage::{IdentityGlyphUsage, font_glyph_usage_with_hints};
 
 #[cfg(test)]
 fn font_glyph_usage(document: &EditDocument) -> Result<glyph_usage::FontGlyphUsage> {

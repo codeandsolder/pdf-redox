@@ -26,7 +26,7 @@ use std::{
     rc::Rc,
 };
 
-type IdentityGlyphUsage = HashMap<ObjectHandle, BTreeSet<u16>>;
+pub(super) type IdentityGlyphUsage = HashMap<ObjectHandle, BTreeSet<u16>>;
 type WinAnsiCodeUsage = HashMap<ObjectHandle, BTreeSet<u8>>;
 pub(super) type FontGlyphUsage = (IdentityGlyphUsage, WinAnsiCodeUsage);
 
