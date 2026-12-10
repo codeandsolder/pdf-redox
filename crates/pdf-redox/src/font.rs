@@ -1,7 +1,6 @@
 use crate::stream_codec::{InlineFilterConfiguration, set_plain_flate};
 use crate::{
-    EditDocument, Error, ObjectHandle as CowObjectHandle, OwnedDictionary, OwnedObject, Result,
-    StreamData,
+    EditDocument, Error, ObjectHandle as CowObjectHandle, OwnedObject, Result, StreamData,
     content::resolved_name,
     direct_object::{
         DirectDictionaryView, DirectObjectVisitor, DirectPathStep, DirectWalkControl,
@@ -1835,7 +1834,7 @@ pub fn subset_font_outlines_after_dedup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ObjectId;
+    use crate::{ObjectId, OwnedDictionary};
 
     fn overlay_with_owned_font_streams(input: &[u8], ids: &[u32]) -> Result<EditDocument> {
         let mut overlay = EditDocument::from_bytes(input.to_vec())?;
