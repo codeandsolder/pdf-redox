@@ -277,6 +277,16 @@ fn write_scalar(
     document: &EditDocument,
     plan: &OutputPlan,
 ) -> Result<()> {
+    if let Some(reference) = value.reference() {
+        return write_reference(output, document, plan, reference);
+    }
+    write_direct_scalar(output, value)
+}
+
+/// Serialize a scalar which contains neither a container nor an unresolved
+/// reference. Both the PDF writer and detached filter serializer use this
+/// exact representation for source and overlay numbers.
+pub fn write_direct_scalar(output: &mut Vec<u8>, value: &CurrentValue<'_>) -> Result<()> {
     // Source numbers retain Hayro's original formatting/canonicalization,
     // including integers that cannot round-trip through binary64.
     if let CurrentValue::Source(MaybeRef::NotRef(Object::Number(number)), _) = value {
@@ -291,12 +301,9 @@ fn write_scalar(
         Some(CosScalar::Number(NumericValue::Real(value))) => write_pdf_real(output, value)?,
         Some(CosScalar::Name(value)) => write_pdf_name(output, value),
         Some(CosScalar::String(value)) => write_pdf_string(output, value),
-        Some(CosScalar::Reference(reference)) => {
-            write_reference(output, document, plan, reference)?;
-        }
-        None => {
+        Some(CosScalar::Reference(_)) | None => {
             return Err(Error::Invalid(
-                "non-scalar COS value has no child cursor".to_owned(),
+                "expected a direct scalar COS value".to_owned(),
             ));
         }
     }

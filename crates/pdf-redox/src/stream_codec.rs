@@ -1,10 +1,11 @@
 //! Stream filter decoding and encoding for the copy-on-write document layer.
 
 use crate::{
-    EditDocument, Error, OwnedDictionary, OwnedObject, Result,
-    source::{CurrentValue, NumericValue},
+    EditDocument, Error, ObjectHandle, OwnedDictionary, OwnedObject, Result,
+    source::{CurrentChildKey, CurrentChildren, CurrentValue},
 };
-use std::borrow::Cow;
+use smallvec::SmallVec;
+use std::{borrow::Cow, collections::HashSet};
 
 const EXTERNAL_STREAM_KEYS: [&[u8]; 3] = [b"F", b"FFilter", b"FDecodeParms"];
 
@@ -19,64 +20,115 @@ pub fn has_external_file_stream_entries(dictionary: &OwnedDictionary) -> bool {
         .any(|key| dictionary.contains_key(*key))
 }
 
-fn write_resolved_value(
-    document: &EditDocument,
-    value: CurrentValue<'_>,
-    output: &mut Vec<u8>,
-    depth: usize,
-) -> Result<()> {
-    if depth > 256 {
-        return Err(Error::Invalid(
-            "stream filter dictionary nesting exceeds supported depth".to_owned(),
-        ));
-    }
-    let Some(value) = document.resolve_current_value(value)? else {
-        output.extend_from_slice(b"null");
-        return Ok(());
-    };
+struct FilterFrame<'a> {
+    children: CurrentChildren<'a>,
+    reference_start: usize,
+}
 
-    if value.is_stream() {
-        return Err(Error::Invalid(
-            "stream cannot be embedded in stream filter parameters".to_owned(),
-        ));
+fn release_references(
+    active: &mut HashSet<ObjectHandle>,
+    path: &mut SmallVec<[ObjectHandle; 4]>,
+    start: usize,
+) {
+    for handle in path.drain(start..) {
+        active.remove(&handle);
     }
-    if value.is_null() {
-        output.extend_from_slice(b"null");
-    } else if let Some(value) = value.boolean() {
-        output.extend_from_slice(if value { b"true" } else { b"false" });
-    } else if let Some(number) = value.number() {
-        match number {
-            NumericValue::Integer(value) => output.extend_from_slice(value.to_string().as_bytes()),
-            NumericValue::Real(value) => crate::writer::write_pdf_real(output, value)?,
-        }
-    } else if let Some(name) = value.name() {
-        crate::writer::write_pdf_name(output, name);
-    } else if let Some(string) = value.string() {
-        crate::writer::write_pdf_string(output, string);
-    } else if let Some(values) = value.array_items() {
-        output.push(b'[');
-        for (index, value) in values.enumerate() {
-            if index != 0 {
-                output.push(b' ');
-            }
-            write_resolved_value(document, value, output, depth + 1)?;
-        }
-        output.push(b']');
-    } else if let Some(entries) = value.dictionary_entries() {
-        output.extend_from_slice(b"<<");
-        for (name, value) in entries {
-            output.push(b' ');
-            crate::writer::write_pdf_name(output, name.as_ref());
-            output.push(b' ');
-            write_resolved_value(document, value, output, depth + 1)?;
-        }
-        output.extend_from_slice(b" >>");
+}
+
+fn check_filter_expansion(output: &[u8]) -> Result<()> {
+    // Resolving a shared indirect DAG can expand exponentially even without
+    // cycles. Bound this auxiliary serialization by the same byte budget
+    // that Hayro uses for decoded streams.
+    if hayro_syntax::Limits::DEFAULT
+        .max_decoded_stream_size
+        .permits(output.len())
+    {
+        Ok(())
     } else {
-        return Err(Error::Invalid(
-            "unresolved stream filter parameter".to_owned(),
-        ));
+        Err(Error::Invalid(
+            "resolved filter dictionary exceeds decoder byte limit".to_owned(),
+        ))
     }
-    Ok(())
+}
+
+fn write_resolved_value<'a>(
+    document: &'a EditDocument,
+    value: CurrentValue<'a>,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    let mut frames = SmallVec::<[FilterFrame<'a>; 4]>::new();
+    let mut active = HashSet::new();
+    let mut path = SmallVec::<[ObjectHandle; 4]>::new();
+    let mut next = Some(value);
+
+    loop {
+        if let Some(mut value) = next.take() {
+            let start = path.len();
+            let missing = loop {
+                let Some(handle) = value.reference() else {
+                    break false;
+                };
+                if !active.insert(handle) {
+                    return Err(Error::Invalid("cyclic stream filter parameters".to_owned()));
+                }
+                path.push(handle);
+                let Some(resolved) = document.current_value(handle)? else {
+                    break true;
+                };
+                value = resolved;
+            };
+
+            if missing {
+                // Missing source objects have the ordinary COS null semantics.
+                output.extend_from_slice(b"null");
+                release_references(&mut active, &mut path, start);
+            } else if value.is_stream() {
+                return Err(Error::Invalid(
+                    "stream cannot be embedded in stream filter parameters".to_owned(),
+                ));
+            } else if let Some(children) = value.children(false) {
+                match &children {
+                    CurrentChildren::Array(_) => output.push(b'['),
+                    CurrentChildren::Dictionary(_) => output.extend_from_slice(b"<<"),
+                }
+                frames.push(FilterFrame {
+                    children,
+                    reference_start: start,
+                });
+            } else {
+                crate::writer::write_direct_scalar(output, &value)?;
+                release_references(&mut active, &mut path, start);
+            }
+            check_filter_expansion(output)?;
+        }
+
+        let Some(frame) = frames.last_mut() else {
+            return Ok(());
+        };
+        if let Some((key, child)) = frame.children.next() {
+            match key {
+                CurrentChildKey::Array(index) => {
+                    if index != 0 {
+                        output.push(b' ');
+                    }
+                }
+                CurrentChildKey::Dictionary(name) => {
+                    output.push(b' ');
+                    crate::writer::write_pdf_name(output, name.as_ref());
+                    output.push(b' ');
+                }
+            }
+            next = Some(child);
+        } else {
+            match &frame.children {
+                CurrentChildren::Array(_) => output.push(b']'),
+                CurrentChildren::Dictionary(_) => output.extend_from_slice(b" >>"),
+            }
+            release_references(&mut active, &mut path, frame.reference_start);
+            frames.pop();
+        }
+        check_filter_expansion(output)?;
+    }
 }
 
 /// The only COS entries needed to decode an inline payload. Read them once
@@ -186,7 +238,7 @@ impl<'a> InlineFilterConfiguration<'a> {
             output.push(b' ');
             crate::writer::write_pdf_name(&mut output, key);
             output.push(b' ');
-            write_resolved_value(document, value, &mut output, 0)?;
+            write_resolved_value(document, value, &mut output)?;
         }
         output.extend_from_slice(b" >>");
         Ok(Some(output))
@@ -487,6 +539,58 @@ mod tests {
             }
             ordinary.remove(key);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn filter_parameters_resolve_shared_deep_graphs_but_reject_cycles() -> Result<()> {
+        use crate::{ObjectId, test_support::ClassicPdfBuilder};
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        )?;
+        pdf.object(4, b"<< /Predictor 1 /Private [5 0 R 5 0 R] >>")?;
+        pdf.object(5, b"0")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let parameters = ObjectHandle::Existing(ObjectId::new(4, 0));
+        let shared = ObjectHandle::Existing(ObjectId::new(5, 0));
+        let mut nested = OwnedObject::Integer(42);
+        for _ in 0..300 {
+            nested = OwnedObject::array(vec![nested]);
+        }
+        *document.edit_handle(shared)? = nested;
+
+        let dictionary = OwnedDictionary::from([
+            (
+                b"Filter".to_vec(),
+                OwnedObject::Name(b"FlateDecode".to_vec()),
+            ),
+            (b"DecodeParms".to_vec(), OwnedObject::Reference(parameters)),
+        ]);
+        let original = b"deep shared filter parameters";
+        let encoded = encode_flate(original, crate::FlateLevel::PROCESSING)?;
+        assert_eq!(decode_stream(&document, &dictionary, &encoded)?, original);
+
+        // A back edge through a container is different from a shared child.
+        *document.edit_handle(shared)? =
+            OwnedObject::array(vec![OwnedObject::Reference(parameters)]);
+        assert!(matches!(
+            decode_stream(&document, &dictionary, &encoded),
+            Err(Error::Invalid(message)) if message.contains("cyclic")
+        ));
+
+        // An alias-only cycle must also be rejected, rather than silently
+        // replacing the decoder's parameters with a null.
+        *document.edit_handle(parameters)? = OwnedObject::Reference(shared);
+        *document.edit_handle(shared)? = OwnedObject::Reference(parameters);
+        assert!(matches!(
+            decode_stream(&document, &dictionary, &encoded),
+            Err(Error::Invalid(message)) if message.contains("cyclic")
+        ));
         Ok(())
     }
 
