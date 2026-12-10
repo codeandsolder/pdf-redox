@@ -56,6 +56,76 @@ pub fn visit_decoded_content_chunks<'a>(
     )
 }
 
+/// Bound logical content expansion before decoding any of its streams.
+/// Shared arrays form a DAG, so count each indirect subtree once and reuse
+/// its expansion cost without enumerating exponentially many occurrences.
+/// The traversal budget accounts for per-occurrence chunk/boundary storage;
+/// the concatenator independently enforces the decoded byte limit.
+fn check_content_expansion(document: &EditDocument, root: &CurrentValue<'_>) -> Result<()> {
+    enum Task<'a> {
+        Root,
+        Value(CurrentValue<'a>),
+        Array(crate::source::CurrentArrayIter<'a>),
+        Leave(ObjectHandle, usize),
+    }
+    let limit = hayro_syntax::Limits::DEFAULT
+        .max_decoded_stream_size
+        .bound()
+        .unwrap_or(usize::MAX)
+        / (size_of::<DecodedContentChunk<'_>>() + size_of::<usize>());
+    let too_large =
+        || crate::Error::Invalid("logical page content expansion exceeds resource limit".into());
+    let mut pending = smallvec::SmallVec::<[Task<'_>; 4]>::new();
+    pending.push(Task::Root);
+    let mut active = BTreeSet::new();
+    let mut costs = BTreeMap::<ObjectHandle, usize>::new();
+    let mut visits = 0usize;
+    while let Some(task) = pending.pop() {
+        let owned;
+        let value = match task {
+            Task::Root => root,
+            Task::Value(value) => {
+                owned = value;
+                &owned
+            }
+            Task::Array(mut items) => {
+                if let Some(value) = items.next() {
+                    pending.push(Task::Array(items));
+                    pending.push(Task::Value(value));
+                }
+                continue;
+            }
+            Task::Leave(handle, start) => {
+                active.remove(&handle);
+                costs.insert(handle, visits - start);
+                continue;
+            }
+        };
+        visits = visits.checked_add(1).ok_or_else(too_large)?;
+        if let Some(handle) = value.reference() {
+            if let Some(&cost) = costs.get(&handle) {
+                visits = visits.checked_add(cost).ok_or_else(too_large)?;
+            } else {
+                if !active.insert(handle) {
+                    return Err(crate::Error::Invalid(
+                        "cyclic indirect reference in page contents".into(),
+                    ));
+                }
+                pending.push(Task::Leave(handle, visits));
+                if let Some(value) = document.current_value(handle)? {
+                    pending.push(Task::Value(value));
+                }
+            }
+        } else if let Some(items) = value.array_items() {
+            pending.push(Task::Array(items));
+        }
+        if visits > limit {
+            return Err(too_large());
+        }
+    }
+    Ok(())
+}
+
 fn visit_decoded_content_chunks_with_mode<'a>(
     document: &'a EditDocument,
     value: CurrentValue<'a>,
@@ -68,6 +138,7 @@ fn visit_decoded_content_chunks_with_mode<'a>(
         LeaveReference(ObjectHandle),
     }
 
+    check_content_expansion(document, &value)?;
     // The stack stores one cursor per nested array, not every sibling.
     let mut pending = smallvec::SmallVec::<[Task<'_>; 4]>::new();
     pending.push(Task::Visit(value));
@@ -133,8 +204,7 @@ pub fn decoded_content_value_with_mode(
 ) -> Result<Arc<Vec<u8>>> {
     let mut output = None;
     visit_decoded_content_chunks_with_mode(document, value, mode, |chunk| {
-        append_decoded_content(&mut output, chunk.into_bytes());
-        Ok(())
+        append_decoded_content(&mut output, chunk.into_bytes())
     })?;
     Ok(output.unwrap_or_default())
 }
@@ -160,24 +230,45 @@ pub fn verified_content_value(
     ))
 }
 
-pub fn append_decoded_content(out: &mut Option<Arc<Vec<u8>>>, decoded: Arc<Vec<u8>>) {
+pub fn append_decoded_content(out: &mut Option<Arc<Vec<u8>>>, decoded: Arc<Vec<u8>>) -> Result<()> {
+    let limit = hayro_syntax::Limits::DEFAULT.max_decoded_stream_size;
+    let too_large =
+        || crate::Error::Invalid("logical page content exceeds decoded byte limit".into());
+    if !limit.permits(decoded.len()) {
+        return Err(too_large());
+    }
     let Some(previous) = out else {
         *out = Some(decoded);
-        return;
+        return Ok(());
     };
     if previous.is_empty() {
         *previous = decoded;
-        return;
+        return Ok(());
     }
     let separator = previous.last() != Some(&b'\n');
     if !separator && decoded.is_empty() {
-        return;
+        return Ok(());
+    }
+    let additional = decoded
+        .len()
+        .checked_add(usize::from(separator))
+        .ok_or_else(too_large)?;
+    let total = previous
+        .len()
+        .checked_add(additional)
+        .ok_or_else(too_large)?;
+    if !limit.permits(total) {
+        return Err(too_large());
     }
     let output = Arc::make_mut(previous);
+    output.try_reserve(additional).map_err(|error| {
+        crate::Error::Invalid(format!("logical page content allocation failed: {error}"))
+    })?;
     if separator {
         output.push(b'\n');
     }
     output.extend_from_slice(&decoded);
+    Ok(())
 }
 
 pub fn resolved_number_value(
@@ -833,6 +924,49 @@ mod tests {
             decoded_content_value(&document, CurrentValue::Owned(&content_reference(4))),
             Err(crate::Error::Invalid(message)) if message.contains("cyclic indirect reference")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn content_traversal_rejects_exponential_empty_stream_expansion() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 70 0 R >>",
+        )?;
+        pdf.stream(4, b"", b"")?;
+        for number in 5..=70 {
+            let previous = number - 1;
+            pdf.object(
+                number,
+                format!("[{previous} 0 R {previous} 0 R]").as_bytes(),
+            )?;
+        }
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let page = document.page_handles()?[0];
+        // The entire graph contains only 67 objects, but its logical stream
+        // occurrence count is larger than usize. Empty bytes do not hide it.
+        assert!(verified_page_content(&document, page)?.is_none());
+        assert!(
+            matches!(page_content(&document, page), Err(crate::Error::Invalid(message)) if message.contains("expansion"))
+        );
+        let value = document
+            .current_value(page)?
+            .ok_or_else(|| crate::Error::Invalid("fixture page missing".into()))?;
+        let contents = value
+            .dictionary_entry(b"Contents")
+            .ok_or_else(|| crate::Error::Invalid("fixture content missing".into()))?;
+        let mut occurrences = 0usize;
+        assert!(
+            visit_decoded_content_chunks(&document, contents, |_| {
+                occurrences += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(occurrences, 0);
         Ok(())
     }
 

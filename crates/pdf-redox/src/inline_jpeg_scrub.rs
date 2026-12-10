@@ -437,7 +437,7 @@ fn plan_page_rewrite(
     // The boundary preceding a chunk includes any synthetic newline.
     let decoded = visit_decoded_content_chunks(document, contents, |chunk| {
         let length = chunk.bytes().len();
-        append_decoded_content(&mut joined, std::sync::Arc::clone(chunk.bytes()));
+        append_decoded_content(&mut joined, std::sync::Arc::clone(chunk.bytes()))?;
         let end = joined.as_ref().map_or(0, |bytes| bytes.len());
         if !chunks.is_empty() {
             boundaries.push(end - length);
