@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   strict-rust:
-    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@3155a6aa6c19ee966076a89dc7ee3d43cf994ebb # main
+    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@9841da681065576b0412556fd15910d1e9e5ad66 # main
 
   merge-gate:
     name: Strict Rust merge gate
