@@ -723,11 +723,11 @@ impl<'a> PageScanner<'a> {
                     ((-value / 1000.0) * self.text.font_size).mul_add(hscale, pending_adjustment);
             }
         }
-        if !strings.is_empty() {
+        if strings.is_empty() {
+            self.text.matrix.translate(pending_adjustment, 0.0);
+        } else {
             adjustments.push(pending_adjustment);
             self.show_text(&strings, &adjustments, span_start);
-        } else {
-            self.text.matrix.translate(pending_adjustment, 0.0);
         }
     }
 
