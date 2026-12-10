@@ -489,7 +489,7 @@ mod tests {
             b"mask",
             b"none",
         ] {
-            let document = EditDocument::from_bytes(image_fixture(kind, false)?)?;
+            let mut document = EditDocument::from_bytes(image_fixture(kind, false)?)?;
             let pages = document.page_handles()?;
             let plan = plan_print_downsampling(&document, &pages, 72)?;
             assert!(plan.stats.explicit_geometry_complete, "{kind:?}");
@@ -511,6 +511,42 @@ mod tests {
                 plan.resize_targets.contains_key(&(pages[0], safe)),
                 "{kind:?}"
             );
+
+            let stats = crate::images::optimize_images_with_resize_targets(
+                &mut document,
+                crate::images::ImageOptimizationOptions::default(),
+                crate::FlateLevel::SIZE,
+                &plan.resize_targets,
+            )?;
+            assert_eq!(
+                stats.images_resized,
+                if implicit { 1 } else { 2 },
+                "{kind:?}"
+            );
+            let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+            let bindings = page_xobject_bindings(&output, output.page_handles()?[0])?.handles;
+            for (name, width) in [
+                (b"Shared".as_slice(), if implicit { 100 } else { 1 }),
+                (b"Safe".as_slice(), 1),
+            ] {
+                let handle = bindings[name];
+                let image = output
+                    .current_owned_object(handle)?
+                    .ok_or_else(|| crate::Error::Invalid("fixture image missing".into()))?;
+                let dictionary = image.as_dictionary().ok_or_else(|| {
+                    crate::Error::Invalid("fixture image dictionary missing".into())
+                })?;
+                assert_eq!(
+                    dimension(&output, dictionary, b"Width")?,
+                    Some(width),
+                    "{kind:?}"
+                );
+                assert_eq!(
+                    dimension(&output, dictionary, b"Height")?,
+                    Some(width),
+                    "{kind:?}"
+                );
+            }
         }
         Ok(())
     }

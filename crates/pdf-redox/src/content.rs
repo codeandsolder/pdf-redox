@@ -947,7 +947,8 @@ mod tests {
                 format!("[{previous} 0 R {previous} 0 R]").as_bytes(),
             )?;
         }
-        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let bytes = pdf.finish(1)?;
+        let document = EditDocument::from_bytes(bytes.clone())?;
         let page = document.page_handles()?[0];
         // The entire graph contains only 67 objects, but its logical stream
         // occurrence count is larger than usize. Empty bytes do not hide it.
@@ -970,6 +971,14 @@ mod tests {
             .is_err()
         );
         assert_eq!(occurrences, 0);
+        let report = crate::analyze_pdf_preflight(&bytes)?.into_report();
+        assert_eq!(report.page_content_incomplete_parse_pages, 1);
+        assert_eq!(
+            report
+                .page_representation_unknown_reasons
+                .get("unavailable-content"),
+            Some(&1)
+        );
         Ok(())
     }
 
