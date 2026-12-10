@@ -1,7 +1,7 @@
 //! Reproducible renderer-side benchmark of the interactive workload.
 use super::{
-    Document, DocumentInfo, EDGE, GUTTER, PickRequest, Side, TileKey, open, pick, pick_with,
-    render, render_tile, tile_image,
+    Document, DocumentInfo, EDGE, GUTTER, InteractionTicket, PickRequest, Side, TileKey, open,
+    pick, pick_with, render, render_tile, tile_image,
 };
 use crate::tiles;
 use serde_json::{Value, json};
@@ -78,7 +78,7 @@ fn pick_samples(
         extent.center() + Vec2::new(-15.0, -10.0),
     ] {
         let request = PickRequest {
-            ticket: 0,
+            ticket: InteractionTicket::default(),
             side: Side::Before,
             tile: TileKey::at(index, scale, point),
             sampling_extent: extent,
