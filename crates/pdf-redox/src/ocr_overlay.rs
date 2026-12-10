@@ -71,7 +71,7 @@ pub struct OcrOverlayReport {
     pub skipped_unreviewed: usize,
     /// Lines overlapping existing searchable PDF words (including mixed lines).
     pub skipped_native_text_overlap: usize,
-    /// Overlapping OCR detections suppressed after higher-confidence selections.
+    /// Overlapping OCR detections suppressed after reviewed or higher-confidence selections.
     pub skipped_duplicate_lines: usize,
     /// Pages receiving a text overlay.
     pub pages_rewritten: usize,
@@ -305,7 +305,8 @@ fn validate(ocr: &OcrDocument, pages: usize, options: OcrOverlayOptions) -> Resu
 /// compression. OCR text regions can describe ungrouped outlines, images, or
 /// one-off labels. All lines are subject to the native-searchable-text overlap
 /// check; unreviewed model predictions additionally need explicit opt-in
-/// and a confidence threshold.
+/// and a confidence threshold. Reviewed corrections take precedence over
+/// automatic predictions when their regions overlap.
 ///
 /// # Errors
 ///
@@ -329,7 +330,11 @@ pub fn apply_ocr_overlay(
     let mut accepted = BTreeMap::<usize, Vec<&OcrLine>>::new();
     for page in &ocr.pages {
         let mut candidates = page.lines.iter().collect::<Vec<_>>();
-        candidates.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+        candidates.sort_by(|a, b| {
+            b.reviewed
+                .cmp(&a.reviewed)
+                .then_with(|| b.confidence.total_cmp(&a.confidence))
+        });
         let mut selected = Vec::<&OcrLine>::new();
         for line in candidates {
             report.scanned_lines += 1;
@@ -518,6 +523,65 @@ mod tests {
             assert!(native_intersection(&first, &second));
             assert!(!native_intersection(&first, &distant));
         }
+    }
+
+    #[test]
+    fn reviewed_ocr_correction_takes_precedence_over_model_confidence() -> Result<()> {
+        use crate::{content::page_content, test_support::ClassicPdfBuilder};
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>")?;
+        let ink = b"q 0 0 5 8 re f Q";
+        pdf.stream(4, b"", ink)?;
+        let input = pdf.finish(1)?;
+        let prediction = OcrLine {
+            text: "B".to_owned(),
+            confidence: 1.0,
+            quad: [[0., 0.], [35., 0.], [35., 10.], [0., 10.]],
+            reviewed: false,
+        };
+        let correction = OcrLine {
+            text: "A".to_owned(),
+            confidence: 0.2,
+            reviewed: true,
+            ..prediction.clone()
+        };
+        let ocr = OcrDocument {
+            schema_version: 3,
+            pdf_sha256: sha256_hex(&input),
+            model: "test model".to_owned(),
+            pages: vec![OcrPage {
+                page: 1,
+                lines: vec![prediction, correction],
+                native_text_regions: Vec::new(),
+            }],
+        };
+        let (output, report) = apply_ocr_overlay(
+            &input,
+            &ocr,
+            OcrOverlayOptions {
+                apply_unreviewed: true,
+                ..OcrOverlayOptions::default()
+            },
+        )?;
+        assert_eq!(report.accepted_lines, 1);
+        assert_eq!(report.skipped_duplicate_lines, 1);
+        let document = EditDocument::from_bytes(output)?;
+        let pages = document.page_handles()?;
+        let content = page_content(&document, pages[0])?;
+        assert!(
+            content
+                .windows(b"/ActualText <FEFF0041>".len())
+                .any(|w| w == b"/ActualText <FEFF0041>")
+        );
+        assert!(
+            !content
+                .windows(b"/ActualText <FEFF0042>".len())
+                .any(|w| w == b"/ActualText <FEFF0042>")
+        );
+        assert!(content.ends_with(ink));
+        Ok(())
     }
 
     #[test]
