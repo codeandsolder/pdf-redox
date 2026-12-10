@@ -401,6 +401,74 @@ struct ResourceInventory {
     resources: BTreeSet<DirectObjectTarget>,
     fonts: BTreeSet<DirectObjectTarget>,
     type3_fonts: Vec<DirectObjectTarget>,
+    auxiliary_forms: BTreeSet<DirectObjectTarget>,
+}
+
+impl ResourceInventory {
+    fn collect_appearance_forms(
+        &mut self,
+        document: &EditDocument,
+        target: DirectObjectTarget,
+    ) -> Result<()> {
+        let Some((target, appearances)) = resolve_target(document, target)? else {
+            return Ok(());
+        };
+        // Include all appearance states and modes, not just the currently
+        // selected normal appearance. The output retains the other modes.
+        for mode in [b"N".as_slice(), b"R", b"D"] {
+            let Some(raw) = appearances.dictionary_entry(mode) else {
+                continue;
+            };
+            let target = dictionary_child_target(&target, mode, &raw);
+            let Some((target, value)) = resolve_target(document, target)? else {
+                continue;
+            };
+            if value.is_stream() {
+                self.auxiliary_forms.insert(target);
+            } else if let Some(states) = value.dictionary_entries() {
+                for (name, raw) in states {
+                    let child = dictionary_child_target(&target, name.as_ref(), &raw);
+                    if let Some((child, stream)) = resolve_target(document, child)?
+                        && stream.is_stream()
+                    {
+                        self.auxiliary_forms.insert(child);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_auxiliary_forms(
+        &mut self,
+        document: &EditDocument,
+        root: ObjectHandle,
+        path: &[DirectPathStep],
+        dictionary: DirectDictionaryView<'_, '_>,
+    ) -> Result<()> {
+        // Hayro invokes FormXObject directly for annotation appearances and
+        // soft-mask groups, even if a producer omitted /Subtype /Form.
+        if let Some(target) =
+            DirectObjectTarget::from_dictionary_property(root, path, dictionary, b"AP")
+        {
+            self.collect_appearance_forms(document, target)?;
+        }
+        let soft_mask = dictionary.resolved_name_is(document, b"S", b"Alpha")?
+            || dictionary.resolved_name_is(document, b"S", b"Luminosity")?;
+        if soft_mask && let Some(raw) = dictionary.raw_value(b"G") {
+            let parent = DirectObjectTarget {
+                root,
+                path: path.to_vec(),
+            };
+            let target = dictionary_child_target(&parent, b"G", &raw);
+            if let Some((target, stream)) = resolve_target(document, target)?
+                && stream.is_stream()
+            {
+                self.auxiliary_forms.insert(target);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl DirectObjectVisitor for ResourceInventory {
@@ -431,6 +499,7 @@ impl DirectObjectVisitor for ResourceInventory {
                 path: path.to_vec(),
             });
         }
+        self.collect_auxiliary_forms(document, root, path, dictionary)?;
         Ok(DirectWalkControl::Descend)
     }
 
@@ -793,11 +862,17 @@ fn plan_scans(
             inherited_state: false,
         });
     }
+    let mut auxiliary_forms = inventory.auxiliary_forms.clone();
     for handle in document.reachable_streams()? {
         let Some(stream) = document.current_value(handle)? else {
             continue;
         };
-        let form = stream.resolved_name_is(document, b"Subtype", b"Form")?;
+        let target = DirectObjectTarget {
+            root: handle,
+            path: Vec::new(),
+        };
+        let form = auxiliary_forms.remove(&target)
+            || stream.resolved_name_is(document, b"Subtype", b"Form")?;
         let pattern = !hints.no_tiling_pattern_scopes
             && matches!(
                 stream
@@ -815,12 +890,20 @@ fn plan_scans(
             scope = Some(Rc::new(GlyphUsageScope::default()));
         }
         scans.push(PlannedScan {
-            content: GlyphContent::Stream(DirectObjectTarget {
-                root: handle,
-                path: Vec::new(),
-            }),
+            content: GlyphContent::Stream(target),
             scope,
             inherited_state: form,
+        });
+    }
+    for target in auxiliary_forms {
+        let Some(stream) = target.current(document)? else {
+            return Ok(None);
+        };
+        let scope = local_scope(document, &stream, catalog)?;
+        scans.push(PlannedScan {
+            content: GlyphContent::Stream(target),
+            scope,
+            inherited_state: true,
         });
     }
     if !hints.no_type3_font_scopes {

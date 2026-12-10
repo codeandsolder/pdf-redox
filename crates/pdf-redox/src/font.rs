@@ -3121,6 +3121,42 @@ mod tests {
     }
 
     #[test]
+    fn appearance_states_and_soft_mask_groups_without_form_subtypes_preserve_glyphs() -> Result<()>
+    {
+        use crate::test_support::ClassicPdfBuilder;
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F 5 0 R >> /ExtGState << /GS 12 0 R >> >> /Annots [8 0 R] /Contents 4 0 R >>")?;
+        pdf.stream(4, b"", b"BT /F 10 Tf <0001> Tj ET /GS gs")?;
+        pdf.object(
+            5,
+            b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [6 0 R] >>",
+        )?;
+        pdf.object(
+            6,
+            b"<< /Type /Font /Subtype /CIDFontType2 /FontDescriptor 7 0 R >>",
+        )?;
+        pdf.object(7, b"<< /Type /FontDescriptor /FontFile2 14 0 R >>")?;
+        pdf.object(8, b"<< /Type /Annot /Subtype /Widget /Rect [0 0 10 10] /AS /On /AP << /N 9 0 R /R 11 0 R >> >>")?;
+        pdf.object(9, b"<< /On 10 0 R /Off 11 0 R >>")?;
+        pdf.stream(10, b"/BBox [0 0 10 10]", b"BT /F 10 Tf <0002> Tj ET")?;
+        pdf.stream(11, b"/BBox [0 0 10 10]", b"BT /F 10 Tf <0003> Tj ET")?;
+        pdf.object(12, b"<< /SMask << /S /Alpha /G 13 0 R >> >>")?;
+        pdf.stream(
+            13,
+            b"/BBox [0 0 100 100] /Group << /S /Transparency >>",
+            b"BT /F 10 Tf <0004> Tj ET",
+        )?;
+        pdf.stream(14, b"", b"font")?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let (identity, _) = font_glyph_usage(&document)?;
+        let program = CowObjectHandle::Existing(ObjectId::new(14, 0));
+        assert_eq!(identity.get(&program), Some(&BTreeSet::from([1, 2, 3, 4])));
+        Ok(())
+    }
+
+    #[test]
     fn malformed_multiple_descendants_do_not_supply_a_false_glyph_proof() -> Result<()> {
         let mut document = EditDocument::from_bytes(dense_cidfont_fixture()?)?;
         let program = CowObjectHandle::Existing(ObjectId::new(5, 0));
