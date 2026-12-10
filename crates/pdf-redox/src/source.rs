@@ -1624,22 +1624,35 @@ impl EditDocument {
         }
     }
 
-    /// Resolve only the reference chain, not the selected object's children.
-    pub(crate) fn resolve_current_value<'a>(
-        &'a self,
-        mut value: CurrentValue<'a>,
-    ) -> Result<Option<CurrentValue<'a>>> {
+    /// Resolve a reference chain to its terminal editable object.
+    pub(crate) fn resolve_current_handle(
+        &self,
+        mut handle: ObjectHandle,
+    ) -> Result<Option<(ObjectHandle, CurrentValue<'_>)>> {
         let mut seen = BTreeSet::new();
-        while let Some(handle) = value.reference() {
+        loop {
             if !seen.insert(handle) {
                 return Ok(None);
             }
-            let Some(next) = self.current_value(handle)? else {
+            let Some(value) = self.current_value(handle)? else {
                 return Ok(None);
             };
-            value = next;
+            let Some(next) = value.reference() else {
+                return Ok(Some((handle, value)));
+            };
+            handle = next;
         }
-        Ok(Some(value))
+    }
+
+    /// Resolve only the reference chain, not the selected object's children.
+    pub(crate) fn resolve_current_value<'a>(
+        &'a self,
+        value: CurrentValue<'a>,
+    ) -> Result<Option<CurrentValue<'a>>> {
+        match value.reference() {
+            Some(handle) => Ok(self.resolve_current_handle(handle)?.map(|(_, value)| value)),
+            None => Ok(Some(value)),
+        }
     }
 
     /// Borrow an already-owned overlay object, materializing only untouched
@@ -1978,7 +1991,7 @@ impl EditDocument {
             if !seen.insert(parent) {
                 return Ok(None);
             }
-            let Some(parent_object) = self.current_value(parent)? else {
+            let Some((_, parent_object)) = self.resolve_current_handle(parent)? else {
                 return Ok(None);
             };
             object = parent_object;

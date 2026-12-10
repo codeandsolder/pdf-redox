@@ -419,8 +419,8 @@ pub fn eliminate_dead_image_paints(
         if page_dict.contains_key(b"Group".as_slice()) {
             continue;
         }
-        let resources = page_xobject_bindings(document, page)?.handles;
-        if resources.is_empty() {
+        let bindings = page_xobject_bindings(document, page)?;
+        if !bindings.complete || bindings.handles.is_empty() {
             continue;
         }
         let Some(content) = crate::content::verified_page_content(document, page)? else {
@@ -429,7 +429,7 @@ pub fn eliminate_dead_image_paints(
         if !content.windows(2).any(|pair| pair == b"Do") {
             continue;
         }
-        let dead = select_dead_paints(document, &content, &resources)?;
+        let dead = select_dead_paints(document, &content, &bindings.handles)?;
         if dead.is_empty() {
             continue;
         }

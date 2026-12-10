@@ -148,6 +148,11 @@ fn visit_decoded_content_chunks_with_mode<'a>(
             Some(crate::source::ContentRead::Bytes(decoded)) => {
                 return visit(DecodedContentChunk::Indirect(handle, decoded));
             }
+            None if mode == ContentDecodeMode::VerifiedLosslessFilters => {
+                return Err(crate::Error::Invalid(
+                    "unresolved content stream reference".into(),
+                ));
+            }
             None => return Ok(()),
             Some(crate::source::ContentRead::Other(_)) => {}
         }
@@ -175,6 +180,11 @@ fn visit_decoded_content_chunks_with_mode<'a>(
                 }
                 Some(crate::source::ContentRead::Other(resolved)) => {
                     pending.push(Task::Visit(resolved));
+                }
+                None if mode == ContentDecodeMode::VerifiedLosslessFilters => {
+                    return Err(crate::Error::Invalid(
+                        "unresolved content stream reference".into(),
+                    ));
                 }
                 None => {}
             }
@@ -510,7 +520,7 @@ fn resolved_current_dictionary(
     let Some(value) = document.resolve_current_value(value)? else {
         return Ok(None);
     };
-    if !value.has_dictionary() {
+    if !value.is_dictionary() {
         return Ok(None);
     }
     Ok(into_owned_dictionary(value.into_cow()))
@@ -537,19 +547,26 @@ fn xobject_dictionary_bindings(
     mut complete: bool,
 ) -> Result<XObjectBindings> {
     let mut handles = BTreeMap::new();
-    if let Some(value) = value
-        && let Some(value) = document.resolve_current_value(value)?
-        && !value.is_null()
-    {
-        complete &= value.is_dictionary();
-        if let Some(entries) = value.dictionary_entries() {
-            for (name, value) in entries {
-                if let Some(handle) = value.reference() {
-                    handles.insert(name.as_ref().to_vec(), handle);
-                } else {
-                    complete = false;
+    if let Some(value) = value {
+        match document.resolve_current_value(value)? {
+            Some(value) if value.is_null() => {}
+            Some(value) if value.is_dictionary() => {
+                if let Some(entries) = value.dictionary_entries() {
+                    for (name, value) in entries {
+                        let Some(handle) = value.reference() else {
+                            complete = false;
+                            continue;
+                        };
+                        match document.resolve_current_handle(handle)? {
+                            Some((handle, stream)) if stream.is_stream() => {
+                                handles.insert(name.as_ref().to_vec(), handle);
+                            }
+                            _ => complete = false,
+                        }
+                    }
                 }
             }
+            _ => complete = false,
         }
     }
     Ok(XObjectBindings { handles, complete })
@@ -582,19 +599,26 @@ pub fn resource_xobject_bindings(
     )
 }
 
-/// Resolve the name -> object handle mapping of referenced `XObjects`.
-pub fn xobject_handles(
+/// Inspect the XObject category of an already materialized resource dictionary.
+pub fn owned_resource_xobject_bindings(
     document: &EditDocument,
     resources: &OwnedDictionary,
-) -> Result<BTreeMap<Vec<u8>, ObjectHandle>> {
-    Ok(xobject_dictionary_bindings(
+) -> Result<XObjectBindings> {
+    xobject_dictionary_bindings(
         document,
         resources
             .get(b"XObject".as_slice())
             .map(CurrentValue::Owned),
         true,
-    )?
-    .handles)
+    )
+}
+
+#[cfg(test)]
+pub fn xobject_handles(
+    document: &EditDocument,
+    resources: &OwnedDictionary,
+) -> Result<BTreeMap<Vec<u8>, ObjectHandle>> {
+    Ok(owned_resource_xobject_bindings(document, resources)?.handles)
 }
 
 /// Read only the effective inherited resource dictionary's `XObject` category.
@@ -1159,6 +1183,95 @@ mod tests {
     }
 
     #[test]
+    fn resource_aliases_resolve_terminal_streams_and_missing_edges_invalidate_proof() -> Result<()>
+    {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(
+            2,
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources 5 0 R >>",
+        )?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+        )?;
+        pdf.stream(4, b"", b"/Image Do")?;
+        pdf.object(5, b"<< /XObject 6 0 R >>")?;
+        pdf.object(6, b"<< /Image 7 0 R >>")?;
+        pdf.stream(
+            7,
+            b"/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &[127],
+        )?;
+        pdf.object(8, b"null")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let existing = |number| ObjectHandle::Existing(crate::ObjectId::new(number, 0));
+        let page = existing(3);
+        let target = existing(7);
+        let map = existing(6);
+        let alias = existing(8);
+        *document.edit_handle(alias)? = OwnedObject::Reference(target);
+        let entries = document
+            .edit_handle(map)?
+            .as_dictionary_mut()
+            .ok_or_else(|| crate::Error::Invalid("fixture map missing".into()))?;
+        entries.insert(b"Image".to_vec(), OwnedObject::Reference(alias));
+        let bindings = page_xobject_bindings(&document, page)?;
+        assert!(bindings.complete);
+        assert_eq!(bindings.handles[b"Image".as_slice()], target);
+        // Cyclic and missing entries do not establish a resource binding.
+        for value in [
+            OwnedObject::Reference(alias),
+            OwnedObject::Reference(existing(99)),
+            OwnedObject::Integer(1),
+        ] {
+            *document.edit_handle(alias)? = value;
+            let bindings = page_xobject_bindings(&document, page)?;
+            assert!(!bindings.complete);
+            assert!(bindings.handles.is_empty());
+            assert!(
+                crate::print::plan_print_downsampling(&document, &[page], 72)?
+                    .resize_targets
+                    .is_empty()
+            );
+        }
+        // A missing category is valid, an unresolved category reference is not.
+        *document.edit_handle(map)? = OwnedObject::Reference(existing(99));
+        assert!(!page_xobject_bindings(&document, page)?.complete);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_content_reference_is_not_a_verified_blank_page() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 99 0 R >>",
+        )?;
+        pdf.object(
+            4,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [6 0 R 99 0 R] >>",
+        )?;
+        pdf.object(
+            5,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents null >>",
+        )?;
+        pdf.stream(6, b"", b"q Q")?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let pages = document.page_handles()?;
+        assert!(verified_page_content(&document, pages[0])?.is_none());
+        assert!(verified_page_content(&document, pages[1])?.is_none());
+        assert_eq!(
+            verified_page_content(&document, pages[2])?,
+            Some(Arc::default())
+        );
+        assert_eq!(page_content(&document, pages[1])?.as_slice(), b"q Q");
+        Ok(())
+    }
+
+    #[test]
     fn page_content_presence_and_inherited_xobjects_preserve_resource_semantics() -> Result<()> {
         let mut pdf = ClassicPdfBuilder::new();
         pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
@@ -1171,7 +1284,7 @@ mod tests {
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
         )?;
         pdf.stream(4, b"", b"")?;
-        pdf.object(5, b"<< /Subtype /Image >>")?;
+        pdf.stream(5, b"/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray", &[0])?;
         pdf.object(
             6,
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",

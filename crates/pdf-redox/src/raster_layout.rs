@@ -10,7 +10,7 @@ use crate::{
     content::{
         form_resources, page_box_numbers_matching, page_resources, page_user_unit, resolved_bool,
         resolved_dictionary, resolved_integer, resolved_name, resolved_non_null, resolved_number,
-        verified_form_content, verified_page_content, xobject_handles,
+        verified_form_content, verified_page_content,
     },
     content_stream::{
         InstructionOperand, instruction_operands_into, normalize_content_stream, operand_numbers,
@@ -1252,14 +1252,17 @@ fn new_raster_scanner(
     document: &EditDocument,
     resources: &OwnedDictionary,
 ) -> Result<RasterScanner> {
-    let xobjects = xobject_handles(document, resources)?;
+    let bindings = crate::content::owned_resource_xobject_bindings(document, resources)?;
+    let xobjects = bindings.handles;
     let mut image_names = HashSet::new();
     for (name, handle) in &xobjects {
         if document.stream_subtype_is(*handle, b"Image")? {
             image_names.insert(name.clone());
         }
     }
-    Ok(RasterScanner::new(xobjects, image_names))
+    let mut scanner = RasterScanner::new(xobjects, image_names);
+    scanner.complete = bindings.complete;
+    Ok(scanner)
 }
 
 fn scan_target(
