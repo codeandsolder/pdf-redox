@@ -67,13 +67,74 @@ impl FilterStage<'_> {
     }
 }
 
+/// Resolve one filter or parameter value. Missing source objects have COS
+/// null semantics, but a reference cycle is not a valid filter configuration.
+fn resolve_filter_reference<'a>(
+    document: &'a EditDocument,
+    mut value: CurrentValue<'a>,
+) -> Result<Option<CurrentValue<'a>>> {
+    let mut seen = HashSet::new();
+    while let Some(handle) = value.reference() {
+        if !seen.insert(handle) {
+            return Err(Error::Invalid("cyclic stream filter parameters".to_owned()));
+        }
+        let Some(next) = document.current_value(handle)? else {
+            return Ok(None);
+        };
+        value = next;
+    }
+    Ok(Some(value))
+}
+
 /// A validated chain has one parameter slot per filter. Only byte-oriented
 /// reversible wrappers can be removed ahead of a terminal JPEG.
 pub struct FilterPipeline<'a> {
-    stages: Vec<FilterStage<'a>>,
+    stages: SmallVec<[FilterStage<'a>; 2]>,
 }
 
 impl<'a> FilterPipeline<'a> {
+    /// Serialize only the validated stages, with one parameter slot per
+    /// filter. The tolerant upstream decoder must never silently discard an
+    /// unknown filter or shift parameters past a malformed array entry.
+    fn serialize(mut self, document: &EditDocument) -> Result<Option<Vec<u8>>> {
+        if self.stages.is_empty() {
+            return Ok(None);
+        }
+        if self.stages.len() == 1 {
+            return self
+                .stages
+                .pop()
+                .map(|stage| stage.serialize(document))
+                .transpose();
+        }
+        let mut output = b"<< /Filter [".to_vec();
+        for (index, stage) in self.stages.iter().enumerate() {
+            if index != 0 {
+                output.push(b' ');
+            }
+            crate::writer::write_pdf_name(&mut output, stage.name);
+            check_filter_expansion(&output)?;
+        }
+        output.extend_from_slice(b"]");
+        if self.stages.iter().any(|stage| stage.parameters.is_some()) {
+            output.extend_from_slice(b" /DecodeParms [");
+            for (index, stage) in self.stages.into_iter().enumerate() {
+                if index != 0 {
+                    output.push(b' ');
+                }
+                if let Some(value) = stage.parameters {
+                    write_resolved_value(document, value, &mut output)?;
+                } else {
+                    output.extend_from_slice(b"null");
+                }
+                check_filter_expansion(&output)?;
+            }
+            output.push(b']');
+        }
+        output.extend_from_slice(b" >>");
+        Ok(Some(output))
+    }
+
     pub fn contains_dct(&self) -> bool {
         self.stages.iter().any(|stage| stage.name == b"DCTDecode")
     }
@@ -373,74 +434,82 @@ impl<'a> InlineFilterConfiguration<'a> {
 
     pub fn pipeline(self, document: &'a EditDocument) -> Result<Option<FilterPipeline<'a>>> {
         let Some(filter) = self.filter else {
-            return Ok(Some(FilterPipeline { stages: Vec::new() }));
+            return Ok(Some(FilterPipeline {
+                stages: SmallVec::new(),
+            }));
         };
-        let Some(filter) = document.resolve_current_value(filter)? else {
-            return Ok(None);
+        let Some(filter) = resolve_filter_reference(document, filter)? else {
+            return Ok(Some(FilterPipeline {
+                stages: SmallVec::new(),
+            }));
         };
+        if filter.is_null() {
+            return Ok(Some(FilterPipeline {
+                stages: SmallVec::new(),
+            }));
+        }
+
         let is_array = filter.array_items().is_some();
-        let mut names = Vec::new();
+        let mut stages = SmallVec::<[FilterStage<'a>; 2]>::new();
         if let Some(values) = filter.array_items() {
             for value in values {
-                let Some(value) = document.resolve_current_value(value)? else {
+                let Some(value) = resolve_filter_reference(document, value)? else {
                     return Ok(None);
                 };
                 let Some(name) = value.name().and_then(canonical_filter_name) else {
                     return Ok(None);
                 };
-                names.push(name);
+                if name == b"Crypt" && !stages.is_empty() {
+                    return Ok(None);
+                }
+                stages.push(FilterStage {
+                    name,
+                    parameters: None,
+                });
             }
         } else {
             let Some(name) = filter.name().and_then(canonical_filter_name) else {
                 return Ok(None);
             };
-            names.push(name);
+            stages.push(FilterStage {
+                name,
+                parameters: None,
+            });
         }
-
         let parameters = match self.parameters {
-            Some(value) => {
-                let Some(value) = document.resolve_current_value(value)? else {
-                    return Ok(None);
-                };
-                Some(value)
-            }
+            Some(value) => resolve_filter_reference(document, value)?,
             None => None,
         }
         .filter(|value| !value.is_null());
-        let mut slots = Vec::new();
+
         if let Some(parameters) = parameters {
             if is_array {
                 let Some(values) = parameters.array_items() else {
                     return Ok(None);
                 };
-                for value in values {
-                    let Some(parameter) = document.resolve_current_value(value)? else {
+                for (index, value) in values.enumerate() {
+                    let Some(stage) = stages.get_mut(index) else {
                         return Ok(None);
                     };
-                    let parameter = (!parameter.is_null()).then_some(parameter);
+                    let parameter =
+                        resolve_filter_reference(document, value)?.filter(|value| !value.is_null());
                     if parameter
                         .as_ref()
                         .is_some_and(|value| !value.is_dictionary())
                     {
                         return Ok(None);
                     }
-                    slots.push(parameter);
+                    stage.parameters = parameter;
                 }
             } else if parameters.is_dictionary() {
-                slots.push(Some(parameters));
+                stages
+                    .first_mut()
+                    .ok_or_else(|| Error::Invalid("missing filter stage".to_owned()))?
+                    .parameters = Some(parameters);
             } else {
                 return Ok(None);
             }
         }
-        if slots.len() > names.len() {
-            return Ok(None);
-        }
-        slots.resize_with(names.len(), || None);
-        let stages = names
-            .into_iter()
-            .zip(slots)
-            .map(|(name, parameters)| FilterStage { name, parameters })
-            .collect();
         Ok(Some(FilterPipeline { stages }))
     }
 
@@ -462,26 +531,12 @@ impl<'a> InlineFilterConfiguration<'a> {
             .all(|value| !value.contains_indirect_reference())
     }
 
-    fn serialize(self, document: &EditDocument) -> Result<Option<Vec<u8>>> {
-        let Some(filter) = self.filter else {
-            return Ok(None);
-        };
-        let mut output = Vec::new();
-        output.extend_from_slice(b"<<");
-        for (key, value) in [
-            (b"Filter".as_slice(), Some(filter)),
-            (b"DecodeParms", self.parameters),
-        ] {
-            let Some(value) = value else {
-                continue;
-            };
-            output.push(b' ');
-            crate::writer::write_pdf_name(&mut output, key);
-            output.push(b' ');
-            write_resolved_value(document, value, &mut output)?;
-        }
-        output.extend_from_slice(b" >>");
-        Ok(Some(output))
+    fn serialize(self, document: &'a EditDocument) -> Result<Option<Vec<u8>>> {
+        self.pipeline(document)?
+            .ok_or_else(|| {
+                Error::Invalid("invalid or unsupported stream filter pipeline".to_owned())
+            })?
+            .serialize(document)
     }
 
     pub fn decode(self, document: &EditDocument, encoded: Cow<'_, [u8]>) -> Result<Vec<u8>> {
@@ -871,6 +926,80 @@ mod tests {
                 raw
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_preserves_filter_slot_alignment_and_rejects_unknown_stages() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+        use std::fmt::Write as _;
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        )?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+
+        // Two rows of three samples, encoded with the PNG Up filter.
+        let encoded = encode_flate(&[2, 10, 20, 30, 2, 5, 6, 7], crate::FlateLevel::SIZE)?;
+        let mut ascii = String::new();
+        for byte in encoded {
+            write!(&mut ascii, "{byte:02x}")?;
+        }
+        ascii.push('>');
+        let ascii = ascii.as_bytes();
+        let name = |value: &[u8]| OwnedObject::Name(value.to_vec());
+        let params = OwnedObject::Dictionary(OwnedDictionary::from([
+            (b"Predictor".to_vec(), OwnedObject::Integer(12)),
+            (b"Columns".to_vec(), OwnedObject::Integer(3)),
+        ]));
+        let dictionary = |filters, parameters| {
+            OwnedDictionary::from([
+                (b"Filter".to_vec(), OwnedObject::array(filters)),
+                (b"DecodeParms".to_vec(), OwnedObject::array(parameters)),
+            ])
+        };
+        let valid = dictionary(
+            vec![name(b"AHx"), name(b"Fl")],
+            vec![OwnedObject::Null, params.clone()],
+        );
+        let expected = [10, 20, 30, 15, 26, 37];
+        assert_eq!(decode_stream(&document, &valid, ascii)?, expected);
+        assert_eq!(
+            decode_image_stream(&document, &valid, ascii, 3, 2, 8, 1)?,
+            expected
+        );
+
+        for malformed in [
+            dictionary(
+                vec![name(b"AHx"), name(b"UnknownFilter"), name(b"Fl")],
+                vec![OwnedObject::Null, OwnedObject::Null, params.clone()],
+            ),
+            dictionary(
+                vec![name(b"AHx"), OwnedObject::Integer(7), name(b"Fl")],
+                vec![OwnedObject::Null, OwnedObject::Null, params.clone()],
+            ),
+            dictionary(
+                vec![name(b"AHx"), name(b"Fl")],
+                vec![OwnedObject::Null, OwnedObject::Integer(7)],
+            ),
+            dictionary(
+                vec![name(b"AHx"), name(b"Fl")],
+                vec![OwnedObject::Null, params.clone(), OwnedObject::Null],
+            ),
+            dictionary(
+                vec![name(b"AHx"), name(b"Crypt"), name(b"Fl")],
+                vec![OwnedObject::Null, OwnedObject::Null, params],
+            ),
+        ] {
+            assert!(decode_stream(&document, &malformed, ascii).is_err());
+            assert!(decode_image_stream(&document, &malformed, ascii, 3, 2, 8, 1).is_err());
+        }
+        let unknown = OwnedDictionary::from([(b"Filter".to_vec(), name(b"UnknownFilter"))]);
+        assert!(decode_stream(&document, &unknown, b"not decoded").is_err());
         Ok(())
     }
 

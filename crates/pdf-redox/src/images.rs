@@ -1245,7 +1245,7 @@ fn transcode_source_safe(
     else {
         return Ok(false);
     };
-    let Some(pipeline) = config.pipeline(document)? else {
+    let Ok(Some(pipeline)) = config.pipeline(document) else {
         return Ok(false);
     };
     if pipeline.contains_dct() {
