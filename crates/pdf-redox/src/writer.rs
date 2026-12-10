@@ -68,6 +68,14 @@ impl<'a> DirectStreams<'a> {
 impl OutputPlan {
     fn new(document: &EditDocument) -> Result<Self> {
         let catalog_handle = ObjectHandle::Existing(document.source().catalog_id());
+        if !document
+            .current_value(catalog_handle)?
+            .is_some_and(|value| value.is_dictionary())
+        {
+            return Err(Error::Invalid(
+                "output document catalog must be a dictionary".to_owned(),
+            ));
+        }
         let reachable = document.reachable_output_objects()?;
         output_object_count(reachable.len())?;
 
@@ -1167,6 +1175,18 @@ mod tests {
             }
         };
         assert_eq!(stream.as_ref(), b"q Q");
+        Ok(())
+    }
+
+    #[test]
+    fn both_writers_reject_non_dictionary_catalogs() -> crate::Result<()> {
+        let mut document = EditDocument::from_bytes(sample_pdf(false))?;
+        let catalog = document.source().catalog_id();
+        document
+            .overlay_mut()
+            .replace(catalog, OwnedObject::Integer(42));
+        assert!(write_pdf(&document).is_err());
+        assert!(write_pdf_with_object_streams(&document, crate::FlateLevel::PROCESSING).is_err());
         Ok(())
     }
 
