@@ -11,7 +11,7 @@
 use super::{is_cidfont_type0c_program, resolved_descriptor_program_ref};
 use crate::{
     EditDocument, ObjectHandle, Result,
-    content::page_content_if_present,
+    content::decoded_content_value,
     content_stream::{operand_name, operand_number, operand_string, visit_instructions},
     direct_object::{
         DirectDictionaryView, DirectObjectTarget, DirectObjectVisitor, DirectPathStep,
@@ -694,7 +694,7 @@ impl GlyphUsageScanner<'_> {
 }
 
 enum GlyphContent {
-    Page(ObjectHandle),
+    Page(DirectObjectTarget),
     Stream(DirectObjectTarget),
 }
 
@@ -714,10 +714,13 @@ impl PlannedScan {
     ) -> Result<bool> {
         let content = match &self.content {
             GlyphContent::Page(page) => {
-                let Some(content) = page_content_if_present(document, *page)? else {
+                let Some(value) = page.current(document)? else {
+                    return Ok(true);
+                };
+                let Some(contents) = value.dictionary_entry(b"Contents") else {
                     return Ok(false);
                 };
-                content
+                decoded_content_value(document, contents)?
             }
             GlyphContent::Stream(target) => {
                 let Some(value) = target.current(document)? else {
@@ -844,15 +847,18 @@ fn plan_charprocs(
 
 fn plan_scans(
     document: &EditDocument,
-    pages: &[ObjectHandle],
     hints: FontGlyphUsageHints,
     inventory: &ResourceInventory,
     catalog: &mut FontCatalog,
 ) -> Result<Option<Vec<PlannedScan>>> {
     let mut scans = Vec::new();
-    for &page in pages {
+    let (pages, _) = crate::preservation::preservation_page_tree_targets(document)?;
+    for page in pages {
+        let Some(value) = page.current(document)? else {
+            return Ok(None);
+        };
         let scope = document
-            .inherited_page_resources(page)?
+            .inherited_page_resources_from_view(value)?
             .map(|resources| GlyphUsageScope::from_resources(document, &resources, catalog))
             .transpose()?
             .unwrap_or_default();
@@ -918,7 +924,6 @@ fn plan_scans(
 
 pub(super) fn font_glyph_usage_with_hints(
     document: &EditDocument,
-    pages: &[ObjectHandle],
     hints: FontGlyphUsageHints,
 ) -> Result<FontGlyphUsage> {
     let mut inventory = ResourceInventory::default();
@@ -943,7 +948,7 @@ pub(super) fn font_glyph_usage_with_hints(
             )?);
         }
     }
-    let Some(scans) = plan_scans(document, pages, hints, &inventory, &mut catalog)? else {
+    let Some(scans) = plan_scans(document, hints, &inventory, &mut catalog)? else {
         return Ok(FontGlyphUsage::default());
     };
     if catalog.fonts.is_empty() {
