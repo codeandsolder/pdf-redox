@@ -594,7 +594,7 @@ pub fn resource_xobject_bindings(
     )
 }
 
-/// Inspect the XObject category of an already materialized resource dictionary.
+/// Inspect the `XObject` category of an already materialized resource dictionary.
 pub fn owned_resource_xobject_bindings(
     document: &EditDocument,
     resources: &OwnedDictionary,
