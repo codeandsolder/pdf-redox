@@ -471,7 +471,6 @@ fn editable_font_program(
 )]
 fn union_sparse_cid_font_programs(
     document: &mut EditDocument,
-    pages: &[CowObjectHandle],
     flate_level: crate::FlateLevel,
     program_usage: &HashMap<CowObjectHandle, FontProgramUsage>,
     program_descriptors: &HashMap<CowObjectHandle, Vec<CowObjectHandle>>,
@@ -555,8 +554,7 @@ fn union_sparse_cid_font_programs(
 
     // Only pay the page-content glyph-usage scan after proving that at least
     // one 2+ program rendering-skeleton group exists.
-    let (identity_glyph_usage, _) =
-        font_glyph_usage_with_hints(document, pages, glyph_usage_hints)?;
+    let (identity_glyph_usage, _) = font_glyph_usage_with_hints(document, glyph_usage_hints)?;
     let incoming_references = incoming_reference_owners(document)?;
 
     let mut stats = FontOptimizationStats::default();
@@ -759,8 +757,7 @@ use glyph_usage::{IdentityGlyphUsage, font_glyph_usage_with_hints};
 
 #[cfg(test)]
 fn font_glyph_usage(document: &EditDocument) -> Result<glyph_usage::FontGlyphUsage> {
-    let pages = document.page_handles()?;
-    font_glyph_usage_with_hints(document, &pages, FontGlyphUsageHints::default())
+    font_glyph_usage_with_hints(document, FontGlyphUsageHints::default())
 }
 
 fn merge_program_usage(
@@ -1323,7 +1320,6 @@ fn dense_compact_cidfont_type2_programs_with_usage(
 /// deduplication has already canonicalized byte-identical stripped subsets.
 pub fn union_sparse_cid_font_programs_after_dedup(
     document: &mut EditDocument,
-    pages: &[CowObjectHandle],
     flate_level: crate::FlateLevel,
     graph: &FontUsageGraph,
     glyph_usage_hints: FontGlyphUsageHints,
@@ -1363,7 +1359,6 @@ pub fn union_sparse_cid_font_programs_after_dedup(
 
     union_sparse_cid_font_programs(
         document,
-        pages,
         flate_level,
         &program_usage,
         &program_descriptors,
@@ -1683,12 +1678,10 @@ fn font_program_subset_candidates(
 
 pub fn probe_profitable_font_outline_subset(
     document: &EditDocument,
-    pages: &[CowObjectHandle],
     flate_level: crate::FlateLevel,
     glyph_usage_hints: FontGlyphUsageHints,
 ) -> Result<Option<FontOutlineSubsetProbe>> {
-    let (identity_glyph_usage, _) =
-        font_glyph_usage_with_hints(document, pages, glyph_usage_hints)?;
+    let (identity_glyph_usage, _) = font_glyph_usage_with_hints(document, glyph_usage_hints)?;
     let profitable = 'programs: {
         for (program, gids) in &identity_glyph_usage {
             if gids.is_empty() {
@@ -1738,7 +1731,6 @@ struct FontOutlineCandidate {
 
 pub fn subset_font_outlines_after_dedup(
     document: &mut EditDocument,
-    pages: &[CowObjectHandle],
     flate_level: crate::FlateLevel,
     graph: &FontUsageGraph,
     pre_scanned: Option<FontOutlineSubsetProbe>,
@@ -1752,7 +1744,7 @@ pub fn subset_font_outlines_after_dedup(
     let identity_glyph_usage = if let Some(pre_scanned) = pre_scanned {
         pre_scanned.identity_glyph_usage
     } else {
-        font_glyph_usage_with_hints(document, pages, glyph_usage_hints)?.0
+        font_glyph_usage_with_hints(document, glyph_usage_hints)?.0
     };
     if identity_glyph_usage.is_empty() {
         return Ok(FontOptimizationStats::default());
@@ -2947,10 +2939,8 @@ mod tests {
     #[test]
     fn glyph_usage_scans_text_inside_tiling_patterns() -> Result<()> {
         let document = EditDocument::from_bytes(pattern_font_usage_fixture())?;
-        let pages = document.page_handles()?;
         let (identity, winansi) = font_glyph_usage_with_hints(
             &document,
-            &pages,
             FontGlyphUsageHints {
                 no_type3_font_scopes: true,
                 ..FontGlyphUsageHints::default()
@@ -2965,10 +2955,8 @@ mod tests {
     #[test]
     fn glyph_usage_scans_text_inside_type3_charprocs() -> Result<()> {
         let document = EditDocument::from_bytes(type3_font_usage_fixture(true))?;
-        let pages = document.page_handles()?;
         let (identity, winansi) = font_glyph_usage_with_hints(
             &document,
-            &pages,
             FontGlyphUsageHints {
                 no_tiling_pattern_scopes: true,
                 ..FontGlyphUsageHints::default()
@@ -3400,15 +3388,79 @@ mod tests {
     }
 
     #[test]
+    fn font_subset_retains_glyphs_used_on_direct_pages_with_inherited_resources() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+        use write_fonts::read::{FontRef, TableProvider};
+
+        let glyphs: Vec<_> = (0..5).map(|gid| Some(simple_test_glyph(gid))).collect();
+        let font = sparse_union_test_font(&glyphs, [0, 0, 100, 100])?;
+        let encoded = encode_flate(&font, crate::FlateLevel::SIZE)?;
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R << /Type /Page /Parent 2 0 R /Contents 5 0 R >>] /Count 2 /MediaBox [0 0 100 100] /Resources << /Font << /F1 6 0 R >> >> >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>")?;
+        pdf.stream(4, b"", b"BT /F1 10 Tf <0001> Tj ET")?;
+        pdf.stream(5, b"", b"BT /F1 10 Tf <0003> Tj ET")?;
+        pdf.object(6, b"<< /Type /Font /Subtype /Type0 /BaseFont /DirectPageTest /Encoding /Identity-H /DescendantFonts [7 0 R] >>")?;
+        pdf.object(7, b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /DirectPageTest /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 8 0 R /DW 500 >>")?;
+        pdf.object(8, b"<< /Type /FontDescriptor /FontName /DirectPageTest /Flags 4 /FontBBox [0 0 100 100] /ItalicAngle 0 /Ascent 100 /Descent 0 /CapHeight 100 /StemV 80 /FontFile2 9 0 R >>")?;
+        pdf.stream(
+            9,
+            format!("/Length1 {} /Filter /FlateDecode", font.len()).as_bytes(),
+            &encoded,
+        )?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let program = CowObjectHandle::Existing(ObjectId::new(9, 0));
+        let (used, _) = font_glyph_usage(&document)?;
+        assert_eq!(used.get(&program), Some(&BTreeSet::from([1, 3])));
+        let graph = collect_font_usage_graph(&document)?;
+        let subset = subset_font_outlines_after_dedup(
+            &mut document,
+            crate::FlateLevel::SIZE,
+            &graph,
+            None,
+            FontGlyphUsageHints::default(),
+        )?;
+        assert_eq!(subset.programs_glyph_subset, 1);
+        let output = EditDocument::from_bytes(document.write_compact()?)?;
+        let (used, _) = font_glyph_usage(&output)?;
+        let (&program, gids) = used
+            .iter()
+            .next()
+            .ok_or_else(|| Error::Invalid("retained font missing".into()))?;
+        assert_eq!(gids, &BTreeSet::from([1, 3]));
+        let bytes = output.decoded_stream_data(program)?;
+        let reduced =
+            FontRef::new(bytes.as_ref()).map_err(|error| Error::Invalid(error.to_string()))?;
+        let glyf = reduced
+            .glyf()
+            .map_err(|error| Error::Invalid(error.to_string()))?
+            .offset_data()
+            .as_bytes();
+        let offsets = sfnt_glyph_offsets(bytes.as_ref())
+            .ok_or_else(|| Error::Invalid("subset loca missing".into()))?;
+        for gid in [0, 1, 3] {
+            assert_eq!(
+                &glyf[offsets[gid]..offsets[gid + 1]],
+                glyphs[gid]
+                    .as_deref()
+                    .ok_or_else(|| Error::Invalid("fixture glyph missing".into()))?
+            );
+        }
+        for gid in [2, 4] {
+            assert_eq!(offsets[gid], offsets[gid + 1]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn identity_cidfont_outline_blanking_is_wired_and_idempotent() -> Result<()> {
         use write_fonts::read::{FontRef, TableProvider};
 
         let mut document = EditDocument::from_bytes(identity_cid_outline_fixture()?)?;
-        let pages = document.page_handles()?;
         assert!(
             probe_profitable_font_outline_subset(
                 &document,
-                &pages,
                 crate::FlateLevel::SIZE,
                 FontGlyphUsageHints::default(),
             )?
@@ -3418,7 +3470,6 @@ mod tests {
         assert_eq!(stripped.programs_glyph_subset, 0);
         let probe = probe_profitable_font_outline_subset(
             &document,
-            &pages,
             crate::FlateLevel::SIZE,
             FontGlyphUsageHints::default(),
         )?
@@ -3426,7 +3477,6 @@ mod tests {
         let graph = collect_font_usage_graph(&document)?;
         let first = subset_font_outlines_after_dedup(
             &mut document,
-            &pages,
             crate::FlateLevel::SIZE,
             &graph,
             Some(probe),
@@ -3456,12 +3506,10 @@ mod tests {
 
         let output = document.write_compact()?;
         let mut reparsed = EditDocument::from_bytes(output)?;
-        let reparsed_pages = reparsed.page_handles()?;
         let graph = collect_font_usage_graph(&reparsed)?;
         assert!(
             probe_profitable_font_outline_subset(
                 &reparsed,
-                &reparsed_pages,
                 crate::FlateLevel::SIZE,
                 FontGlyphUsageHints::default(),
             )?
@@ -3469,7 +3517,6 @@ mod tests {
         );
         let second = subset_font_outlines_after_dedup(
             &mut reparsed,
-            &reparsed_pages,
             crate::FlateLevel::SIZE,
             &graph,
             None,
@@ -3606,10 +3653,8 @@ mod tests {
             .ok_or_else(|| Error::Invalid("deduplicated font program is missing".to_owned()))?;
 
         let graph = collect_font_usage_graph(&document)?;
-        let pages = document.page_handles()?;
         let subset = subset_font_outlines_after_dedup(
             &mut document,
-            &pages,
             crate::FlateLevel::SIZE,
             &graph,
             None,
@@ -3661,10 +3706,8 @@ mod tests {
         let dedup = crate::dedup::canonicalize_font_program_streams(&mut document)?;
         assert_eq!(dedup.duplicate_streams_detected, 0);
         let graph = collect_font_usage_graph(&document)?;
-        let pages = document.page_handles()?;
         let union = union_sparse_cid_font_programs_after_dedup(
             &mut document,
-            &pages,
             crate::FlateLevel::SIZE,
             &graph,
             FontGlyphUsageHints::default(),
@@ -3689,7 +3732,6 @@ mod tests {
 
         let _ = subset_font_outlines_after_dedup(
             &mut document,
-            &pages,
             crate::FlateLevel::SIZE,
             &graph,
             None,

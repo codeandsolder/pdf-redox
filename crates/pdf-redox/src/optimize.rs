@@ -114,7 +114,6 @@ const fn add_font_rendering_stats(total: &mut FontOptimizationStats, delta: Font
 
 fn run_font_graph_phase(
     document: &mut EditDocument,
-    pages: &[crate::ObjectHandle],
     cfg: &Config,
     before: &PdfAnalysis,
     flate_level: crate::FlateLevel,
@@ -150,7 +149,6 @@ fn run_font_graph_phase(
         timed(timings, "font-sparse-union", || {
             union_sparse_cid_font_programs_after_dedup(
                 document,
-                pages,
                 flate_level,
                 graph,
                 font_glyph_usage_hints,
@@ -175,12 +173,7 @@ fn run_font_graph_phase(
         false
     } else {
         outline_probe = timed(timings, "font-outline-opportunity", || {
-            probe_profitable_font_outline_subset(
-                document,
-                pages,
-                flate_level,
-                font_glyph_usage_hints,
-            )
+            probe_profitable_font_outline_subset(document, flate_level, font_glyph_usage_hints)
         })?;
         outline_probe.is_some()
     };
@@ -189,7 +182,6 @@ fn run_font_graph_phase(
         timed(timings, "font-outline-subset", || {
             subset_font_outlines_after_dedup(
                 document,
-                pages,
                 flate_level,
                 graph,
                 outline_probe,
@@ -237,7 +229,6 @@ fn run_font_graph_phase(
 struct FontDedupContext<'a> {
     cfg: &'a Config,
     before: &'a PdfAnalysis,
-    pages: &'a [crate::ObjectHandle],
     preservation: &'a PreservationStats,
     scrub: &'a crate::scrub::ScrubStats,
     ext_gstate_dictionary_handles: Option<&'a [crate::ObjectHandle]>,
@@ -383,9 +374,7 @@ fn run_font_dedup_phase(
     context: FontDedupContext<'_>,
     timings: &mut BTreeMap<String, f64>,
 ) -> Result<FontDedupPhaseResult> {
-    let FontDedupContext {
-        cfg, before, pages, ..
-    } = context;
+    let FontDedupContext { cfg, before, .. } = context;
     let flate_level = cfg.optimization_goal.flate_level();
     // Strip rendering-irrelevant editing/layout state before font-program
     // dedup so producer subsets can converge to the same program.
@@ -422,7 +411,6 @@ fn run_font_dedup_phase(
         cid_cmap_source_inventory_still_valid,
     } = run_font_graph_phase(
         document,
-        pages,
         cfg,
         before,
         flate_level,
@@ -1208,7 +1196,6 @@ fn optimize_pdf_with_document(
         FontDedupContext {
             cfg,
             before: &before,
-            pages: &stable_pages,
             preservation: &preservation,
             scrub: &scrub,
             ext_gstate_dictionary_handles,
