@@ -4,7 +4,10 @@ use crate::{
     cos_fingerprint::exact_dictionary_fingerprint,
     digest::sha256_hex,
     hidden_text::analyze_hidden_text,
-    source::{CosScalar, CurrentArrayIter, CurrentDictionaryIter, CurrentValue, NumericValue},
+    source::{
+        CosScalar, CurrentArrayIter, CurrentChildKey, CurrentChildren, CurrentDictionaryIter,
+        CurrentValue, NumericValue,
+    },
 };
 use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
@@ -70,9 +73,73 @@ fn duplicate_payload_stats(map: &HashMap<[u8; 32], (usize, usize)>) -> (usize, u
         })
 }
 
-// Compact, lossless role topology: reference handles, ordered dictionary keys
-// and COS types are retained, while scalar payloads and stream bytes are not.
-type RoleDictionaryEntry = (Box<[u8]>, RoleValue);
+// The role report needs the root COS kind, root dictionary keys and routes
+// to indirect references. Scalar payloads and nested container trees do not
+// survive this projection. In particular, a huge scalar array allocates no
+// per-element topology, and construction and destruction are stack-safe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct RoleRoute {
+    override_role: Option<&'static str>,
+    through_dictionary: bool,
+}
+
+impl RoleRoute {
+    fn through_child(mut self, key: CurrentChildKey<'_>) -> Self {
+        if let CurrentChildKey::Dictionary(name) = key {
+            self.through_dictionary = true;
+            if let Some(role) = incoming_role_for_key(name.as_ref()) {
+                self.override_role = Some(role);
+            }
+        }
+        self
+    }
+
+    fn apply(self, role: &'static str) -> Option<&'static str> {
+        if self.through_dictionary && !role_descends_into_dictionary(role) {
+            None
+        } else {
+            Some(self.override_role.unwrap_or(role))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RoleReference {
+    target: CowObjectHandle,
+    route: RoleRoute,
+}
+
+fn direct_reference_routes(root: &CurrentValue<'_>) -> Vec<RoleReference> {
+    let mut references = Vec::new();
+    if let Some(target) = root.reference() {
+        references.push(RoleReference {
+            target,
+            route: RoleRoute::default(),
+        });
+        return references;
+    }
+    let mut frames = SmallVec::<[(CurrentChildren<'_>, RoleRoute); 4]>::new();
+    if let Some(children) = root.children(true) {
+        frames.push((children, RoleRoute::default()));
+    }
+    while let Some((children, route)) = frames.last_mut() {
+        let Some((key, child)) = children.next() else {
+            frames.pop();
+            continue;
+        };
+        let route = route.through_child(key);
+        if let Some(target) = child.reference() {
+            references.push(RoleReference { target, route });
+        } else if let Some(children) = child.children(true) {
+            frames.push((children, route));
+        }
+    }
+    references.sort_unstable();
+    references.dedup();
+    references
+}
+
+type RoleDictionaryEntry = (Box<[u8]>, Vec<RoleReference>);
 
 #[derive(Debug)]
 enum RoleValue {
@@ -82,9 +149,9 @@ enum RoleValue {
     Name,
     String,
     Reference(CowObjectHandle),
-    Array(Vec<Self>),
-    Dictionary(Vec<(Box<[u8]>, Self)>),
-    Stream(Vec<(Box<[u8]>, Self)>),
+    Array(Vec<RoleReference>),
+    Dictionary(Vec<RoleDictionaryEntry>),
+    Stream(Vec<RoleDictionaryEntry>),
 }
 
 impl RoleValue {
@@ -99,14 +166,23 @@ impl RoleValue {
                 CosScalar::Reference(handle) => Self::Reference(handle),
             };
         }
-        if let Some(values) = object.array_items() {
-            return Self::Array(values.map(|value| Self::from_value(&value)).collect());
+        if object.array_items().is_some() {
+            return Self::Array(direct_reference_routes(object));
         }
         let Some(entries) = object.dictionary_entries() else {
             unreachable!("non-scalar COS value is a container")
         };
         let dictionary = entries
-            .map(|(key, value)| (key.as_ref().into(), Self::from_value(&value)))
+            .map(|(key, value)| {
+                // Editable overlay stream dictionaries can explicitly contain
+                // Length, but the writer never follows this transport property.
+                let references = if object.is_stream() && key.as_ref() == b"Length" {
+                    Vec::new()
+                } else {
+                    direct_reference_routes(&value)
+                };
+                (key.as_ref().into(), references)
+            })
             .collect();
         if object.is_stream() {
             Self::Stream(dictionary)
@@ -122,37 +198,23 @@ impl RoleValue {
         }
     }
 
-    fn collect_references(&self, refs: &mut BTreeSet<CowObjectHandle>) {
+    #[cfg(test)]
+    fn references(&self) -> Vec<CowObjectHandle> {
+        let mut refs = BTreeSet::new();
         match self {
             Self::Reference(handle) => {
                 refs.insert(*handle);
             }
-            Self::Array(values) => {
-                for value in values {
-                    value.collect_references(refs);
-                }
-            }
-            Self::Dictionary(dictionary) => {
-                for (_, value) in dictionary {
-                    value.collect_references(refs);
-                }
-            }
-            Self::Stream(dictionary) => {
-                // Match OwnedObject::references(): stream /Length is transport
-                // metadata and must not contribute an indirect reference edge.
-                for (key, value) in dictionary {
-                    if key.as_ref() != b"Length" {
-                        value.collect_references(refs);
-                    }
-                }
+            Self::Array(routes) => refs.extend(routes.iter().map(|edge| edge.target)),
+            Self::Dictionary(properties) | Self::Stream(properties) => {
+                refs.extend(
+                    properties
+                        .iter()
+                        .flat_map(|(_, routes)| routes.iter().map(|edge| edge.target)),
+                );
             }
             Self::Null | Self::Boolean | Self::Number | Self::Name | Self::String => {}
         }
-    }
-
-    fn references(&self) -> Vec<CowObjectHandle> {
-        let mut refs = BTreeSet::new();
-        self.collect_references(&mut refs);
         refs.into_iter().collect()
     }
 }
@@ -214,6 +276,18 @@ fn role_descends_into_dictionary(role: &str) -> bool {
     role != "page-content"
 }
 
+fn enqueue_role_routes(
+    queue: &mut VecDeque<(CowObjectHandle, &'static str)>,
+    routes: &[RoleReference],
+    role: &'static str,
+) {
+    queue.extend(routes.iter().filter_map(|edge| {
+        edge.route
+            .apply(role)
+            .map(|resolved| (edge.target, resolved))
+    }));
+}
+
 fn collect_incoming_roles(
     objects: &[(CowObjectHandle, RoleValue)],
     page_handles: &HashSet<CowObjectHandle>,
@@ -230,59 +304,40 @@ fn collect_incoming_roles(
         let Some(dictionary) = object.as_dictionary() else {
             continue;
         };
-        if page_handles.contains(handle)
-            && let Some(contents) = dictionary
-                .iter()
-                .find(|(key, _)| key.as_ref() == b"Contents")
-                .map(|(_, value)| value)
-        {
-            queue.push_back((contents, "page-content"));
-        }
-        for (key, value) in dictionary {
-            if let Some(role) = incoming_role_for_key(key) {
-                queue.push_back((value, role));
+        for (key, routes) in dictionary {
+            let role = if page_handles.contains(handle) && key.as_ref() == b"Contents" {
+                Some("page-content")
+            } else {
+                incoming_role_for_key(key)
+            };
+            if let Some(role) = role {
+                enqueue_role_routes(&mut queue, routes, role);
             }
         }
     }
 
-    while let Some((value, role)) = queue.pop_front() {
-        match value {
-            RoleValue::Reference(handle) => {
-                if !seen.insert((*handle, role)) {
-                    continue;
-                }
-                let Some(target) = objects_by_handle.get(handle) else {
-                    continue;
-                };
-                match *target {
-                    RoleValue::Stream(_) => {
-                        roles.entry(*handle).or_default().insert(role);
-                    }
-                    RoleValue::Array(values) => {
-                        for value in values {
-                            queue.push_back((value, role));
-                        }
-                    }
-                    RoleValue::Dictionary(dictionary) if role_descends_into_dictionary(role) => {
-                        for (key, child) in dictionary {
-                            queue.push_back((child, incoming_role_for_key(key).unwrap_or(role)));
-                        }
-                    }
-                    _ => {}
+    while let Some((handle, role)) = queue.pop_front() {
+        if !seen.insert((handle, role)) {
+            continue;
+        }
+        let Some(object) = objects_by_handle.get(&handle) else {
+            continue;
+        };
+        match object {
+            RoleValue::Stream(_) => {
+                roles.entry(handle).or_default().insert(role);
+            }
+            RoleValue::Array(routes) => enqueue_role_routes(&mut queue, routes, role),
+            RoleValue::Dictionary(properties) if role_descends_into_dictionary(role) => {
+                for (key, routes) in properties {
+                    enqueue_role_routes(
+                        &mut queue,
+                        routes,
+                        incoming_role_for_key(key).unwrap_or(role),
+                    );
                 }
             }
-            RoleValue::Array(values) => {
-                for value in values {
-                    queue.push_back((value, role));
-                }
-            }
-            RoleValue::Dictionary(dictionary) | RoleValue::Stream(dictionary)
-                if role_descends_into_dictionary(role) =>
-            {
-                for (key, child) in dictionary {
-                    queue.push_back((child, incoming_role_for_key(key).unwrap_or(role)));
-                }
-            }
+            RoleValue::Reference(target) => queue.push_back((*target, role)),
             _ => {}
         }
     }
@@ -476,7 +531,8 @@ fn record_role_inventory(
             *out.object_key_counts
                 .entry(format!("{source_role}/{key_text}"))
                 .or_default() += 1;
-            for target in value.references() {
+            let targets: BTreeSet<_> = value.iter().map(|edge| edge.target).collect();
+            for target in targets {
                 let target_role = object_roles.get(&target).map_or("missing", String::as_str);
                 *out.object_reference_edge_counts
                     .entry(format!("{source_role}/{key_text}->{target_role}"))
@@ -2075,6 +2131,111 @@ mod tests {
                 .map(|roles| roles.contains("metadata")),
             Some(true)
         );
+    }
+
+    #[test]
+    fn deep_role_projection_preserves_reference_context_without_recursive_topology() -> Result<()> {
+        let handle = |number| CowObjectHandle::Existing(crate::ObjectId::new(number, 0));
+        let page = handle(1);
+        let content = handle(2);
+        let hidden = handle(3);
+        let thumbnail = handle(4);
+        let alias = handle(5);
+        let mut deep = OwnedObject::Dictionary(OwnedDictionary::from([(
+            b"Thumb".to_vec(),
+            OwnedObject::Reference(alias),
+        )]));
+        for index in 0..20_000 {
+            deep = if index % 2 == 0 {
+                OwnedObject::array(vec![deep])
+            } else {
+                OwnedObject::Dictionary(OwnedDictionary::from([(b"Nested".to_vec(), deep)]))
+            };
+        }
+        let page_object = OwnedObject::Dictionary(OwnedDictionary::from([
+            (
+                b"Contents".to_vec(),
+                OwnedObject::array(vec![
+                    OwnedObject::Reference(content),
+                    OwnedObject::array(vec![OwnedObject::Reference(content)]),
+                    OwnedObject::Dictionary(OwnedDictionary::from([(
+                        b"Metadata".to_vec(),
+                        OwnedObject::Reference(hidden),
+                    )])),
+                ]),
+            ),
+            (b"Metadata".to_vec(), deep),
+        ]));
+        let stream = OwnedObject::Stream {
+            dictionary: OwnedDictionary::from([(b"Length".to_vec(), OwnedObject::Reference(page))]),
+            data: crate::StreamData::Owned(Vec::new().into()),
+        };
+        let alias_object = OwnedObject::Reference(thumbnail);
+        let objects = [
+            (page, &page_object),
+            (content, &stream),
+            (hidden, &stream),
+            (thumbnail, &stream),
+            (alias, &alias_object),
+        ]
+        .map(|(handle, value)| (handle, RoleValue::from_value(&CurrentValue::Owned(value))));
+        assert_eq!(objects[0].1.references(), page_object.references());
+        let roles = collect_incoming_roles(&objects, &HashSet::from([page]));
+        assert_eq!(roles.get(&content), Some(&HashSet::from(["page-content"])));
+        assert_eq!(roles.get(&thumbnail), Some(&HashSet::from(["thumbnail"])));
+        assert!(!roles.contains_key(&hidden));
+        let mut facts = HashMap::from([(
+            page,
+            DeepObjectFacts {
+                kind: Some(b"Page".to_vec()),
+                subtype: None,
+                raw_stream_bytes: None,
+            },
+        )]);
+        for handle in [content, hidden, thumbnail] {
+            facts.insert(
+                handle,
+                DeepObjectFacts {
+                    kind: None,
+                    subtype: None,
+                    raw_stream_bytes: Some(0),
+                },
+            );
+        }
+        let mut report = PdfAnalysis::default();
+        record_role_inventory(
+            &objects,
+            &facts,
+            &HashSet::new(),
+            &HashSet::new(),
+            &roles,
+            &mut report,
+        )?;
+        assert_eq!(
+            report
+                .object_reference_edge_counts
+                .get("dict:Page/Contents->stream:page-content"),
+            Some(&1)
+        );
+        assert_eq!(
+            report
+                .object_reference_edge_counts
+                .get("dict:Page/Contents->stream:other"),
+            Some(&1)
+        );
+        assert_eq!(
+            report
+                .object_reference_edge_counts
+                .get("dict:Page/Metadata->reference"),
+            Some(&1)
+        );
+        assert!(
+            !report
+                .object_reference_edge_counts
+                .keys()
+                .any(|key| key.contains("/Length->"))
+        );
+        Ok(())
     }
 
     #[test]
