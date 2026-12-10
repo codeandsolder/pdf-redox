@@ -439,7 +439,11 @@ fn indexed_rgb_base_color_space(
 }
 
 fn source_filter(document: &EditDocument, dictionary: &OwnedDictionary) -> Result<Option<Vec<u8>>> {
-    resolved_name(document, dictionary.get(b"Filter".as_slice()))
+    let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)
+    else {
+        return Ok(None);
+    };
+    config.single_filter_name(document)
 }
 
 fn indexed_color_space(base_color_space: OwnedObject, palette: &[u8]) -> Result<OwnedObject> {
@@ -1965,6 +1969,67 @@ mod tests {
         assert!(!passes_savings(options, original, raw.len()));
         assert!(passes_savings(options, original, entropy_optimized.len()));
         assert!(finalize_jpeg_candidate(raw, original, options).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn singleton_dct_filter_preserves_pdf_specific_decoded_samples() -> Result<()> {
+        let jpeg = rgb_jpeg(100)?;
+        let mut document = EditDocument::from_bytes(direct_jpeg_pdf(&jpeg, b"")?)?;
+        let Some(&handle) = document.reachable_streams_with_subtype(b"Image")?.first() else {
+            return Err(Error::Invalid("image fixture is unreachable".into()));
+        };
+        let OwnedObject::Stream { dictionary, .. } = document.edit_handle(handle)? else {
+            return Err(Error::Invalid("image fixture is not a stream".into()));
+        };
+        dictionary.insert(
+            b"Filter".to_vec(),
+            OwnedObject::array(vec![OwnedObject::Name(b"DCT".to_vec())]),
+        );
+        dictionary.insert(
+            b"DecodeParms".to_vec(),
+            OwnedObject::array(vec![OwnedObject::Dictionary(
+                [(b"ColorTransform".to_vec(), OwnedObject::Integer(0))]
+                    .into_iter()
+                    .collect(),
+            )]),
+        );
+        let params = hayro_syntax::object::stream::ImageDecodeParams {
+            width: 64,
+            height: 64,
+            bpc: Some(8),
+            num_components: Some(3),
+            ..Default::default()
+        };
+        let decode = |data: &[u8]| {
+            hayro_syntax::object::stream::decode_standalone_image_stream(
+                b"<< /Filter [/DCT] /DecodeParms [<< /ColorTransform 0 >>] >>",
+                data,
+                &params,
+            )
+            .map_err(|error| Error::Invalid(format!("fixture JPEG decode failed: {error:?}")))
+        };
+        let expected = decode(&jpeg)?;
+        let before = crate::writer::write_pdf(&document)?;
+        let mut document = EditDocument::from_bytes(before)?;
+        let stats = crate::jpeg_optimize::optimize_jpeg_entropy(&mut document, 1, 0)?;
+        assert_eq!(stats.streams_considered, 1);
+        assert_eq!(stats.streams_optimized, 1);
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        let Some(&image) = output.reachable_streams_with_subtype(b"Image")?.first() else {
+            return Err(Error::Invalid("optimized image is unreachable".into()));
+        };
+        let Some(OwnedObject::Stream { dictionary, data }) = output.current_owned_object(image)?
+        else {
+            return Err(Error::Invalid("optimized image is not a stream".into()));
+        };
+        let raw = data.bytes(output.source())?;
+        assert!(raw.len() < jpeg.len());
+        assert_eq!(decode(raw.as_ref())?, expected);
+        assert_eq!(
+            source_filter(&output, &dictionary)?.as_deref(),
+            Some(b"DCT".as_slice())
+        );
         Ok(())
     }
 

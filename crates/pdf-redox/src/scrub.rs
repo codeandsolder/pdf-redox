@@ -477,25 +477,14 @@ fn scrub_jpeg_metadata(
         };
         // A DCT filter can be a name or the sole entry of a filter array.
         // Do not interpret external-file stream bytes as inline JPEG data.
-        if crate::stream_codec::InlineFilterConfiguration::from_stream(&stream).is_err() {
-            continue;
-        }
-        let Some(mut filter) = stream.resolved_entry(document, b"Filter")? else {
+        let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_stream(&stream)
+        else {
             continue;
         };
-        if let Some(mut filters) = filter.array_items() {
-            let Some(first) = filters.next() else {
-                continue;
-            };
-            if filters.next().is_some() {
-                continue;
-            }
-            let Some(resolved) = document.resolve_current_value(first)? else {
-                continue;
-            };
-            filter = resolved;
-        }
-        if !matches!(filter.name(), Some(b"DCTDecode" | b"DCT")) {
+        if !matches!(
+            config.single_filter_name(document)?.as_deref(),
+            Some(b"DCTDecode" | b"DCT")
+        ) {
             continue;
         }
         let raw = stream.stream_bytes(document.source())?;

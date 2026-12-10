@@ -21,16 +21,13 @@ impl JpegEntropyStats {
 }
 
 fn is_safe_lone_dct(document: &EditDocument, dictionary: &OwnedDictionary) -> Result<bool> {
-    if crate::stream_codec::has_external_file_stream_entries(dictionary) {
-        return Ok(false);
-    }
-
-    let Some(filter) = dictionary.get(b"Filter".as_slice()) else {
+    let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)
+    else {
         return Ok(false);
     };
     if !matches!(
-        document.resolve_owned_value(filter)?,
-        Some(OwnedObject::Name(name)) if matches!(name.as_slice(), b"DCTDecode" | b"DCT")
+        config.single_filter_name(document)?.as_deref(),
+        Some(b"DCTDecode" | b"DCT")
     ) {
         return Ok(false);
     }
@@ -42,6 +39,45 @@ fn is_safe_lone_dct(document: &EditDocument, dictionary: &OwnedDictionary) -> Re
         document.resolve_owned_value(subtype)?,
         Some(OwnedObject::Name(name)) if name == b"Image"
     ))
+}
+
+fn image_decode_params(
+    document: &EditDocument,
+    dictionary: &OwnedDictionary,
+) -> Result<Option<hayro_syntax::object::stream::ImageDecodeParams>> {
+    use crate::source::{CurrentValue, NumericValue};
+    let integer = |key: &[u8]| -> Result<Option<i64>> {
+        let Some(value) = dictionary.get(key) else {
+            return Ok(None);
+        };
+        let Some(value) = document.resolve_current_value(CurrentValue::Owned(value))? else {
+            return Ok(None);
+        };
+        Ok(match value.number() {
+            Some(NumericValue::Integer(value)) => Some(value),
+            _ => None,
+        })
+    };
+    let Some(width) = integer(b"Width")?
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v != 0)
+    else {
+        return Ok(None);
+    };
+    let Some(height) = integer(b"Height")?
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v != 0)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(hayro_syntax::object::stream::ImageDecodeParams {
+        width,
+        height,
+        bpc: integer(b"BitsPerComponent")?.and_then(|v| u8::try_from(v).ok()),
+        // DCT determines component count from its frame. The standalone
+        // comparison above also proves unchanged dimensions and pixel format.
+        ..Default::default()
+    }))
 }
 
 fn compatible_decode(data: &[u8]) -> Option<libjpeg_turbo_rs::Image> {
@@ -134,6 +170,19 @@ pub fn optimize_jpeg_entropy(
             || saving.saturating_mul(100)
                 < raw.len().saturating_mul(usize::from(min_savings_percent))
         {
+            continue;
+        }
+
+        // A standalone JPEG decoder cannot certify the PDF-specific decode
+        // path (including ColorTransform and repaired image dimensions).
+        let Some(params) = image_decode_params(document, dictionary)? else {
+            continue;
+        };
+        let config = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)?;
+        if !matches!(
+            config.image_decoding_matches(document, raw.as_ref(), &optimized, &params),
+            Ok(true)
+        ) {
             continue;
         }
 

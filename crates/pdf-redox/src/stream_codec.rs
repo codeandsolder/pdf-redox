@@ -110,12 +110,57 @@ impl<'a> InlineFilterConfiguration<'a> {
         Self::from_lookup(|key| stream.dictionary_entry(key))
     }
 
-    fn from_dictionary(dictionary: &'a OwnedDictionary) -> Result<Self> {
+    pub(crate) fn from_dictionary(dictionary: &'a OwnedDictionary) -> Result<Self> {
         Self::from_lookup(|key| dictionary.get(key).map(CurrentValue::Owned))
     }
 
     pub const fn is_unfiltered(&self) -> bool {
         self.filter.is_none()
+    }
+
+    /// Resolve a scalar filter name or the sole entry of a filter array.
+    /// Keep a multi-stage pipeline distinct from a single codec.
+    pub(crate) fn single_filter_name(self, document: &EditDocument) -> Result<Option<Vec<u8>>> {
+        let Some(filter) = self.filter else {
+            return Ok(None);
+        };
+        let Some(mut filter) = document.resolve_current_value(filter)? else {
+            return Ok(None);
+        };
+        if let Some(mut filters) = filter.array_items() {
+            let Some(first) = filters.next() else {
+                return Ok(None);
+            };
+            if filters.next().is_some() {
+                return Ok(None);
+            }
+            let Some(resolved) = document.resolve_current_value(first)? else {
+                return Ok(None);
+            };
+            filter = resolved;
+        }
+        Ok(filter.name().map(<[u8]>::to_vec))
+    }
+
+    /// Check a candidate against the actual PDF image decoder and the original
+    /// filter parameters, not just a standalone codec's default color transform.
+    pub(crate) fn image_decoding_matches(
+        self,
+        document: &EditDocument,
+        original: &[u8],
+        candidate: &[u8],
+        params: &hayro_syntax::object::stream::ImageDecodeParams,
+    ) -> Result<bool> {
+        let Some(dictionary) = self.serialize(document)? else {
+            return Ok(original == candidate);
+        };
+        let decode = |data| {
+            hayro_syntax::object::stream::decode_standalone_image_stream(&dictionary, data, params)
+        };
+        let Ok(before) = decode(original) else {
+            return Ok(false);
+        };
+        Ok(decode(candidate).is_ok_and(|after| before == after))
     }
 
     pub fn is_direct(&self) -> bool {
@@ -367,30 +412,16 @@ pub fn is_unfiltered_or_lone_flate(
     document: &EditDocument,
     dictionary: &OwnedDictionary,
 ) -> Result<bool> {
-    if has_external_file_stream_entries(dictionary) {
+    let Ok(config) = InlineFilterConfiguration::from_dictionary(dictionary) else {
         return Ok(false);
-    }
-    let Some(filter) = dictionary.get(b"Filter".as_slice()) else {
+    };
+    if config.is_unfiltered() {
         return Ok(true);
-    };
-    let Some(filter) = document.resolve_owned_value(filter)? else {
-        return Ok(false);
-    };
-    match filter {
-        OwnedObject::Name(name) => Ok(matches!(name.as_slice(), b"FlateDecode" | b"Fl")),
-        OwnedObject::Array(values) if values.len() == 1 => {
-            let Some(value) = values.first() else {
-                return Ok(false);
-            };
-            let Some(value) = document.resolve_owned_value(value)? else {
-                return Ok(false);
-            };
-            Ok(
-                matches!(value, OwnedObject::Name(name) if matches!(name.as_slice(), b"FlateDecode" | b"Fl")),
-            )
-        }
-        _ => Ok(false),
     }
+    Ok(matches!(
+        config.single_filter_name(document)?.as_deref(),
+        Some(b"FlateDecode" | b"Fl")
+    ))
 }
 
 /// Normalize a rewritten stream to plain Flate with no predictor parameters.
