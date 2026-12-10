@@ -545,7 +545,7 @@ mod tests {
             text: "A".to_owned(),
             confidence: 0.2,
             reviewed: true,
-            ..prediction.clone()
+            ..prediction
         };
         let ocr = OcrDocument {
             schema_version: 3,

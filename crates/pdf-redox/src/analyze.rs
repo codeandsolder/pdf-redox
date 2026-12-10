@@ -2191,7 +2191,7 @@ mod tests {
         pdf.object(11, b"<< /BM /Multiply /CA 0.5 >>")?;
         let input = pdf.finish(1)?;
         let source = EditDocument::from_bytes(input.clone())?;
-        let mut overlay = EditDocument::from_bytes(input.clone())?;
+        let mut overlay = EditDocument::from_bytes(input)?;
         for id in overlay.source().object_ids() {
             let _ = overlay.edit_handle(CowObjectHandle::Existing(id))?;
         }
@@ -2299,7 +2299,7 @@ mod tests {
         pdf.object(6, b"<< /CA 0.5 /ca 0.5 >>")?;
 
         let input = pdf.finish(1)?;
-        let document = EditDocument::from_bytes(input.clone())?;
+        let document = EditDocument::from_bytes(input)?;
         let analysis = analyze_document_for_optimization(&document)?;
         assert_eq!(analysis.ext_gstate_dictionary_handles.len(), 2);
         Ok(())
@@ -2320,7 +2320,7 @@ mod tests {
         pdf.object(9, b"<< /GS1 5 0 R /GS2 6 0 R >>")?;
 
         let input = pdf.finish(1)?;
-        let document = EditDocument::from_bytes(input.clone())?;
+        let document = EditDocument::from_bytes(input)?;
         let analysis = analyze_document_for_optimization(&document)?;
         assert_eq!(analysis.ext_gstate_dictionary_handles.len(), 2);
         Ok(())
@@ -2338,7 +2338,7 @@ mod tests {
         pdf.stream(4, b"", b"q Q")?;
 
         let input = pdf.finish(1)?;
-        let document = EditDocument::from_bytes(input.clone())?;
+        let document = EditDocument::from_bytes(input)?;
         let analysis = analyze_document_for_optimization(&document)?;
         assert_eq!(analysis.ext_gstate_dictionary_handles.len(), 0);
         Ok(())
