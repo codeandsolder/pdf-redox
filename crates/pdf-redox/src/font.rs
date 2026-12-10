@@ -1802,20 +1802,22 @@ fn direct_dictionary_descriptor_program_ref(
     Ok(dictionary.direct_dictionary_reference(b"FontDescriptor", key))
 }
 
-/// A dense remap changes both the font program's GID address space and
-/// every explicit mapping stream. Count actual reference edges, not just
-/// owning objects: even a second property in the same owner can be a
-/// non-font consumer of either stream.
+/// Font program rewrites require all incoming edges to be recognized font
+/// uses. Dense GID remapping additionally requires explicit CIDFontType2
+/// FontFile2 and map edges. Counting edges (rather than distinct owners)
+/// detects a second, non-font reference even within the same dictionary.
 #[derive(Default)]
-struct DenseReferenceInventory {
+struct FontReferenceInventory {
     incoming: HashMap<CowObjectHandle, usize>,
+    font_descriptors: HashMap<CowObjectHandle, usize>,
     cid_descriptors: HashMap<CowObjectHandle, usize>,
-    descriptor_programs: Vec<(CowObjectHandle, CowObjectHandle)>,
+    descriptor_programs: Vec<(CowObjectHandle, CowObjectHandle, bool)>,
     direct_programs: HashMap<CowObjectHandle, usize>,
+    dense_programs: HashMap<CowObjectHandle, usize>,
     cid_maps: HashMap<CowObjectHandle, usize>,
 }
 
-impl DenseReferenceInventory {
+impl FontReferenceInventory {
     fn exclusive(
         incoming: &HashMap<CowObjectHandle, usize>,
         recognized: &HashMap<CowObjectHandle, usize>,
@@ -1826,14 +1828,20 @@ impl DenseReferenceInventory {
             .is_some_and(|count| incoming.get(&handle) == Some(count))
     }
 
-    fn validate(mut self, users: &mut HashMap<CowObjectHandle, DenseCidProgramUsers>) {
-        for (descriptor, program) in self.descriptor_programs {
-            if Self::exclusive(&self.incoming, &self.cid_descriptors, descriptor) {
+    fn validate(
+        mut self,
+        users: &mut HashMap<CowObjectHandle, DenseCidProgramUsers>,
+    ) -> BTreeSet<CowObjectHandle> {
+        for (descriptor, program, fontfile2) in self.descriptor_programs {
+            if Self::exclusive(&self.incoming, &self.font_descriptors, descriptor) {
                 *self.direct_programs.entry(program).or_default() += 1;
+                if fontfile2 && Self::exclusive(&self.incoming, &self.cid_descriptors, descriptor) {
+                    *self.dense_programs.entry(program).or_default() += 1;
+                }
             }
         }
         for (&program, usage) in users {
-            if !Self::exclusive(&self.incoming, &self.direct_programs, program)
+            if !Self::exclusive(&self.incoming, &self.dense_programs, program)
                 || usage
                     .maps
                     .iter()
@@ -1842,6 +1850,11 @@ impl DenseReferenceInventory {
                 usage.unsafe_mapping = true;
             }
         }
+        self.direct_programs
+            .keys()
+            .copied()
+            .filter(|&program| Self::exclusive(&self.incoming, &self.direct_programs, program))
+            .collect()
     }
 }
 
@@ -1850,7 +1863,7 @@ struct FontUsageGraphVisitor<'a> {
     descriptor_usage_edges: &'a mut Vec<(CowObjectHandle, FontProgramUsage)>,
     descriptor_program_edges: &'a mut Vec<(CowObjectHandle, CowObjectHandle)>,
     dense_users: &'a mut HashMap<CowObjectHandle, DenseCidProgramUsers>,
-    dense_references: &'a mut DenseReferenceInventory,
+    references: &'a mut FontReferenceInventory,
 }
 
 impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
@@ -1865,34 +1878,44 @@ impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
         // dictionaries nested below it are inspected for font semantics but do
         // not acquire the root handle as their own identity.
         if path.is_empty() {
-            if let Some(program) = dictionary.reference(b"FontFile2") {
-                self.dense_references
-                    .descriptor_programs
-                    .push((root, program));
-            }
             for key in FONT_FILE_KEYS {
                 if let Some(program) = dictionary.reference(key) {
+                    self.references
+                        .descriptor_programs
+                        .push((root, program, key == b"FontFile2"));
                     self.descriptor_program_edges.push((root, program));
                 }
             }
         }
 
         let usage = direct_dictionary_font_usage(document, dictionary)?;
-        if usage.cidfont_type2 {
+        if usage != FontProgramUsage::default() {
             if let Some(descriptor) = dictionary.reference(b"FontDescriptor") {
+                self.descriptor_usage_edges.push((descriptor, usage));
                 *self
-                    .dense_references
-                    .cid_descriptors
+                    .references
+                    .font_descriptors
                     .entry(descriptor)
                     .or_default() += 1;
-            } else if let Some(program) =
-                dictionary.direct_dictionary_reference(b"FontDescriptor", b"FontFile2")
-            {
-                *self
-                    .dense_references
-                    .direct_programs
-                    .entry(program)
-                    .or_default() += 1;
+                if usage.cidfont_type2 {
+                    *self
+                        .references
+                        .cid_descriptors
+                        .entry(descriptor)
+                        .or_default() += 1;
+                }
+            } else {
+                for key in FONT_FILE_KEYS {
+                    if let Some(program) =
+                        dictionary.direct_dictionary_reference(b"FontDescriptor", key)
+                    {
+                        merge_program_usage(self.program_usage, program, usage);
+                        *self.references.direct_programs.entry(program).or_default() += 1;
+                        if usage.cidfont_type2 && key == b"FontFile2" {
+                            *self.references.dense_programs.entry(program).or_default() += 1;
+                        }
+                    }
+                }
             }
         }
         if usage.cidfont_type2
@@ -1907,23 +1930,9 @@ impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
                         .is_some_and(|object| object.is_stream()) =>
                 {
                     entry.maps.insert(map);
-                    *self.dense_references.cid_maps.entry(map).or_default() += 1;
+                    *self.references.cid_maps.entry(map).or_default() += 1;
                 }
                 _ => entry.unsafe_mapping = true,
-            }
-        }
-
-        if usage != FontProgramUsage::default() {
-            if let Some(descriptor) = dictionary.reference(b"FontDescriptor") {
-                self.descriptor_usage_edges.push((descriptor, usage));
-            } else {
-                for key in FONT_FILE_KEYS {
-                    if let Some(program) =
-                        dictionary.direct_dictionary_reference(b"FontDescriptor", key)
-                    {
-                        merge_program_usage(self.program_usage, program, usage);
-                    }
-                }
             }
         }
 
@@ -1936,7 +1945,7 @@ impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
         _: &[DirectPathStep],
         target: CowObjectHandle,
     ) -> Result<()> {
-        *self.dense_references.incoming.entry(target).or_default() += 1;
+        *self.references.incoming.entry(target).or_default() += 1;
         Ok(())
     }
 
@@ -1951,6 +1960,7 @@ pub struct FontUsageGraph {
     descriptor_program_edges: Vec<(CowObjectHandle, CowObjectHandle)>,
     direct_program_usage: HashMap<CowObjectHandle, FontProgramUsage>,
     dense_cid_program_users: HashMap<CowObjectHandle, DenseCidProgramUsers>,
+    exclusive_programs: BTreeSet<CowObjectHandle>,
 }
 
 impl FontUsageGraph {
@@ -1977,9 +1987,9 @@ impl FontUsageGraph {
 pub fn collect_font_usage_graph(document: &EditDocument) -> Result<FontUsageGraph> {
     let mut descriptor_usage_edges = Vec::new();
     let mut graph = FontUsageGraph::default();
-    let mut dense_references = DenseReferenceInventory::default();
+    let mut references = FontReferenceInventory::default();
     for root in document.output_roots() {
-        *dense_references.incoming.entry(root).or_default() += 1;
+        *references.incoming.entry(root).or_default() += 1;
     }
     walk_direct_output_objects(
         document,
@@ -1988,10 +1998,10 @@ pub fn collect_font_usage_graph(document: &EditDocument) -> Result<FontUsageGrap
             descriptor_usage_edges: &mut descriptor_usage_edges,
             descriptor_program_edges: &mut graph.descriptor_program_edges,
             dense_users: &mut graph.dense_cid_program_users,
-            dense_references: &mut dense_references,
+            references: &mut references,
         },
     )?;
-    dense_references.validate(&mut graph.dense_cid_program_users);
+    graph.exclusive_programs = references.validate(&mut graph.dense_cid_program_users);
     for (descriptor, usage) in descriptor_usage_edges {
         graph
             .descriptor_usage
@@ -2312,6 +2322,12 @@ pub fn union_sparse_cid_font_programs_after_dedup(
     }
 
     union_unsafe_programs.extend(graph.direct_program_usage.keys().copied());
+    union_unsafe_programs.extend(
+        program_usage
+            .keys()
+            .copied()
+            .filter(|program| !graph.exclusive_programs.contains(program)),
+    );
     for (&program, &usage) in &graph.direct_program_usage {
         merge_program_usage(&mut program_usage, program, usage);
     }
@@ -2350,6 +2366,9 @@ pub fn strip_font_editing_tables(
     ordered_programs.sort_unstable();
     let mut stats = FontOptimizationStats::default();
     for program in ordered_programs {
+        if !graph.exclusive_programs.contains(&program) {
+            continue;
+        }
         let Some((decoded, raw_len)) = editable_font_program(document, program)? else {
             continue;
         };
@@ -2390,39 +2409,6 @@ pub fn strip_font_editing_tables(
 pub const MIN_CID_CMAP_DECODED_BYTES_PER_PROGRAM: usize = 1024;
 pub const MIN_CID_CMAP_DECODED_BYTES_PER_DOCUMENT: usize = 4 * 1024;
 
-fn cid_cmap_program_has_proven_owners(
-    graph: &FontUsageGraph,
-    incoming_references: &IncomingReferenceOwners,
-    program_descriptors: &HashMap<CowObjectHandle, BTreeSet<CowObjectHandle>>,
-    program: CowObjectHandle,
-) -> bool {
-    if graph.direct_program_usage.contains_key(&program)
-        || incoming_references.roots.contains(&program)
-    {
-        return false;
-    }
-    let Some(descriptors) = program_descriptors.get(&program) else {
-        return false;
-    };
-    descriptors.iter().all(|descriptor| {
-        graph
-            .descriptor_usage
-            .get(descriptor)
-            .copied()
-            .is_some_and(FontProgramUsage::cidfont_type2_only)
-    }) && incoming_references.owners.get(&program) == Some(descriptors)
-}
-
-fn cid_cmap_program_descriptors(
-    graph: &FontUsageGraph,
-) -> HashMap<CowObjectHandle, BTreeSet<CowObjectHandle>> {
-    let mut descriptors = HashMap::<CowObjectHandle, BTreeSet<CowObjectHandle>>::new();
-    for &(descriptor, program) in &graph.descriptor_program_edges {
-        descriptors.entry(program).or_default().insert(descriptor);
-    }
-    descriptors
-}
-
 struct CidCmapStripCandidate {
     program: CowObjectHandle,
     dictionary: OwnedDictionary,
@@ -2445,6 +2431,7 @@ fn cid_cmap_hint_has_material_opportunity(
         .descriptor_program_edges
         .iter()
         .map(|&(_, program)| program)
+        .chain(hint.direct_program_usage.keys().copied())
         .collect::<BTreeSet<_>>();
     let mut total_cmap_len = 0_usize;
     for program in programs {
@@ -2478,15 +2465,12 @@ fn cid_cmap_hint_has_material_opportunity(
 fn cid_cmap_candidate_usage(
     graph: &FontUsageGraph,
 ) -> Option<Vec<(CowObjectHandle, FontProgramUsage)>> {
-    let mut ordered = graph
-        .indirect_program_usage()
-        .into_iter()
-        .collect::<Vec<_>>();
+    let mut ordered = graph.program_usage().into_iter().collect::<Vec<_>>();
     ordered.sort_unstable_by_key(|(program, _)| *program);
     ordered
         .iter()
         .any(|(program, usage)| {
-            usage.cidfont_type2_only() && !graph.direct_program_usage.contains_key(program)
+            usage.cidfont_type2_only() && graph.exclusive_programs.contains(program)
         })
         .then_some(ordered)
 }
@@ -2541,19 +2525,10 @@ pub fn strip_cidfont_type2_cmaps_after_dedup(
         return Ok(FontOptimizationStats::default());
     };
 
-    let incoming_references = incoming_reference_owners(document)?;
-    let program_descriptors = cid_cmap_program_descriptors(&graph);
     let mut candidates = Vec::<CidCmapStripCandidate>::new();
     let mut total_cmap_len = 0_usize;
     for (program, usage) in ordered_programs {
-        if !usage.cidfont_type2_only()
-            || !cid_cmap_program_has_proven_owners(
-                &graph,
-                &incoming_references,
-                &program_descriptors,
-                program,
-            )
-        {
+        if !usage.cidfont_type2_only() || !graph.exclusive_programs.contains(&program) {
             continue;
         }
         let Some(candidate) = cid_cmap_strip_candidate(document, program)? else {
@@ -2728,7 +2703,7 @@ pub fn subset_font_outlines_after_dedup(
     pre_scanned: Option<FontOutlineSubsetProbe>,
     glyph_usage_hints: FontGlyphUsageHints,
 ) -> Result<FontOptimizationStats> {
-    let program_usage = graph.indirect_program_usage();
+    let program_usage = graph.program_usage();
     if program_usage.is_empty() {
         return Ok(FontOptimizationStats::default());
     }
@@ -2747,6 +2722,9 @@ pub fn subset_font_outlines_after_dedup(
     let mut stats = FontOptimizationStats::default();
 
     for (program, usage) in ordered_programs {
+        if !graph.exclusive_programs.contains(&program) {
+            continue;
+        }
         let Some(gids) = identity_glyph_usage.get(&program) else {
             continue;
         };
@@ -3594,6 +3572,50 @@ mod tests {
             strip_cidfont_type2_cmaps_after_dedup(&mut document, crate::FlateLevel::SIZE, None)?;
         assert_eq!(first.cid_cmaps_removed, 0);
         assert!(tags(document.decoded_stream_data(program)?.as_ref()).contains(b"cmap"));
+        Ok(())
+    }
+
+    #[test]
+    fn cmap_cleanup_accepts_exclusive_direct_descriptors_but_not_unrelated_edges() -> Result<()> {
+        let input = cid_cmap_fixture(false, false, 8192)?;
+        let program = CowObjectHandle::Existing(ObjectId::new(10, 0));
+        for (owner, target) in [(7, 10), (1, 7)] {
+            let mut document = EditDocument::from_bytes(input.clone())?;
+            document
+                .edit_object(ObjectId::new(owner, 0))?
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("fixture dictionary missing".into()))?
+                .insert(
+                    b"Private".to_vec(),
+                    OwnedObject::Reference(CowObjectHandle::Existing(ObjectId::new(target, 0))),
+                );
+            let original = document.write_compact()?;
+            assert_eq!(
+                strip_cidfont_type2_cmaps_after_dedup(
+                    &mut document,
+                    crate::FlateLevel::SIZE,
+                    None
+                )?
+                .cid_cmaps_removed,
+                0
+            );
+            assert_eq!(document.write_compact()?, original);
+        }
+        let mut document = EditDocument::from_bytes(input)?;
+        let descriptor = document
+            .current_owned_object(CowObjectHandle::Existing(ObjectId::new(7, 0)))?
+            .ok_or_else(|| Error::Invalid("fixture descriptor missing".into()))?;
+        document
+            .edit_object(ObjectId::new(6, 0))?
+            .as_dictionary_mut()
+            .ok_or_else(|| Error::Invalid("fixture font missing".into()))?
+            .insert(b"FontDescriptor".to_vec(), descriptor);
+        assert_eq!(
+            strip_cidfont_type2_cmaps_after_dedup(&mut document, crate::FlateLevel::SIZE, None)?
+                .cid_cmaps_removed,
+            1
+        );
+        assert!(!tags(document.decoded_stream_data(program)?.as_ref()).contains(b"cmap"));
         Ok(())
     }
 
