@@ -725,10 +725,23 @@ fn descriptor_program_ref_for(
     descriptor: Option<&OwnedObject>,
     key: &[u8],
 ) -> Result<Option<CowObjectHandle>> {
-    let Some(descriptor) = resolved_dictionary(document, descriptor)? else {
+    let Some(descriptor) = descriptor else {
         return Ok(None);
     };
-    Ok(direct_owned_reference(descriptor.get(key)))
+    resolved_descriptor_program_ref(document, CurrentValue::Owned(descriptor), key)
+}
+
+fn resolved_descriptor_program_ref(
+    document: &EditDocument,
+    descriptor: CurrentValue<'_>,
+    key: &[u8],
+) -> Result<Option<CowObjectHandle>> {
+    let Some(descriptor) = document.resolve_current_value(descriptor)? else {
+        return Ok(None);
+    };
+    Ok(descriptor
+        .dictionary_entry(key)
+        .and_then(|value| value.reference()))
 }
 
 fn descriptor_program_ref(
@@ -1642,13 +1655,11 @@ fn scan_type3_charproc_font_usage(
             continue;
         };
         for value in char_procs.values() {
-            let Some(stream) = document.resolve_owned_value(value)? else {
+            let Some(stream) = document.resolve_current_value(CurrentValue::Owned(value))? else {
                 poison_font_usage_scope(&identity_eligible, &winansi_eligible, usage);
                 break;
             };
-            let Ok(content) =
-                document.decoded_stream_value(&crate::source::CurrentValue::Owned(&stream))
-            else {
+            let Ok(content) = document.decoded_stream_value(&stream) else {
                 poison_font_usage_scope(&identity_eligible, &winansi_eligible, usage);
                 break;
             };
@@ -1790,16 +1801,15 @@ fn direct_dictionary_descriptor_program_ref(
     dictionary: DirectDictionaryView<'_, '_>,
     key: &[u8],
 ) -> Result<Option<CowObjectHandle>> {
-    if let Some(descriptor) = dictionary.reference(b"FontDescriptor") {
-        let descriptor = OwnedObject::Reference(descriptor);
-        return descriptor_program_ref_for(document, Some(&descriptor), key);
-    }
-    Ok(dictionary.direct_dictionary_reference(b"FontDescriptor", key))
+    let Some(descriptor) = dictionary.raw_value(b"FontDescriptor") else {
+        return Ok(None);
+    };
+    resolved_descriptor_program_ref(document, descriptor, key)
 }
 
 /// Font program rewrites require all incoming edges to be recognized font
-/// uses. Dense GID remapping additionally requires explicit CIDFontType2
-/// FontFile2 and map edges. Counting edges (rather than distinct owners)
+/// uses. Dense GID remapping additionally requires explicit `CIDFontType2`
+/// `FontFile2` and map edges. Counting edges (rather than distinct owners)
 /// detects a second, non-font reference even within the same dictionary.
 #[derive(Default)]
 struct FontReferenceInventory {
@@ -2092,11 +2102,11 @@ fn decoded_u16_mapping(
     let OwnedObject::Stream { dictionary, data } = object.as_ref() else {
         return Ok(None);
     };
+    if !is_unfiltered_or_lone_flate(document, dictionary)? {
+        return Ok(None);
+    }
     let raw = data.bytes(document.source())?;
     let decoded = if dictionary.contains_key(b"Filter".as_slice()) {
-        if !is_unfiltered_or_lone_flate(document, dictionary)? {
-            return Ok(None);
-        }
         let Ok(decoded) = decode_stream(document, dictionary, raw.as_ref()) else {
             return Ok(None);
         };
@@ -2123,11 +2133,11 @@ fn encode_like_stream(
     decoded: &[u8],
     flate_level: crate::FlateLevel,
 ) -> Result<Option<(Vec<u8>, bool)>> {
-    if !dictionary.contains_key(b"Filter".as_slice()) {
-        return Ok(Some((decoded.to_vec(), false)));
-    }
     if !is_unfiltered_or_lone_flate(document, dictionary)? {
         return Ok(None);
+    }
+    if !dictionary.contains_key(b"Filter".as_slice()) {
+        return Ok(Some((decoded.to_vec(), false)));
     }
     Ok(encode_flate(decoded, flate_level)
         .ok()
@@ -2226,11 +2236,11 @@ fn dense_compact_cidfont_type2_programs_with_usage(
         else {
             continue;
         };
+        if !is_unfiltered_or_lone_flate(document, program_dictionary)? {
+            continue;
+        }
         let program_raw = program_data.bytes(document.source())?;
         let program_decoded = if program_dictionary.contains_key(b"Filter".as_slice()) {
-            if !is_unfiltered_or_lone_flate(document, program_dictionary)? {
-                continue;
-            }
             let Ok(decoded) = decode_stream(document, program_dictionary, program_raw.as_ref())
             else {
                 continue;
@@ -3393,6 +3403,26 @@ mod tests {
                 stats.programs_dense_remapped, 0,
                 "owner {owner}, target {target}"
             );
+            assert_eq!(stats.cid_to_gid_maps_rewritten, 0);
+            assert_eq!(document.write_compact()?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_cidfont_preserves_externally_stored_programs_and_maps() -> Result<()> {
+        let input = dense_cidfont_fixture()?;
+        for object in [5, 9] {
+            let mut document = EditDocument::from_bytes(input.clone())?;
+            let dictionary = document
+                .edit_object(ObjectId::new(object, 0))?
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("fixture dictionary missing".to_owned()))?;
+            dictionary.insert(b"F".to_vec(), OwnedObject::String(b"external.bin".to_vec()));
+            let original = document.write_compact()?;
+            let stats =
+                dense_compact_cidfont_type2_programs(&mut document, crate::FlateLevel::SIZE)?;
+            assert_eq!(stats.programs_dense_remapped, 0);
             assert_eq!(stats.cid_to_gid_maps_rewritten, 0);
             assert_eq!(document.write_compact()?, original);
         }
