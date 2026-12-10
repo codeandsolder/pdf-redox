@@ -4,6 +4,8 @@ use crate::content::{
     replace_page_content, resolved_dictionary, resolved_name, resolved_number_value,
     verified_page_content,
 };
+use crate::content_stream::{ContentEdit, apply_content_edits};
+use crate::ext_gstate::{ExtGStateSemantics, PaintAlpha, ext_gstate_semantics};
 use crate::geometry::{Matrix, Rect, Rectangle};
 use crate::report::{
     HiddenTextAction, HiddenTextCategory, HiddenTextFinding, HiddenTextMechanism, PageRect,
@@ -13,8 +15,6 @@ use hayro_syntax::object::{MaybeRef as HayroMaybeRef, Object as HayroObject};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-const ALPHA_INVISIBLE: f64 = 0.001;
-const ALPHA_OPAQUE: f64 = 0.995;
 const COVERAGE_THRESHOLD: f64 = 0.97;
 
 type ObjectKey = (u32, i32);
@@ -79,13 +79,6 @@ impl Color {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ExtGStateInfo {
-    fill_alpha: Option<f64>,
-    stroke_alpha: Option<f64>,
-    normal_blend: bool,
-}
-
 #[derive(Debug, Clone)]
 struct FontInfo {
     widths: HashMap<u32, f64>,
@@ -93,6 +86,7 @@ struct FontInfo {
     unicode: HashMap<Vec<u8>, String>,
     max_code_bytes: usize,
     identity_two_byte: bool,
+    ordinary_paint: bool,
 }
 
 impl Default for FontInfo {
@@ -103,6 +97,7 @@ impl Default for FontInfo {
             unicode: HashMap::new(),
             max_code_bytes: 1,
             identity_two_byte: false,
+            ordinary_paint: false,
         }
     }
 }
@@ -182,19 +177,102 @@ impl FontInfo {
 #[derive(Debug, Clone)]
 struct Resources {
     fonts: BTreeMap<Vec<u8>, FontInfo>,
-    ext_gstates: BTreeMap<Vec<u8>, ExtGStateInfo>,
-    images: BTreeMap<Vec<u8>, bool>,
+    ext_gstates: BTreeMap<Vec<u8>, ExtGStateSemantics>,
+    images: BTreeMap<Vec<u8>, CowObjectHandle>,
     properties: BTreeMap<Vec<u8>, Option<ObjectKey>>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct GraphicsState {
     ctm: Matrix,
-    fill_alpha: f64,
-    stroke_alpha: f64,
+    fill_alpha: PaintAlpha,
+    stroke_alpha: PaintAlpha,
     fill_color: Color,
+    compositing: CompositingProof,
+    clip: Option<Rect>,
+    clip_exact: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompositingProof {
     normal_blend: bool,
-    clip: Rect,
+    no_soft_mask: bool,
+    fill_overprint_disabled: bool,
+    supported: bool,
+}
+
+impl Default for CompositingProof {
+    fn default() -> Self {
+        Self {
+            normal_blend: true,
+            no_soft_mask: true,
+            fill_overprint_disabled: true,
+            supported: true,
+        }
+    }
+}
+
+impl CompositingProof {
+    fn apply(&mut self, patch: ExtGStateSemantics) {
+        if let Some(value) = patch.normal_blend {
+            self.normal_blend = value;
+        }
+        if let Some(value) = patch.no_soft_mask {
+            self.no_soft_mask = value;
+        }
+        if let Some(value) = patch
+            .fill_overprint_disabled
+            .or(patch.stroke_overprint_disabled)
+        {
+            self.fill_overprint_disabled = value;
+        }
+        self.supported &= patch.stencil_raster_supported;
+    }
+
+    const fn invalidate(&mut self) {
+        self.normal_blend = false;
+        self.no_soft_mask = false;
+        self.fill_overprint_disabled = false;
+        self.supported = false;
+    }
+
+    const fn opaque(self) -> bool {
+        self.normal_blend && self.no_soft_mask && self.fill_overprint_disabled && self.supported
+    }
+}
+
+impl GraphicsState {
+    fn apply_ext_gstate(&mut self, patch: ExtGStateSemantics) {
+        if let Some(value) = patch.fill_alpha {
+            self.fill_alpha = value;
+        }
+        if let Some(value) = patch.stroke_alpha {
+            self.stroke_alpha = value;
+        }
+        self.compositing.apply(patch);
+    }
+
+    const fn invalidate_ext_gstate(&mut self) {
+        self.fill_alpha = PaintAlpha::Other;
+        self.stroke_alpha = PaintAlpha::Other;
+        self.compositing.invalidate();
+    }
+
+    const fn zero_text_alpha(self, mode: i64) -> bool {
+        match mode {
+            0 | 4 => matches!(self.fill_alpha, PaintAlpha::Zero),
+            1 | 5 => matches!(self.stroke_alpha, PaintAlpha::Zero),
+            2 | 6 => {
+                matches!(self.fill_alpha, PaintAlpha::Zero)
+                    && matches!(self.stroke_alpha, PaintAlpha::Zero)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn axis_aligned(ctm: Matrix) -> bool {
+    ctm.is_finite() && ((ctm.b == 0.0 && ctm.c == 0.0) || (ctm.a == 0.0 && ctm.d == 0.0))
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +308,7 @@ impl Default for TextState {
 
 #[derive(Debug, Clone)]
 struct MarkedState {
+    optional_content: bool,
     optional_hidden: bool,
     actual_text: Option<String>,
     artifact: bool,
@@ -365,11 +444,12 @@ struct TextEvent {
     operator_index: usize,
     order: usize,
     span_start: usize,
-    span_end: usize,
     raw: Vec<u8>,
     text: String,
     bounds: Option<Rect>,
     initial_mechanism: Option<HiddenTextMechanism>,
+    ordinary_show: bool,
+    automatic_removal_allowed: bool,
     actual_text: Option<String>,
     artifact: bool,
 }
@@ -416,6 +496,8 @@ struct PageScanner<'a> {
     pending_clip: bool,
     text_events: Vec<TextEvent>,
     paints: Vec<PaintEvent>,
+    image_opacity: HashMap<CowObjectHandle, bool>,
+    automatic_removal_allowed: bool,
 }
 
 impl<'a> PageScanner<'a> {
@@ -436,11 +518,12 @@ impl<'a> PageScanner<'a> {
             on_ocgs,
             graphics: GraphicsState {
                 ctm: Matrix::default(),
-                fill_alpha: 1.0,
-                stroke_alpha: 1.0,
+                fill_alpha: PaintAlpha::Opaque,
+                stroke_alpha: PaintAlpha::Opaque,
                 fill_color: Color::Gray(0.0),
-                normal_blend: true,
-                clip: crop,
+                compositing: CompositingProof::default(),
+                clip: Some(crop),
+                clip_exact: true,
             },
             graphics_stack: Vec::new(),
             text: TextState::default(),
@@ -451,6 +534,8 @@ impl<'a> PageScanner<'a> {
             pending_clip: false,
             text_events: Vec::new(),
             paints: Vec::new(),
+            image_opacity: HashMap::new(),
+            automatic_removal_allowed: true,
         }
     }
 
@@ -509,13 +594,7 @@ impl<'a> PageScanner<'a> {
         (rect.area().is_finite() && rect.area() > 1e-12).then_some(rect)
     }
 
-    fn show_text(
-        &mut self,
-        strings: &[Vec<u8>],
-        tj_adjustments: &[f64],
-        span_start: usize,
-        span_end: usize,
-    ) {
+    fn show_text(&mut self, strings: &[Vec<u8>], tj_adjustments: &[f64], span_start: usize) {
         let fallback_font = FontInfo::default();
         let font = self.font().unwrap_or(&fallback_font);
         let mut raw = Vec::new();
@@ -530,18 +609,16 @@ impl<'a> PageScanner<'a> {
             }
         }
 
+        let ordinary_show = font.ordinary_paint && matches!(self.text.render_mode, 0..=3);
+        let automatic_removal_allowed = self.automatic_removal_allowed
+            && self.graphics.compositing.supported
+            && !self.marked.iter().any(|state| state.optional_content);
         let bounds = self.text_bounds(advance);
-        let applicable_alpha = match self.text.render_mode {
-            1 | 5 => self.graphics.stroke_alpha,
-            2 | 6 => self.graphics.fill_alpha.max(self.graphics.stroke_alpha),
-            3 | 7 => 0.0,
-            _ => self.graphics.fill_alpha,
-        };
         let initial_mechanism = if self.text.render_mode == 3 {
             Some(HiddenTextMechanism::RenderingModeInvisible)
         } else if self.text.render_mode == 7 {
             Some(HiddenTextMechanism::ClipOnlyRenderingMode)
-        } else if applicable_alpha <= ALPHA_INVISIBLE {
+        } else if self.graphics.zero_text_alpha(self.text.render_mode) {
             Some(HiddenTextMechanism::ZeroOpacity)
         } else if self.optional_hidden() {
             Some(HiddenTextMechanism::OptionalContentHidden)
@@ -549,7 +626,12 @@ impl<'a> PageScanner<'a> {
             Some(HiddenTextMechanism::DegenerateTransform)
         } else if bounds.is_some_and(|rect| self.crop.intersection(rect).is_none()) {
             Some(HiddenTextMechanism::OutsideCropBox)
-        } else if bounds.is_some_and(|rect| self.graphics.clip.intersection(rect).is_none()) {
+        } else if bounds.is_some_and(|rect| {
+            self.graphics
+                .clip
+                .and_then(|clip| clip.intersection(rect))
+                .is_none()
+        }) {
             Some(HiddenTextMechanism::ClippedOut)
         } else {
             None
@@ -562,23 +644,27 @@ impl<'a> PageScanner<'a> {
             operator_index: self.operator_index,
             order: self.operator_index,
             span_start,
-            span_end,
             raw,
             text: decoded,
             bounds,
             initial_mechanism,
+            ordinary_show,
+            automatic_removal_allowed,
             actual_text: self.marked_actual_text(),
             artifact: self.marked_artifact(),
         });
 
         self.text.matrix.translate(advance, 0.0);
+        if matches!(self.text.render_mode, 4..=7) {
+            self.graphics.clip_exact = false;
+        }
     }
 
-    fn show_single(&mut self, bytes: Vec<u8>, span_start: usize, span_end: usize) {
-        self.show_text(&[bytes], &[], span_start, span_end);
+    fn show_single(&mut self, bytes: Vec<u8>, span_start: usize) {
+        self.show_text(&[bytes], &[], span_start);
     }
 
-    fn show_tj_array(&mut self, array: &[OperandObject], span_start: usize, span_end: usize) {
+    fn show_tj_array(&mut self, array: &[OperandObject], span_start: usize) {
         let mut strings = Vec::new();
         let mut adjustments = Vec::new();
         let hscale = self.text.horizontal_scale / 100.0;
@@ -597,7 +683,7 @@ impl<'a> PageScanner<'a> {
         }
         if !strings.is_empty() {
             adjustments.push(pending_adjustment);
-            self.show_text(&strings, &adjustments, span_start, span_end);
+            self.show_text(&strings, &adjustments, span_start);
         }
     }
 
@@ -649,25 +735,40 @@ impl<'a> PageScanner<'a> {
             }
         }
         self.marked.push(MarkedState {
+            optional_content: tag == b"OC",
             optional_hidden,
             actual_text,
             artifact,
         });
     }
 
+    fn opaque_cover_bounds(&self, bounds: Rect) -> Option<Rect> {
+        if !self.graphics.fill_alpha.is_opaque()
+            || !self.graphics.compositing.opaque()
+            || !self.graphics.clip_exact
+            || self.marked.iter().any(|state| state.optional_content)
+        {
+            return None;
+        }
+        self.graphics.clip?.intersection(bounds)
+    }
+
     fn finish_path(&mut self, fill: bool) {
         if self.pending_clip {
-            if let PathState::Rect(rect) = self.path
-                && let Some(intersection) = self.graphics.clip.intersection(rect)
-            {
-                self.graphics.clip = intersection;
+            match self.path {
+                PathState::Rect(rect) => {
+                    self.graphics.clip =
+                        self.graphics.clip.and_then(|clip| clip.intersection(rect));
+                }
+                PathState::Empty => self.graphics.clip = None,
+                PathState::Complex => self.graphics.clip_exact = false,
             }
             self.pending_clip = false;
         }
         if fill
-            && self.graphics.fill_alpha >= ALPHA_OPAQUE
-            && self.graphics.normal_blend
+            && !matches!(self.graphics.fill_color, Color::Unknown)
             && let PathState::Rect(bounds) = self.path
+            && let Some(bounds) = self.opaque_cover_bounds(bounds)
         {
             self.paints.push(PaintEvent {
                 order: self.operator_index,
@@ -680,11 +781,48 @@ impl<'a> PageScanner<'a> {
         self.path.reset();
     }
 
+    fn draw_image(&mut self, document: &EditDocument) -> Result<()> {
+        if !axis_aligned(self.graphics.ctm) {
+            return Ok(());
+        }
+        let Some(bounds) =
+            Rect::from_ctm(self.graphics.ctm).and_then(|bounds| self.opaque_cover_bounds(bounds))
+        else {
+            return Ok(());
+        };
+        let Some(handle) = self
+            .name_at(0)
+            .and_then(|name| self.resources.images.get(name))
+            .copied()
+        else {
+            return Ok(());
+        };
+        let opaque = match self.image_opacity.entry(handle) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+                crate::raster_layout::verified_opaque_image(document, handle)?,
+            ),
+        };
+        if opaque {
+            self.paints.push(PaintEvent {
+                order: self.operator_index,
+                bounds,
+                kind: PaintKind::Image,
+            });
+        }
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "PDF text and graphics operator state transitions must remain ordered and co-located for auditability"
     )]
-    fn apply_operator(&mut self, operator: &[u8], span_start: usize, span_end: usize) {
+    fn apply_operator(
+        &mut self,
+        document: &EditDocument,
+        operator: &[u8],
+        span_start: usize,
+    ) -> Result<()> {
         match operator {
             b"q" => self.graphics_stack.push((self.graphics, self.text.clone())),
             b"Q" => {
@@ -694,10 +832,15 @@ impl<'a> PageScanner<'a> {
                 }
             }
             b"cm" => {
-                if let Some(v) = self.numbers().filter(|v| v.len() >= 6) {
+                if let Some(v) = self
+                    .numbers()
+                    .filter(|v| v.len() == 6 && v.iter().all(|v| v.is_finite()))
+                {
                     self.graphics
                         .ctm
                         .concat(Matrix::new(v[0], v[1], v[2], v[3], v[4], v[5]));
+                } else {
+                    self.graphics.clip_exact = false;
                 }
             }
             b"BT" => {
@@ -705,13 +848,17 @@ impl<'a> PageScanner<'a> {
                 self.text.line_matrix = Matrix::default();
             }
             b"Tf" => {
-                if self.operands.len() >= 2 {
-                    if let Some(font) = self.name_at(0) {
-                        self.text.font = font.to_vec();
-                    }
-                    if let Some(size) = self.operands[1].object.number() {
-                        self.text.font_size = size;
-                    }
+                if self.operands.len() == 2
+                    && let Some(font) = self.name_at(0)
+                    && let Some(size) = self.operands[1]
+                        .object
+                        .number()
+                        .filter(|size| size.is_finite())
+                {
+                    self.text.font = font.to_vec();
+                    self.text.font_size = size;
+                } else {
+                    self.text.font.clear();
                 }
             }
             b"Tc" => {
@@ -742,8 +889,10 @@ impl<'a> PageScanner<'a> {
                 self.text.render_mode = self
                     .operands
                     .first()
+                    .filter(|_| self.operands.len() == 1)
                     .and_then(|o| o.object.as_integer())
-                    .unwrap_or(self.text.render_mode);
+                    .filter(|mode| matches!(mode, 0..=7))
+                    .unwrap_or(-1);
             }
             b"Ts" => {
                 self.text.rise = self
@@ -774,19 +923,19 @@ impl<'a> PageScanner<'a> {
             b"T*" => self.new_line(),
             b"Tj" => {
                 if let Some(bytes) = self.operands.first().and_then(|o| o.object.as_string()) {
-                    self.show_single(bytes.to_vec(), span_start, span_end);
+                    self.show_single(bytes.to_vec(), span_start);
                 }
             }
             b"TJ" => {
                 if let Some(array) = self.operands.first().and_then(|o| o.object.as_array()) {
                     let array = array.to_vec();
-                    self.show_tj_array(&array, span_start, span_end);
+                    self.show_tj_array(&array, span_start);
                 }
             }
             b"'" => {
                 self.new_line();
                 if let Some(bytes) = self.operands.first().and_then(|o| o.object.as_string()) {
-                    self.show_single(bytes.to_vec(), span_start, span_end);
+                    self.show_single(bytes.to_vec(), span_start);
                 }
             }
             b"\"" => {
@@ -799,7 +948,7 @@ impl<'a> PageScanner<'a> {
                     }
                     self.new_line();
                     if let Some(bytes) = self.operands[2].object.as_string() {
-                        self.show_single(bytes.to_vec(), span_start, span_end);
+                        self.show_single(bytes.to_vec(), span_start);
                     }
                 }
             }
@@ -820,20 +969,24 @@ impl<'a> PageScanner<'a> {
             }
             b"cs" | b"sc" | b"scn" => self.graphics.fill_color = Color::Unknown,
             b"gs" => {
-                if let Some(name) = self.name_at(0)
-                    && let Some(info) = self.resources.ext_gstates.get(name.as_ref())
+                if let Some(info) = self
+                    .name_at(0)
+                    .and_then(|name| self.resources.ext_gstates.get(name))
+                    .copied()
                 {
-                    if let Some(alpha) = info.fill_alpha {
-                        self.graphics.fill_alpha = alpha;
+                    self.graphics.apply_ext_gstate(info);
+                    if info.font_override {
+                        self.text.font.clear();
                     }
-                    if let Some(alpha) = info.stroke_alpha {
-                        self.graphics.stroke_alpha = alpha;
-                    }
-                    self.graphics.normal_blend = info.normal_blend;
+                } else {
+                    self.graphics.invalidate_ext_gstate();
+                    self.text.font.clear();
                 }
             }
             b"re" => {
-                if let Some(v) = self.numbers().filter(|v| v.len() >= 4) {
+                if let Some(v) = self.numbers().filter(|v| v.len() == 4)
+                    && axis_aligned(self.graphics.ctm)
+                {
                     let rect = Rectangle::new(v[0], v[1], v[0] + v[2], v[1] + v[3]);
                     if let Some(bounds) = self.graphics.ctm.transform_rectangle(rect) {
                         self.path.set_rect(bounds);
@@ -848,25 +1001,7 @@ impl<'a> PageScanner<'a> {
             b"W" | b"W*" => self.pending_clip = true,
             b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => self.finish_path(true),
             b"S" | b"s" | b"n" => self.finish_path(false),
-            b"Do" => {
-                if self.graphics.fill_alpha >= ALPHA_OPAQUE
-                    && self.graphics.normal_blend
-                    && let Some(name) = self.name_at(0)
-                    && self
-                        .resources
-                        .images
-                        .get(name.as_ref())
-                        .copied()
-                        .unwrap_or(false)
-                    && let Some(bounds) = Rect::from_ctm(self.graphics.ctm)
-                {
-                    self.paints.push(PaintEvent {
-                        order: self.operator_index,
-                        bounds,
-                        kind: PaintKind::Image,
-                    });
-                }
-            }
+            b"Do" => self.draw_image(document)?,
             b"BMC" => self.begin_marked_content(false),
             b"BDC" => self.begin_marked_content(true),
             b"EMC" => {
@@ -874,6 +1009,7 @@ impl<'a> PageScanner<'a> {
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn finish(self) -> PageScan {
@@ -959,7 +1095,8 @@ impl<'a> PageScanner<'a> {
                     artifact: text.artifact,
                 },
                 span_start: text.span_start,
-                span_end: text.span_end,
+                ordinary_show: text.ordinary_show,
+                automatic_removal_allowed: text.automatic_removal_allowed,
             });
         }
         PageScan { findings }
@@ -1030,21 +1167,25 @@ fn classify_hidden_text(
 }
 
 impl PageScanner<'_> {
-    fn instruction(&mut self, instruction: &hayro_syntax::content::Instruction<'_, '_>) {
+    fn instruction(
+        &mut self,
+        document: &EditDocument,
+        instruction: &hayro_syntax::content::Instruction<'_, '_>,
+    ) -> Result<()> {
         if &instruction.operator[..] == b"BI" {
-            return;
+            return Ok(());
         }
         read_instruction_operands(instruction, &mut self.operands);
         let span = instruction.span();
-        self.apply_operator(&instruction.operator[..], span.start, span.end);
+        self.apply_operator(document, &instruction.operator[..], span.start)?;
         self.operands.clear();
         self.operator_index = self.operator_index.saturating_add(1);
+        Ok(())
     }
 
-    fn scan(&mut self, input: &[u8]) -> Result<bool> {
+    fn scan(&mut self, document: &EditDocument, input: &[u8]) -> Result<bool> {
         crate::content_stream::visit_instructions(input, |instruction| {
-            self.instruction(instruction);
-            Ok(())
+            self.instruction(document, instruction)
         })
     }
 }
@@ -1053,7 +1194,8 @@ impl PageScanner<'_> {
 struct InternalFinding {
     public: HiddenTextFinding,
     span_start: usize,
-    span_end: usize,
+    ordinary_show: bool,
+    automatic_removal_allowed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1376,27 +1518,19 @@ pub fn apply_hidden_text_policy(
         let ScannedPage {
             complete,
             content: decoded,
-            mut scan,
+            scan,
         } = scan_page(document, page, index + 1, &ocg, content)?;
         if !complete {
             continue;
         }
-        scan.findings
-            .retain(|finding| policy.should_remove(&finding.public));
-        if scan.findings.is_empty() {
+        let edits = selected_text_edits(&decoded, scan, |finding| {
+            policy.should_remove(&finding.public)
+        })?;
+        if edits.is_empty() {
             continue;
         }
-        let mut ranges: Vec<(usize, usize)> = scan
-            .findings
-            .into_iter()
-            .map(|finding| (finding.span_start, finding.span_end))
-            .collect();
-        if ranges.is_empty() {
-            continue;
-        }
-        ranges.sort_unstable();
-        stats.removed += ranges.len();
-        replace_page_content(document, page, remove_ranges(&decoded, &ranges))?;
+        stats.removed = stats.removed.saturating_add(edits.len());
+        replace_page_content(document, page, apply_content_edits(&decoded, edits)?)?;
     }
     Ok(stats)
 }
@@ -1522,9 +1656,9 @@ pub fn remove_large_diagonal_text(
 /// Remove text paint that is physically absent from the default appearance.
 ///
 /// This intentionally preserves semantic OCR/accessibility layers even when
-/// they are visually hidden. Zero-opacity text is physically absent; occlusion
-/// findings are removed only when the analyzer itself classifies them as safe
-/// to remove, because approximate glyph bounds are not a proof of invisibility.
+/// they are visually hidden. Only exact zero-alpha text with independent
+/// positioning is removed automatically. Estimated occlusion remains an
+/// explicit user-policy decision, not a proof of glyph coverage.
 pub fn prune_physically_hidden_text(
     document: &mut EditDocument,
     pages: &[CowObjectHandle],
@@ -1547,12 +1681,12 @@ pub fn prune_physically_hidden_text(
         if !complete {
             continue;
         }
-        let ranges = physical_hidden_ranges(scan);
-        if ranges.is_empty() {
+        let edits = physical_hidden_edits(&decoded, scan)?;
+        if edits.is_empty() {
             continue;
         }
-        result.stats.removed += ranges.len();
-        replace_page_content(document, page, remove_ranges(&decoded, &ranges))?;
+        result.stats.removed = result.stats.removed.saturating_add(edits.len());
+        replace_page_content(document, page, apply_content_edits(&decoded, edits)?)?;
         result.rewritten_pages.insert(page);
     }
     Ok(result)
@@ -1612,6 +1746,10 @@ fn build_fonts(
 fn font_info(document: &EditDocument, font: &OwnedDictionary) -> Result<FontInfo> {
     let mut info = FontInfo::default();
     let subtype = resolved_name(document, font.get(b"Subtype".as_slice()))?.unwrap_or_default();
+    info.ordinary_paint = matches!(
+        subtype.as_slice(),
+        b"Type1" | b"MMType1" | b"TrueType" | b"Type0"
+    );
     let encoding = resolved_name(document, font.get(b"Encoding".as_slice()))?.unwrap_or_default();
     info.identity_two_byte =
         subtype == b"Type0" && matches!(encoding.as_slice(), b"Identity-H" | b"Identity-V");
@@ -1717,76 +1855,11 @@ fn parse_cid_widths(
     Ok(())
 }
 
-fn build_ext_gstates(
-    document: &EditDocument,
-    resources: &OwnedDictionary,
-) -> Result<BTreeMap<Vec<u8>, ExtGStateInfo>> {
-    let Some(states) = resolved_dictionary(document, resources.get(b"ExtGState".as_slice()))?
-    else {
-        return Ok(BTreeMap::new());
-    };
-    let mut out = BTreeMap::new();
-    for (key, value) in &states {
-        let Some(state) = resolved_dictionary(document, Some(value))? else {
-            continue;
-        };
-        let fill_alpha = match state.get(b"ca".as_slice()) {
-            Some(value) => {
-                resolved_number_value(document, crate::source::CurrentValue::Owned(value))?
-            }
-            None => None,
-        };
-        let stroke_alpha = match state.get(b"CA".as_slice()) {
-            Some(value) => {
-                resolved_number_value(document, crate::source::CurrentValue::Owned(value))?
-            }
-            None => None,
-        };
-        let normal_blend = match state.get(b"BM".as_slice()) {
-            None => true,
-            Some(value) => match document.resolve_owned_value(value)? {
-                None | Some(OwnedObject::Null) => true,
-                Some(OwnedObject::Name(name)) => name == b"Normal",
-                _ => false,
-            },
-        };
-        out.insert(
-            key.clone(),
-            ExtGStateInfo {
-                fill_alpha,
-                stroke_alpha,
-                normal_blend,
-            },
-        );
-    }
-    Ok(out)
-}
-
 fn build_images(
     document: &EditDocument,
     resources: &OwnedDictionary,
-) -> Result<BTreeMap<Vec<u8>, bool>> {
-    let Some(xobjects) = resolved_dictionary(document, resources.get(b"XObject".as_slice()))?
-    else {
-        return Ok(BTreeMap::new());
-    };
-    let mut out = BTreeMap::new();
-    for (key, value) in &xobjects {
-        let Some(object) = document.resolve_owned_value(value)? else {
-            continue;
-        };
-        let OwnedObject::Stream { dictionary, .. } = object else {
-            out.insert(key.clone(), false);
-            continue;
-        };
-        let is_image = resolved_name(document, dictionary.get(b"Subtype".as_slice()))?.as_deref()
-            == Some(b"Image");
-        let unmasked = is_image
-            && !dictionary.contains_key(b"SMask".as_slice())
-            && !dictionary.contains_key(b"Mask".as_slice());
-        out.insert(key.clone(), unmasked);
-    }
-    Ok(out)
+) -> Result<BTreeMap<Vec<u8>, CowObjectHandle>> {
+    Ok(crate::content::owned_resource_xobject_bindings(document, resources)?.handles)
 }
 
 fn build_properties(
@@ -1817,7 +1890,7 @@ fn build_page_resources(document: &EditDocument, page: CowObjectHandle) -> Resul
     let dictionary = effective_page_resources(document, page)?;
     Ok(Resources {
         fonts: build_fonts(document, &dictionary)?,
-        ext_gstates: build_ext_gstates(document, &dictionary)?,
+        ext_gstates: ext_gstate_semantics(document, &dictionary)?,
         images: build_images(document, &dictionary)?,
         properties: build_properties(document, &dictionary)?,
     })
@@ -1896,70 +1969,235 @@ pub fn hidden_text_shared_context(document: &EditDocument) -> Result<HiddenTextS
 }
 
 fn should_prune_physically_hidden(finding: &HiddenTextFinding) -> bool {
-    if matches!(
+    !matches!(
         finding.category,
         HiddenTextCategory::OcrOverlay | HiddenTextCategory::Accessibility
+    ) && finding.mechanism == HiddenTextMechanism::ZeroOpacity
+}
+
+/// Text show operations advance the current text matrix. Removing an earlier
+/// show is legal only if every later consumer of that advance is also removed
+/// or a position reset cuts the dependency. Quote operators additionally
+/// change line position and spacing, so replace only their string operand.
+#[derive(Default)]
+struct TextPositionTrace {
+    current: SmallVec<[usize; 2]>,
+    saved: Vec<SmallVec<[usize; 2]>>,
+    shows: Vec<TextPositionUse>,
+    observed: BTreeSet<usize>,
+    in_text: bool,
+    invalid: bool,
+}
+
+struct TextPositionUse {
+    predecessors: SmallVec<[usize; 2]>,
+    edit: Option<ContentEdit>,
+}
+
+impl TextPositionTrace {
+    fn record(
+        &mut self,
+        instruction: &hayro_syntax::content::Instruction<'_, '_>,
+        selected: &BTreeSet<usize>,
     ) {
-        return false;
+        let operator = &instruction.operator[..];
+        let count = instruction.operands().len();
+        match operator {
+            b"BT" if count == 0 => {
+                self.invalid |= self.in_text;
+                self.in_text = true;
+                self.current.clear();
+            }
+            b"ET" if count == 0 => {
+                self.invalid |= !self.in_text;
+                self.in_text = false;
+                self.current.clear();
+            }
+            b"q" if count == 0 => self.saved.push(self.current.clone()),
+            b"Q" if count == 0 => {
+                if let Some(saved) = self.saved.pop() {
+                    // PDF text matrices are not part of the graphics state,
+                    // but recovering interpreters may restore them with Q.
+                    // Preserve dependencies under either interpretation.
+                    self.current.extend(saved);
+                    self.current.sort_unstable();
+                    self.current.dedup();
+                } else {
+                    self.invalid = true;
+                }
+            }
+            b"Tm"
+                if crate::content_stream::instruction_number_array::<6>(instruction)
+                    .is_some_and(|values| values.into_iter().all(f64::is_finite)) =>
+            {
+                self.current.clear()
+            }
+            b"Td" | b"TD"
+                if crate::content_stream::instruction_number_array::<2>(instruction)
+                    .is_some_and(|values| values.into_iter().all(f64::is_finite)) =>
+            {
+                self.current.clear()
+            }
+            b"T*" if count == 0 => self.current.clear(),
+            b"Tj" | b"TJ" | b"'" | b"\"" => self.show(instruction, selected),
+            b"BT" | b"ET" | b"q" | b"Q" | b"Tm" | b"Td" | b"TD" | b"T*" => self.invalid = true,
+            // Nonstandard nested painting inside a text object can observe
+            // inherited text position. Do not remove its producers.
+            b"Do" | b"BI" if self.in_text => self.observed.extend(self.current.iter().copied()),
+            _ => {}
+        }
     }
 
-    match finding.mechanism {
-        // Alpha-zero text is physically absent regardless of approximate glyph
-        // geometry, so it is safe to remove when it is not a semantic layer.
-        HiddenTextMechanism::ZeroOpacity => true,
-        // Coverage is inferred from approximate text bounds. Respect the
-        // analyzer's conservative classification instead of deleting ambiguous
-        // occlusion findings that it explicitly recommends keeping.
-        HiddenTextMechanism::CoveredByOpaqueFill | HiddenTextMechanism::CoveredByImage => {
-            finding.suggested_action == HiddenTextAction::Remove
+    fn show(
+        &mut self,
+        instruction: &hayro_syntax::content::Instruction<'_, '_>,
+        selected: &BTreeSet<usize>,
+    ) {
+        use hayro_syntax::object::Object;
+        let operator = &instruction.operator[..];
+        let mut operands = instruction.operands();
+        let count = operands.len();
+        let quote = matches!(operator, b"'" | b"\"");
+        let valid = match operator {
+            b"Tj" | b"'" => count == 1 && matches!(operands.next(), Some(Object::String(_))),
+            b"TJ" => {
+                count == 1
+                    && matches!(operands.next(), Some(Object::Array(array)) if array.raw_iter().all(|item| matches!(item, HayroMaybeRef::NotRef(Object::String(_) | Object::Number(_)))))
+            }
+            b"\"" => {
+                count == 3
+                    && operands
+                        .next()
+                        .and_then(crate::content_stream::operand_number)
+                        .is_some()
+                    && operands
+                        .next()
+                        .and_then(crate::content_stream::operand_number)
+                        .is_some()
+                    && matches!(operands.next(), Some(Object::String(_)))
+            }
+            _ => false,
+        };
+        if quote && valid {
+            self.current.clear();
         }
-        _ => false,
+        let span = instruction.span();
+        let edit = if self.in_text && valid && selected.contains(&span.start) {
+            if quote {
+                instruction
+                    .operand_spans()
+                    .last()
+                    .map(|operand| ContentEdit {
+                        start: operand.start,
+                        end: operand.end,
+                        replacement: b"()",
+                    })
+            } else {
+                Some(ContentEdit::remove(span.start, span.end))
+            }
+        } else {
+            None
+        };
+        let index = self.shows.len();
+        self.shows.push(TextPositionUse {
+            predecessors: std::mem::take(&mut self.current),
+            edit,
+        });
+        self.current.push(index);
+    }
+
+    fn finish(mut self) -> Vec<ContentEdit> {
+        if self.invalid || self.in_text || !self.saved.is_empty() {
+            return Vec::new();
+        }
+        let mut edits = Vec::new();
+        for (index, usage) in self.shows.into_iter().enumerate().rev() {
+            if !self.observed.contains(&index)
+                && let Some(edit) = usage.edit
+            {
+                edits.push(edit);
+            } else {
+                self.observed.extend(usage.predecessors);
+            }
+        }
+        edits
     }
 }
 
-fn physical_hidden_ranges(scan: PageScan) -> Vec<(usize, usize)> {
-    let mut ranges = scan
+fn selected_text_edits(
+    input: &[u8],
+    scan: PageScan,
+    mut select: impl FnMut(&InternalFinding) -> bool,
+) -> Result<Vec<ContentEdit>> {
+    let selected = scan
         .findings
         .into_iter()
-        .filter(|finding| should_prune_physically_hidden(&finding.public))
-        .map(|finding| (finding.span_start, finding.span_end))
-        .collect::<Vec<_>>();
-    ranges.sort_unstable();
-    ranges
+        .filter(|finding| finding.ordinary_show && select(finding))
+        .map(|finding| finding.span_start)
+        .collect::<BTreeSet<_>>();
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut trace = TextPositionTrace::default();
+    let incomplete = crate::content_stream::visit_instructions(input, |instruction| {
+        trace.record(instruction, &selected);
+        Ok(())
+    })?;
+    Ok(if incomplete {
+        Vec::new()
+    } else {
+        trace.finish()
+    })
+}
+
+fn physical_hidden_edits(input: &[u8], scan: PageScan) -> Result<Vec<ContentEdit>> {
+    selected_text_edits(input, scan, |finding| {
+        finding.automatic_removal_allowed && should_prune_physically_hidden(&finding.public)
+    })
 }
 
 pub struct PhysicalHiddenTextScanner<'a> {
+    document: &'a EditDocument,
     scanner: PageScanner<'a>,
 }
 
 impl<'a> PhysicalHiddenTextScanner<'a> {
     pub fn new(
-        document: &EditDocument,
+        document: &'a EditDocument,
         page: CowObjectHandle,
         page_number: usize,
         shared_context: &'a HiddenTextSharedContext,
     ) -> Result<Self> {
         let crop = page_crop(document, page)?;
         let resources = build_page_resources(document, page)?;
-        Ok(Self {
-            scanner: PageScanner::new(
-                page_number,
-                crop,
-                resources,
-                &shared_context.ocg.off,
-                shared_context.ocg.base_off,
-                &shared_context.ocg.on,
-            ),
-        })
+        let mut scanner = PageScanner::new(
+            page_number,
+            crop,
+            resources,
+            &shared_context.ocg.off,
+            shared_context.ocg.base_off,
+            &shared_context.ocg.on,
+        );
+        scanner.automatic_removal_allowed = page_allows_automatic_removal(document, page)?;
+        Ok(Self { document, scanner })
     }
 
-    pub fn instruction(&mut self, instruction: &hayro_syntax::content::Instruction<'_, '_>) {
-        self.scanner.instruction(instruction);
+    pub fn instruction(
+        &mut self,
+        instruction: &hayro_syntax::content::Instruction<'_, '_>,
+    ) -> Result<()> {
+        self.scanner.instruction(self.document, instruction)
     }
 
-    pub fn finish(self) -> Vec<(usize, usize)> {
-        physical_hidden_ranges(self.scanner.finish())
+    pub fn finish(self, input: &[u8]) -> Result<Vec<ContentEdit>> {
+        physical_hidden_edits(input, self.scanner.finish())
     }
+}
+
+fn page_allows_automatic_removal(document: &EditDocument, page: CowObjectHandle) -> Result<bool> {
+    Ok(document
+        .current_value(page)?
+        .is_some_and(|value| value.dictionary_entry(b"Group").is_none()))
 }
 
 fn scan_page(
@@ -1979,7 +2217,8 @@ fn scan_page(
         ocg.base_off,
         &ocg.on,
     );
-    let complete = !scanner.scan(&content)?;
+    scanner.automatic_removal_allowed = page_allows_automatic_removal(document, page)?;
+    let complete = !scanner.scan(document, &content)?;
     Ok(ScannedPage {
         complete,
         content,
@@ -2326,11 +2565,12 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
             operator_index: order,
             order,
             span_start: order * 10,
-            span_end: order * 10 + 5,
             raw: id.as_bytes().to_vec(),
             text: id.to_owned(),
             bounds: Some(bounds),
             initial_mechanism: mechanism,
+            ordinary_show: true,
+            automatic_removal_allowed: true,
             actual_text: None,
             artifact: false,
         }
@@ -2360,6 +2600,176 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
             .into_iter()
             .map(|finding| finding.public)
             .collect()
+    }
+
+    fn hidden_text_fixture(
+        content: &[u8],
+        image_extra: &[u8],
+        image_data: &[u8],
+        page_extra: &[u8],
+    ) -> Result<EditDocument> {
+        use crate::test_support::ClassicPdfBuilder;
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        let mut page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> /XObject << /Im 6 0 R >> /ExtGState << /Zero << /ca 0 /CA 0 >> /Opaque << /ca 1 /CA 1 >> /AlmostZero << /ca 0.0001 /CA 0.0001 >> /AlmostOpaque << /ca 0.999 >> /Multiply << /BM /Multiply >> /Soft << /SMask << /S /Alpha /G 7 0 R >> >> /Overprint << /OP true >> >> >> ".to_vec();
+        page.extend_from_slice(page_extra);
+        page.extend_from_slice(b" >>");
+        pdf.object(3, &page)?;
+        pdf.stream(4, b"", content)?;
+        pdf.object(
+            5,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        )?;
+        let mut image = b"/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 ".to_vec();
+        image.extend_from_slice(image_extra);
+        pdf.stream(6, &image, image_data)?;
+        pdf.stream(7, b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Group << /S /Transparency >> /Resources <<>>", b"0.5 g 0 0 1 1 re f")?;
+        EditDocument::from_bytes(pdf.finish(1)?)
+    }
+
+    fn assert_physical_rewrite(content: &[u8], expected: &[u8], count: usize) -> Result<()> {
+        let mut document = hidden_text_fixture(content, b"", &[127; 4], b"")?;
+        let pages = document.page_handles()?;
+        let shared_context = hidden_text_shared_context(&document)?;
+        let mut shared = PhysicalHiddenTextScanner::new(&document, pages[0], 1, &shared_context)?;
+        let incomplete = crate::content_stream::visit_instructions(content, |instruction| {
+            shared.instruction(instruction)
+        })?;
+        assert!(!incomplete);
+        let edits = shared.finish(content)?;
+        assert_eq!(edits.len(), count);
+        assert_eq!(apply_content_edits(content, edits)?, expected);
+        let result = prune_physically_hidden_text(&mut document, &pages, None)?;
+        assert_eq!(result.stats.removed, count);
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        assert_eq!(
+            page_content(&output, output.page_handles()?[0])?.as_slice(),
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_alpha_removal_preserves_surviving_text_position_and_quote_side_effects() -> Result<()> {
+        let dependent = b"BT /F 10 Tf 10 10 Td /Zero gs (hidden) Tj /Opaque gs (visible) Tj ET";
+        assert_physical_rewrite(dependent, dependent, 0)?;
+        assert_physical_rewrite(
+            b"BT /F 10 Tf 10 10 Td /Zero gs (first) Tj [(second) 20] TJ ET",
+            b"BT /F 10 Tf 10 10 Td /Zero gs     ET",
+            2,
+        )?;
+        assert_physical_rewrite(
+            b"BT /F 10 Tf 10 10 Td /Zero gs (hidden) Tj /Opaque gs 1 0 0 1 20 20 Tm (visible) Tj ET",
+            b"BT /F 10 Tf 10 10 Td /Zero gs   /Opaque gs 1 0 0 1 20 20 Tm (visible) Tj ET",
+            1,
+        )?;
+        assert_physical_rewrite(
+            b"BT /F 10 Tf 12 TL 10 10 Td /Zero gs (hidden) ' 3 2 (also hidden) \" /Opaque gs T* (visible) Tj ET",
+            b"BT /F 10 Tf 12 TL 10 10 Td /Zero gs () ' 3 2 () \" /Opaque gs T* (visible) Tj ET",
+            2,
+        )?;
+        // A numeric-only TJ still reads and advances the current text position.
+        let adjustment = b"BT /F 10 Tf /Zero gs (hidden) Tj [30] TJ /Opaque gs (visible) Tj ET";
+        assert_physical_rewrite(adjustment, adjustment, 0)?;
+        // Text clipping and nonzero alpha cannot be removed as zero-opacity paint.
+        for content in [
+            b"BT /F 10 Tf /Zero gs 4 Tr (clip) Tj ET 0 0 100 100 re f".as_slice(),
+            b"BT /F 10 Tf /AlmostZero gs (faint) Tj ET",
+            b"BT /F 10 Tf /Zero gs q (hidden) Tj Q /Opaque gs (visible) Tj ET",
+        ] {
+            assert_physical_rewrite(content, content, 0)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_cover_diagnostics_require_clipping_and_compositing_evidence() -> Result<()> {
+        let prefix = b"BT /F 10 Tf 10 10 Td (secret) Tj ET ";
+        let cover = b"0 g 5 5 40 20 re f";
+        for setup in [
+            b"q 70 70 5 5 re W n ".as_slice(),
+            b"q 0 0 m 100 0 l 0 100 l h W n ",
+            b"q 1 1 -1 1 0 0 cm ",
+            b"q /Multiply gs /Opaque gs ",
+            b"q /Soft gs /Opaque gs ",
+            b"q /Overprint gs ",
+            b"q /AlmostOpaque gs ",
+            b"q /Missing gs /Opaque gs ",
+            b"q /OC /Unknown BDC ",
+        ] {
+            let input = [prefix.as_slice(), setup, cover, b" Q"].concat();
+            let document = hidden_text_fixture(&input, b"", &[127; 4], b"")?;
+            assert!(
+                !analyze_hidden_text(&document)?
+                    .iter()
+                    .any(|finding| finding.mechanism == HiddenTextMechanism::CoveredByOpaqueFill),
+                "{setup:?}"
+            );
+        }
+        let input = [prefix.as_slice(), cover].concat();
+        let mut document = hidden_text_fixture(&input, b"", &[127; 4], b"")?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].category,
+            HiddenTextCategory::LikelyRedactionLeak
+        );
+        let pages = document.page_handles()?;
+        assert_eq!(
+            prune_physically_hidden_text(&mut document, &pages, None)?
+                .stats
+                .removed,
+            0
+        );
+        let mut policy = HiddenTextPolicy::default();
+        policy
+            .remove_categories
+            .insert(HiddenTextCategory::LikelyRedactionLeak);
+        assert_eq!(
+            apply_hidden_text_policy(&mut document, &pages, &policy)?.removed,
+            1
+        );
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        assert!(
+            !page_content(&output, output.page_handles()?[0])?
+                .windows(6)
+                .any(|window| window == b"secret")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn image_cover_diagnostics_require_complete_unmasked_samples() -> Result<()> {
+        let input = b"BT /F 10 Tf 10 10 Td (secret) Tj ET q 100 0 0 100 0 0 cm /Im Do Q";
+        let encoded = crate::stream_codec::encode_flate(&[127; 4], crate::FlateLevel::SIZE)?;
+        for (extra, bytes, expected) in [
+            (b"".as_slice(), &[127; 4][..], true),
+            (b"/Filter /FlateDecode", encoded.as_slice(), true),
+            (b"", &[127; 3][..], false),
+            (
+                b"/Filter /FlateDecode",
+                &encoded[..encoded.len() - 4],
+                false,
+            ),
+            (b"/ImageMask true", &[127; 4][..], false),
+            (
+                b"/Filter /JPXDecode /SMaskInData 1",
+                include_bytes!("../tests/fixtures/rgba-test.jp2").as_slice(),
+                false,
+            ),
+        ] {
+            let document = hidden_text_fixture(input, extra, bytes, b"")?;
+            let findings = analyze_hidden_text(&document)?;
+            assert_eq!(
+                findings
+                    .iter()
+                    .any(|finding| finding.mechanism == HiddenTextMechanism::CoveredByImage),
+                expected,
+                "{extra:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -2463,7 +2873,7 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
             }],
         );
         assert_eq!(redaction[0].suggested_action, HiddenTextAction::Remove);
-        assert!(should_prune_physically_hidden(&redaction[0]));
+        assert!(!should_prune_physically_hidden(&redaction[0]));
 
         let zero_opacity = finish_events(
             vec![event(

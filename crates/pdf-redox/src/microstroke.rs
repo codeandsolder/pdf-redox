@@ -960,8 +960,12 @@ fn ext_gstate_patches(
                 name,
                 ExtGStatePatch {
                     supported: state.stencil_raster_supported,
-                    stroke_alpha_opaque: state.stroke_alpha_opaque,
-                    fill_alpha_opaque: state.fill_alpha_opaque,
+                    stroke_alpha_opaque: state
+                        .stroke_alpha
+                        .map(crate::ext_gstate::PaintAlpha::is_opaque),
+                    fill_alpha_opaque: state
+                        .fill_alpha
+                        .map(crate::ext_gstate::PaintAlpha::is_opaque),
                     normal_blend: state.normal_blend,
                     no_soft_mask: state.no_soft_mask,
                     stroke_overprint_disabled: state.stroke_overprint_disabled,

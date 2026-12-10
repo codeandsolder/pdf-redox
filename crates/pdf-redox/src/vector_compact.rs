@@ -933,7 +933,9 @@ fn ext_gstate_patches(
             (
                 name,
                 ExtGStatePatch {
-                    fill_alpha_opaque: state.fill_alpha_opaque,
+                    fill_alpha_opaque: state
+                        .fill_alpha
+                        .map(crate::ext_gstate::PaintAlpha::is_opaque),
                     normal_blend: state.normal_blend,
                     no_soft_mask: state.no_soft_mask,
                     // PDF `op` controls non-stroking overprint. When absent, `OP`

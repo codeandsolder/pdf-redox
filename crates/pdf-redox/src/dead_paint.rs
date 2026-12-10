@@ -173,73 +173,6 @@ impl PaintScanner {
     }
 }
 
-/// Only ordinary fully opaque raster images qualify. In particular, JPX may
-/// contain internal alpha even without an explicit PDF `/SMask`.
-fn is_proven_opaque_image(document: &EditDocument, handle: ObjectHandle) -> Result<bool> {
-    let Some(OwnedObject::Stream { dictionary, .. }) = document.current_owned_object(handle)?
-    else {
-        return Ok(false);
-    };
-    if !matches!(dictionary.get(b"Subtype".as_slice()), Some(OwnedObject::Name(v)) if v == b"Image")
-    {
-        return Ok(false);
-    }
-    for key in [
-        b"Mask".as_slice(),
-        b"SMask",
-        b"SMaskInData",
-        b"OC",
-        b"Alternates",
-        b"OPI",
-        b"Matte",
-    ] {
-        if dictionary.contains_key(key) {
-            return Ok(false);
-        }
-    }
-    // Explicit /ImageMask false is semantically identical to its default.
-    // A stencil ImageMask true inherits the current nonstroking color.
-    if !matches!(
-        dictionary.get(b"ImageMask".as_slice()),
-        None | Some(OwnedObject::Boolean(false))
-    ) {
-        return Ok(false);
-    }
-    // A normal PDF Image XObject with *any* valid color space is opaque
-    // unless it has a color-key/soft mask or JPX-internal alpha. Indexed,
-    // ICCBased, Separation and DeviceN are not inherently transparent.
-    if !matches!(
-        dictionary.get(b"ColorSpace".as_slice()),
-        Some(OwnedObject::Name(_) | OwnedObject::Array(_) | OwnedObject::Reference(_))
-    ) {
-        return Ok(false);
-    }
-    let ordinary_filter = |name: &[u8]| {
-        matches!(
-            name,
-            b"FlateDecode"
-                | b"DCTDecode"
-                | b"LZWDecode"
-                | b"RunLengthDecode"
-                | b"ASCII85Decode"
-                | b"ASCIIHexDecode"
-                | b"CCITTFaxDecode"
-                | b"JBIG2Decode"
-        )
-    };
-    match dictionary.get(b"Filter".as_slice()) {
-        None => {}
-        Some(OwnedObject::Name(filter)) if ordinary_filter(filter) => {}
-        Some(OwnedObject::Array(filters))
-            if !filters.is_empty()
-                && filters
-                    .iter()
-                    .all(|f| matches!(f, OwnedObject::Name(name) if ordinary_filter(name))) => {}
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
 /// Prove a Form `XObject` is nothing but an opaque image painted once.
 /// General Forms with clipping, marked content or transparency remain untouched.
 fn is_proven_opaque_drawable(
@@ -251,7 +184,7 @@ fn is_proven_opaque_drawable(
     if depth >= 24 || !active.insert(handle) {
         return Ok(false);
     }
-    let proven = if is_proven_opaque_image(document, handle)? {
+    let proven = if crate::raster_layout::verified_opaque_image(document, handle)? {
         true
     } else {
         form_contains_only_opaque_image(document, handle, active, depth)?
