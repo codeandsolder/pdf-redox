@@ -486,7 +486,7 @@ fn micros_to_millis(micros: u64) -> f64 {
 
 fn validate_config(cfg: &Config) -> Result<()> {
     match &cfg.image_policy {
-        ImagePolicy::Preserve {} => {}
+        ImagePolicy::Preserve => {}
         ImagePolicy::Perceptual {
             jpeg_quality,
             min_savings_percent,
@@ -1360,7 +1360,7 @@ fn optimize_pdf_with_document(
     );
     let raster_transform_started = Instant::now();
     let raster_transform = match &cfg.image_policy {
-        ImagePolicy::Preserve {} => ImageOptimizationStats::default(),
+        ImagePolicy::Preserve => ImageOptimizationStats::default(),
         ImagePolicy::Print {
             jpeg_quality,
             min_savings_percent,

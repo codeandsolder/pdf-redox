@@ -143,12 +143,13 @@ impl Default for PreservationConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", tag = "mode", deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 /// Raster-image optimization policy for the selected output profile.
 pub enum ImagePolicy {
     /// Preserve eligible raster payloads without lossy transcoding or downsampling.
-    Preserve {},
+    #[default]
+    Preserve,
     /// Permit size-gated lossy image transcoding while retaining the configured resolution policy.
     Perceptual {
         /// JPEG quality (1–100) used when encoding eligible photographic raster data.
@@ -167,12 +168,6 @@ pub enum ImagePolicy {
         /// Minimum encoded-size reduction (0–100 percent) required to accept the transform.
         min_savings_percent: u8,
     },
-}
-
-impl Default for ImagePolicy {
-    fn default() -> Self {
-        Self::Preserve {}
-    }
 }
 
 /// Structural raster-layout normalization independent of codec/downsampling policy.
@@ -449,7 +444,7 @@ impl Config {
         Self {
             preservation: PreservationConfig::functional(),
             max_image_ppi: None,
-            image_policy: ImagePolicy::Preserve {},
+            image_policy: ImagePolicy::Preserve,
             raster_layout: RasterLayoutConfig::default(),
             privacy: PrivacyConfig::default(),
             hidden_text: HiddenTextPolicy::default(),
@@ -529,18 +524,45 @@ mod tests {
             serde_json::from_value::<Config>(baseline.clone())?,
             Config::default()
         );
-        for field in [
-            "preservation",
-            "image_policy",
-            "raster_layout",
-            "privacy",
-            "hidden_text",
-        ] {
+        for field in ["preservation", "raster_layout", "privacy", "hidden_text"] {
             let mut input = baseline.clone();
             input[field]["misspelled_policy_switch"] = serde_json::Value::Bool(true);
             assert!(
                 serde_json::from_value::<Config>(input).is_err(),
                 "unexpected field accepted in {field}"
+            );
+        }
+        for policy in [
+            serde_json::json!({"preserve": {"unexpected": true}}),
+            serde_json::json!({"perceptual": {
+                "jpeg_quality": 85, "min_savings_percent": 20,
+                "preserve_resolution": true, "unexpected": true
+            }}),
+            serde_json::json!({"print": {
+                "jpeg_quality": 85, "target_ppi": 300,
+                "min_savings_percent": 20, "unexpected": true
+            }}),
+        ] {
+            let mut input = baseline.clone();
+            input["image_policy"] = policy;
+            assert!(serde_json::from_value::<Config>(input).is_err());
+        }
+        for policy in [
+            ImagePolicy::Preserve,
+            ImagePolicy::Perceptual {
+                jpeg_quality: 85,
+                min_savings_percent: 20,
+                preserve_resolution: true,
+            },
+            ImagePolicy::Print {
+                jpeg_quality: 85,
+                target_ppi: 300,
+                min_savings_percent: 20,
+            },
+        ] {
+            assert_eq!(
+                serde_json::from_value::<ImagePolicy>(serde_json::to_value(&policy)?)?,
+                policy
             );
         }
         for field in [
