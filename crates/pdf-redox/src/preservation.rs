@@ -143,7 +143,7 @@ fn collect_page_tree_targets<'a>(
     Ok(())
 }
 
-fn preservation_page_tree_targets(
+pub fn preservation_page_tree_targets(
     document: &EditDocument,
 ) -> Result<(Vec<DirectObjectTarget>, Vec<DirectObjectTarget>)> {
     let catalog_handle = CowObjectHandle::Existing(document.source().catalog_id());
@@ -168,11 +168,22 @@ fn preservation_page_tree_targets(
         &mut pages,
         &mut nodes,
     )?;
+    // Hayro's borrowed direct page dictionaries carry the object identifier
+    // of their enclosing indirect object. Do not recover that container as
+    // an additional page after the exact direct location was discovered.
+    let enclosing_roots: BTreeSet<_> = pages
+        .iter()
+        .filter(|page| !page.path.is_empty())
+        .map(|page| page.root)
+        .collect();
     for id in document.source().page_ids() {
-        pages.insert(DirectObjectTarget {
+        let target = DirectObjectTarget {
             root: CowObjectHandle::Existing(id),
             path: Vec::new(),
-        });
+        };
+        if !enclosing_roots.contains(&target.root) && !nodes.contains(&target) {
+            pages.insert(target);
+        }
     }
     Ok((pages.into_iter().collect(), nodes.into_iter().collect()))
 }

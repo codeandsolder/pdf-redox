@@ -13,13 +13,41 @@ pub struct PageRewriteResult<S> {
     pub rewritten_pages: BTreeSet<ObjectHandle>,
 }
 
+/// A decoded stream occurrence, retaining its original binding.
+pub enum DecodedContentChunk<'a> {
+    Indirect(ObjectHandle, Arc<Vec<u8>>),
+    Direct(CurrentValue<'a>, Arc<Vec<u8>>),
+}
+
+impl DecodedContentChunk<'_> {
+    pub const fn bytes(&self) -> &Arc<Vec<u8>> {
+        match self {
+            Self::Indirect(_, bytes) | Self::Direct(_, bytes) => bytes,
+        }
+    }
+
+    fn into_bytes(self) -> Arc<Vec<u8>> {
+        match self {
+            Self::Indirect(_, bytes) | Self::Direct(_, bytes) => bytes,
+        }
+    }
+
+    pub fn into_owned_stream(self, document: &EditDocument) -> Result<Option<OwnedObject>> {
+        match self {
+            Self::Indirect(handle, _) => document.current_owned_object(handle),
+            Self::Direct(value, _) => Ok(Some(value.into_cow().into_owned())),
+        }
+    }
+}
+
 /// Decode PDF content streams and arrays in order, resolving indirect values.
 /// An explicit work stack prevents deep arrays from overflowing the call stack;
 /// active references detect cycles without rejecting repeated sibling streams.
-pub fn decoded_content_value(
-    document: &EditDocument,
-    value: CurrentValue<'_>,
-) -> Result<Arc<Vec<u8>>> {
+pub fn visit_decoded_content_chunks<'a>(
+    document: &'a EditDocument,
+    value: CurrentValue<'a>,
+    mut visit: impl FnMut(DecodedContentChunk<'a>) -> Result<()>,
+) -> Result<()> {
     enum Task<'a> {
         Visit(CurrentValue<'a>),
         Array(crate::source::CurrentArrayIter<'a>),
@@ -30,7 +58,6 @@ pub fn decoded_content_value(
     let mut pending = smallvec::SmallVec::<[Task<'_>; 4]>::new();
     pending.push(Task::Visit(value));
     let mut active_references = BTreeSet::new();
-    let mut out: Option<Arc<Vec<u8>>> = None;
     while let Some(task) = pending.pop() {
         let value = match task {
             Task::Visit(value) => value,
@@ -54,7 +81,7 @@ pub fn decoded_content_value(
             }
             match document.content_read(handle)? {
                 Some(crate::source::ContentRead::Bytes(decoded)) => {
-                    append_decoded_content(&mut out, decoded);
+                    visit(DecodedContentChunk::Indirect(handle, decoded))?;
                 }
                 Some(crate::source::ContentRead::Other(resolved)) => {
                     active_references.insert(handle);
@@ -67,13 +94,26 @@ pub fn decoded_content_value(
             pending.push(Task::Array(items));
         } else if value.is_stream() {
             let decoded = document.content_snapshot(&value)?;
-            append_decoded_content(&mut out, decoded);
+            visit(DecodedContentChunk::Direct(value, decoded))?;
         }
     }
-    Ok(out.unwrap_or_default())
+    Ok(())
 }
 
-fn append_decoded_content(out: &mut Option<Arc<Vec<u8>>>, decoded: Arc<Vec<u8>>) {
+/// Read the logical concatenation of all page content occurrences.
+pub fn decoded_content_value(
+    document: &EditDocument,
+    value: CurrentValue<'_>,
+) -> Result<Arc<Vec<u8>>> {
+    let mut output = None;
+    visit_decoded_content_chunks(document, value, |chunk| {
+        append_decoded_content(&mut output, chunk.into_bytes());
+        Ok(())
+    })?;
+    Ok(output.unwrap_or_default())
+}
+
+pub fn append_decoded_content(out: &mut Option<Arc<Vec<u8>>>, decoded: Arc<Vec<u8>>) {
     let Some(previous) = out else {
         *out = Some(decoded);
         return;
