@@ -965,21 +965,15 @@ fn swatch(name: String, color: Color) -> View {
     .boxed()
 }
 
-fn color_legend(entries: impl IntoIterator<Item = (String, Color)>, columns: usize) -> View {
-    let mut entries = entries.into_iter();
-    let mut rows = Vec::new();
-    loop {
-        let row: Vec<_> = entries
-            .by_ref()
-            .take(columns)
+fn color_legend(entries: impl IntoIterator<Item = (String, Color)>) -> View {
+    flex_row(
+        entries
+            .into_iter()
             .map(|(name, color)| swatch(name, color).flex(1.0))
-            .collect();
-        if row.is_empty() {
-            break;
-        }
-        rows.push(flex_row(row).gap(6.px()).boxed());
-    }
-    flex_col(rows).gap(2.px()).boxed()
+            .collect::<Vec<_>>(),
+    )
+    .gap(6.px())
+    .boxed()
 }
 
 fn difference_footer(s: &State) -> impl WidgetView<State> + use<> {
@@ -1012,22 +1006,19 @@ fn difference_footer(s: &State) -> impl WidgetView<State> + use<> {
         && before != after
     {
         format!(
-            "{summary}\nPage sizes: {:.2} × {:.2} pt → {:.2} × {:.2} pt",
+            "{summary} · Page sizes: {:.2} × {:.2} → {:.2} × {:.2} pt",
             before.width, before.height, after.width, after.height
         )
     } else {
         summary
     };
     flex_col((
-        color_legend(
-            [
-                ("Equal".to_owned(), Color::from_rgb8(210, 210, 210)),
-                ("Changed".to_owned(), Color::from_rgb8(255, 75, 75)),
-                ("Before only".to_owned(), Color::from_rgb8(45, 115, 255)),
-                ("After only".to_owned(), Color::from_rgb8(255, 145, 30)),
-            ],
-            if s.canvas_size.width >= 470.0 { 4 } else { 2 },
-        ),
+        color_legend([
+            ("Equal".to_owned(), Color::from_rgb8(210, 210, 210)),
+            ("Changed".to_owned(), Color::from_rgb8(255, 75, 75)),
+            ("Before only".to_owned(), Color::from_rgb8(45, 115, 255)),
+            ("After only".to_owned(), Color::from_rgb8(255, 145, 30)),
+        ]),
         prose(summary),
     ))
 }
@@ -1060,38 +1051,9 @@ fn canvas_panel(s: &State) -> impl WidgetView<State> + use<> {
         ))
         .boxed()
     } else if s.mode == ComparisonMode::Difference {
-        flex_row((
-            label("DIFFERENCE").flex(1.0),
-            label(format!("Inspecting {:?}", s.active)),
-        ))
-        .boxed()
+        label(format!("Difference · {:?}", s.active)).boxed()
     } else {
         label(pane_title(s.active)).boxed()
-    };
-    let footer: View = if s.mode == ComparisonMode::Difference {
-        difference_footer(s).boxed()
-    } else if s.colors || s.geometry_only || s.bounds {
-        color_legend(
-            [
-                PaintKind::Vector,
-                PaintKind::Text,
-                PaintKind::Image,
-                PaintKind::Stencil,
-                PaintKind::Pattern,
-                PaintKind::InvisibleText,
-            ]
-            .into_iter()
-            .map(|kind| (format!("{kind:?}"), tint(kind))),
-            if s.canvas_size.width >= 660.0 {
-                6
-            } else if s.canvas_size.width >= 360.0 {
-                3
-            } else {
-                2
-            },
-        )
-    } else {
-        prose("Drag to pan · Wheel to zoom · Click to inspect / cycle").boxed()
     };
     flex_col((
         heading,
@@ -1107,9 +1069,31 @@ fn canvas_panel(s: &State) -> impl WidgetView<State> + use<> {
         })
         .on_input(State::input)
         .flex(1.0),
-        footer,
     ))
     .padding(4.px())
+}
+
+/// Keep comparison statistics and legends out of the vertically constrained
+/// canvas pane. The window-wide footer has room even when both sidebars are open.
+fn workspace_footer(s: &State) -> View {
+    if s.mode == ComparisonMode::Difference {
+        difference_footer(s).boxed()
+    } else if s.colors || s.geometry_only || s.bounds {
+        color_legend(
+            [
+                PaintKind::Vector,
+                PaintKind::Text,
+                PaintKind::Image,
+                PaintKind::Stencil,
+                PaintKind::Pattern,
+                PaintKind::InvisibleText,
+            ]
+            .into_iter()
+            .map(|kind| (format!("{kind:?}"), tint(kind))),
+        )
+    } else {
+        flex_col(Vec::<View>::new()).boxed()
+    }
 }
 
 pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
@@ -1132,7 +1116,7 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
         .join("  |  ");
     let center: View = if s.show_inspector {
         split(canvas_panel(s), inspect_panel(s))
-            .split_point_from_end(360.px())
+            .split_point(0.7)
             .min_lengths(180.px(), 270.px())
             .boxed()
     } else {
@@ -1140,7 +1124,7 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
     };
     let workspace: View = if s.show_config {
         split(config_panel(s), center)
-            .split_point_from_start(300.px())
+            .split_point(0.2)
             .min_lengths(235.px(), 465.px())
             .boxed()
     } else {
@@ -1149,6 +1133,7 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
     let view = flex_col((
         toolbar(s),
         workspace.flex(1.0),
+        workspace_footer(s),
         prose(summary),
         prose(s.status.clone()),
     ))
