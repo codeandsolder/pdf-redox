@@ -42,21 +42,31 @@ pub fn analyze(bytes: &[u8]) -> Result<JsValue, JsValue> {
     Ok(value)
 }
 
-fn config(profile: &str, privacy: &str) -> Config {
+fn config(profile: &str, privacy: &str) -> Result<Config, JsValue> {
     let mut cfg = match profile {
         "perceptual" => Config::perceptual(),
         "print" => Config::print(),
-        _ => Config::optimize_only(),
+        "optimize" => Config::optimize_only(),
+        _ => {
+            return Err(JsValue::from_str(&format!(
+                "unknown optimization profile: {profile}"
+            )));
+        }
     };
     cfg.privacy.level = match privacy {
         "metadata" => PrivacyLevel::Metadata,
         "best-effort" => PrivacyLevel::BestEffort,
-        _ => PrivacyLevel::None,
+        "none" => PrivacyLevel::None,
+        _ => {
+            return Err(JsValue::from_str(&format!(
+                "unknown privacy mode: {privacy}"
+            )));
+        }
     };
     if cfg.privacy.level != PrivacyLevel::None {
         cfg.privacy.strip_jpeg_metadata = true;
     }
-    cfg
+    Ok(cfg)
 }
 
 fn run(bytes: &[u8], cfg: &Config) -> Result<JsValue, JsValue> {
@@ -86,17 +96,19 @@ fn run(bytes: &[u8], cfg: &Config) -> Result<JsValue, JsValue> {
 ///
 /// # Errors
 ///
-/// Returns a JavaScript error value when optimization or result serialization fails.
+/// Returns a JavaScript error value when the profile or privacy mode is unknown,
+/// optimization fails, or result serialization fails.
 #[wasm_bindgen]
 pub fn optimize(bytes: &[u8], profile: &str, privacy: &str) -> Result<JsValue, JsValue> {
-    run(bytes, &config(profile, privacy))
+    run(bytes, &config(profile, privacy)?)
 }
 
 /// Optimize a PDF with an explicit hidden-text policy supplied by JavaScript.
 ///
 /// # Errors
 ///
-/// Returns a JavaScript error value when the policy is invalid, optimization fails, or serialization fails.
+/// Returns a JavaScript error value when the profile, privacy mode, or hidden-text
+/// policy is invalid, optimization fails, or result serialization fails.
 #[wasm_bindgen]
 pub fn optimize_with_hidden_text(
     bytes: &[u8],
@@ -104,7 +116,7 @@ pub fn optimize_with_hidden_text(
     privacy: &str,
     hidden_text_policy: &JsValue,
 ) -> Result<JsValue, JsValue> {
-    let mut cfg = config(profile, privacy);
+    let mut cfg = config(profile, privacy)?;
     cfg.hidden_text = if hidden_text_policy.is_null() || hidden_text_policy.is_undefined() {
         HiddenTextPolicy::default()
     } else {

@@ -312,6 +312,7 @@ impl Default for PrivacyConfig {
 /// User-selectable handling for text that is present in PDF content streams
 /// but not visible in the default page appearance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct HiddenTextPolicy {
     /// Remove every finding in these semantic categories unless an explicit
     /// per-finding override says to keep it.
