@@ -782,6 +782,10 @@ fn content_panel(s: &State) -> View {
         .gap(4.px()),
         prose("Literal text or hex: bytes (e.g. hex: 42 49)"),
         checkbox("Hex bytes", hex, State::content_hex),
+        prose(s.content.as_ref().map_or_else(
+            || "No byte selection".to_owned(),
+            crate::content_view::ContentView::selection_summary,
+        )),
         text_button("Reveal selected paint", |s: &mut State| {
             if let Some(id) = s.selection {
                 s.select_paint(id, true);

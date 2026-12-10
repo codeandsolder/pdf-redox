@@ -561,7 +561,7 @@ impl State {
             return;
         };
         if reveal_exact {
-            content.select_span(span.clone());
+            content.select_match(&self.query, span.clone());
         } else {
             content.selected = Some(span.clone());
         }

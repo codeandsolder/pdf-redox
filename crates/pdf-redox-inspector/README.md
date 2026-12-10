@@ -55,7 +55,11 @@ The inspector never overwrites an existing file.
   searches exact decoded bytes (case-sensitive literal UTF-8 text or
   `hex: 42 49`), including bytes outside operator previews. Matches wrap
   at stream boundaries and preserve exact offsets; unparsed bytes are
-  revealed in hex view. Search results can reveal the associated paint.
+  revealed in hex view, which is also selected for explicit hexadecimal queries.
+  The selected half-open byte range and length remain
+  visible; brackets identify the precise selected bytes in each hex row, even
+  across row boundaries. Operator navigation uses the ordered span index.
+  Search results can reveal the associated paint.
 - Searchable configuration controls come from typed core `Config` declarations.
   Booleans, enum choices, numeric fields, optional PPI and category sets are
   edited directly. Hidden-text findings support per-occurrence keep/remove
