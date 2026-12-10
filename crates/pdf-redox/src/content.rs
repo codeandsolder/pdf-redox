@@ -353,10 +353,10 @@ pub fn verified_page_content(
     if !page.is_dictionary() {
         return Ok(None);
     }
-    match page.dictionary_entry(b"Contents") {
-        Some(contents) => verified_content_value(document, contents),
-        None => Ok(Some(Arc::default())),
-    }
+    page.dictionary_entry(b"Contents").map_or_else(
+        || Ok(Some(Arc::default())),
+        |contents| verified_content_value(document, contents),
+    )
 }
 
 /// A Form must resolve to a stream, and every byte-filter stage must complete.
