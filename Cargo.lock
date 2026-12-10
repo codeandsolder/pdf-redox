@@ -535,9 +535,9 @@ dependencies = [
 
 [[package]]
 name = "libjpeg-turbo-rs"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28db3fb0ca18ac61f71c79b36bfc598cc8806bff605e0dbef768f97b1fc0c5bc"
+checksum = "9f35f0864a8c1af22a39ff24b3d78c099d16b6fd28aa691166c931b97302d865"
 dependencies = [
  "thiserror",
 ]
@@ -600,7 +600,7 @@ dependencies = [
  "fax",
  "hayro-interpret",
  "hayro-syntax",
- "libjpeg-turbo-rs 0.10.0",
+ "libjpeg-turbo-rs 0.10.1",
  "num-traits",
  "serde",
  "serde_json",
