@@ -217,12 +217,9 @@ impl ContentView {
             }
             preview
         };
-        Some(format!(
-            "{} {:08x}  {}",
-            if marked { "▶" } else { " " },
-            range.start,
-            value
-        ))
+        let marker = if marked { "▶" } else { " " };
+        let offset = range.start;
+        Some(format!("{marker} {offset:08x}  {value}"))
     }
 }
 
