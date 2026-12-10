@@ -1096,6 +1096,73 @@ mod tests {
     }
 
     #[test]
+    fn recovered_content_is_not_rewritten_or_used_as_absence_evidence() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(
+            2,
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>",
+        )?;
+        let resources = "/Resources << /XObject << /Im 10 0 R /Unused 11 0 R /Borrow 12 0 R >> >>";
+        for (page, contents) in [(3, "7 0 R"), (4, "8 0 R"), (5, "9 0 R"), (6, "[7 0 R 42]")] {
+            pdf.object(page, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] {resources} /Contents {contents} >>").as_bytes())?;
+        }
+        let paint = b"q  1 0 0 1 0 0 cm  /Im Do  Q";
+        let encoded = crate::stream_codec::encode_flate(paint, crate::FlateLevel::SIZE)?;
+        let corrupt = &encoded[..encoded.len() - 4];
+        pdf.stream(7, b"/Filter /FlateDecode", corrupt)?;
+        pdf.stream(8, b"/Filter /FlateDecode", &encoded)?;
+        pdf.stream(9, b"", b"/Borrow Do")?;
+        let samples = vec![128_u8; 100 * 100];
+        let image = crate::stream_codec::encode_flate(&samples, crate::FlateLevel::SIZE)?;
+        let dict = b"/Type /XObject /Subtype /Image /Width 100 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode";
+        pdf.stream(10, dict, &image)?;
+        pdf.stream(11, dict, &image)?;
+        let form = crate::stream_codec::encode_flate(b"q Q", crate::FlateLevel::SIZE)?;
+        pdf.stream(
+            12,
+            b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Filter /FlateDecode",
+            &form[..form.len() - 4],
+        )?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let pages = document.page_handles()?;
+
+        // A warmed recovery cache must not upgrade to transformation evidence.
+        assert_eq!(page_content(&document, pages[0])?.as_slice(), paint);
+        assert!(verified_page_content(&document, pages[0])?.is_none());
+        assert!(verified_page_content(&document, pages[3])?.is_none());
+        assert_eq!(
+            verified_page_content(&document, pages[1])?
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(paint.as_slice())
+        );
+
+        normalize_page_contents(&mut document, &pages)?;
+        let stats = crate::prune::prune_resources(&mut document, &pages)?;
+        assert_eq!(stats.xobjects, 2);
+        let placement = crate::print::plan_print_downsampling(&document, &pages, 72)?;
+        assert!(!placement.stats.geometry_complete);
+        assert!(placement.resize_targets.is_empty());
+
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        let pages = output.page_handles()?;
+        assert_eq!(page_content(&output, pages[0])?.as_slice(), paint);
+        assert!(verified_page_content(&output, pages[0])?.is_none());
+        assert_eq!(
+            page_content(&output, pages[1])?.as_slice(),
+            b"q\n1 0 0 1 0 0 cm\n/Im Do\nQ"
+        );
+        for (index, expected) in [(0, 3), (1, 1), (2, 3), (3, 3)] {
+            assert_eq!(
+                page_xobject_bindings(&output, pages[index])?.handles.len(),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn page_boxes_project_the_same_numeric_prefix_used_for_inheritance() -> Result<()> {
         let mut pdf = ClassicPdfBuilder::new();
         pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
