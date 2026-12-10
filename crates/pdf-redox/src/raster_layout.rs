@@ -1680,7 +1680,7 @@ fn embedded_alpha_mode(
     }
     Ok(resolved_integer(document, value)?
         .and_then(|value| u8::try_from(value).ok())
-        .filter(|mode| matches!(mode, 0 | 1 | 2)))
+        .filter(|mode| matches!(mode, 0..=2)))
 }
 
 fn color_components(document: &EditDocument, value: &OwnedObject) -> Result<Option<usize>> {

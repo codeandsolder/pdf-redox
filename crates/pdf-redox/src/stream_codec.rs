@@ -4,7 +4,7 @@ use crate::{
     EditDocument, Error, ObjectHandle, OwnedDictionary, OwnedObject, Result,
     source::{CurrentChildKey, CurrentChildren, CurrentValue},
 };
-use hayro_syntax::object::stream::{ImageData, ImageDecodeParams};
+use hayro_syntax::object::stream::{ImageColorSpace, ImageData, ImageDecodeParams};
 use smallvec::SmallVec;
 use std::{borrow::Cow, collections::HashSet};
 
@@ -288,12 +288,12 @@ impl DctPayload<'_> {
         document: &EditDocument,
         candidate: &[u8],
         params: &hayro_syntax::object::stream::ImageDecodeParams,
-    ) -> Result<bool> {
+    ) -> bool {
         let decode = |data| self.terminal.decode_verified_image(document, data, params);
         let Ok(before) = decode(self.bytes.as_ref()) else {
-            return Ok(false);
+            return false;
         };
-        Ok(decode(candidate).is_ok_and(|after| before == after))
+        decode(candidate).is_ok_and(|after| before == after)
     }
 
     /// Keep a lone DCT filter exactly as written. For a wrapped stream,
@@ -646,7 +646,7 @@ pub fn decode_stream(
 }
 
 /// Color samples in the declared packed PDF layout. Embedded codec alpha
-/// remains a separate plane until the caller applies the PDF SMaskInData policy.
+/// remains a separate plane until the caller applies the PDF `SMaskInData` policy.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DecodedImageSamples {
     pub data: Vec<u8>,
@@ -655,7 +655,7 @@ pub struct DecodedImageSamples {
 
 impl DecodedImageSamples {
     fn from_codec(data: Vec<u8>, metadata: ImageData, params: &ImageDecodeParams) -> Result<Self> {
-        let components = metadata.color_space.map(|space| space.num_components());
+        let components = metadata.color_space.map(ImageColorSpace::num_components);
         let Some(components) = components.filter(|&count| count != 0) else {
             return Err(Error::Invalid(
                 "image codec returned unknown sample layout".into(),

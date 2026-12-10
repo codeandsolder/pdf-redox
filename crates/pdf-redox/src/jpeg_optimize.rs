@@ -178,10 +178,7 @@ pub fn optimize_jpeg_entropy(
         let Some(params) = image_decode_params(document, dictionary)? else {
             continue;
         };
-        if !matches!(
-            jpeg.image_decoding_matches(document, &optimized, &params),
-            Ok(true)
-        ) {
+        if !jpeg.image_decoding_matches(document, &optimized, &params) {
             continue;
         }
 
