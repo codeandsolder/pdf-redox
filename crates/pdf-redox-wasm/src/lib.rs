@@ -74,13 +74,13 @@ fn run(bytes: &[u8], cfg: &Config) -> Result<JsValue, JsValue> {
     // release the RefCell borrow before optimization. A stale input is the
     // only reason to recompute; all actual optimizer failures propagate.
     let cached = LAST_ANALYSIS.with(|slot| slot.borrow().clone());
-    let optimized = match cached {
-        Some(analysis) => match optimize_pdf_with_analysis(bytes, cfg, &analysis) {
+    let optimized = cached.map_or_else(
+        || optimize_pdf(bytes, cfg),
+        |analysis| match optimize_pdf_with_analysis(bytes, cfg, &analysis) {
             Err(Error::AnalysisInputMismatch) => optimize_pdf(bytes, cfg),
             result => result,
         },
-        None => optimize_pdf(bytes, cfg),
-    };
+    );
     let (pdf, report) = optimized.map_err(|e| JsValue::from_str(&e.to_string()))?;
     LAST_ANALYSIS.with(|slot| *slot.borrow_mut() = Some(report.before.clone()));
     let result = Object::new();
