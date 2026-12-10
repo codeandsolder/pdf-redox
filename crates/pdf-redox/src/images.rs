@@ -1,16 +1,20 @@
 use crate::{
     EditDocument, Error, ObjectHandle, OwnedDictionary, OwnedObject, Result, StreamData,
     content::{
-        object_subtype, page_xobject_bindings, resolved_name, resolved_non_null, resolved_number,
-        resource_xobject_bindings,
+        object_subtype, page_xobject_bindings, resolved_bool, resolved_integer, resolved_name,
+        resolved_non_null, resolved_number, resource_xobject_bindings,
     },
     paper_indexed,
-    source::{CurrentChildKey, CurrentChildren, CurrentValue, NumericValue},
-    stream_codec::{decode_image_stream, decode_stream, encode_flate, is_unfiltered_or_lone_flate},
+    source::{CurrentChildKey, CurrentChildren, CurrentValue},
+    stream_codec::{
+        decode_image_stream, decode_stream, encode_flate, is_unfiltered_or_lone_flate,
+        packed_image_bytes,
+    },
 };
 use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image as ResizeImage,
 };
+use hayro_syntax::object::stream::ImageDecodeParams;
 use libjpeg_turbo_rs::{
     PixelFormat, Subsampling, compress,
     encode::tables::{
@@ -280,16 +284,9 @@ fn dimension(
     dictionary: &OwnedDictionary,
     key: &[u8],
 ) -> Result<Option<u32>> {
-    let Some(value) = dictionary.get(key) else {
-        return Ok(None);
-    };
-    let Some(value) = document.resolve_current_value(CurrentValue::Owned(value))? else {
-        return Ok(None);
-    };
-    Ok(match value.number() {
-        Some(NumericValue::Integer(value)) => u32::try_from(value).ok().filter(|value| *value != 0),
-        _ => None,
-    })
+    Ok(resolved_integer(document, dictionary.get(key))?
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|&value| value != 0))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -329,7 +326,11 @@ impl BindingScope {
                     .and_then(CurrentValue::name),
                 Some(b"Page" | b"Pages")
             ))
-            || (object.is_stream() && object.resolved_name_is(document, b"Subtype", b"Form")?);
+            || (object.is_dictionary()
+                && object.resolved_name_is(document, b"Subtype", b"Type3")?)
+            || (object.is_stream()
+                && (object.resolved_name_is(document, b"Subtype", b"Form")?
+                    || object.resolved_name_is(document, b"Type", b"Pattern")?));
         Ok(if resource_owner {
             Self::ResourceOwner
         } else {
@@ -341,7 +342,7 @@ impl BindingScope {
 /// Follow all incoming graph roles, including aliases. A shared dictionary
 /// reached both as a resource map and through another semantic property is
 /// visited in both roles; one non-binding use is sufficient to block an
-/// image-to-Form replacement. The finite role state space also bounds cycles.
+/// lossy image transformation. The finite role state space also bounds cycles.
 fn non_xobject_reference_targets(document: &EditDocument) -> Result<HashSet<ObjectHandle>> {
     let roots = document.output_roots();
     let mut unsafe_targets = roots.iter().copied().collect::<HashSet<_>>();
@@ -832,24 +833,20 @@ fn redundant_opaque_smask(document: &EditDocument, dictionary: &OwnedDictionary)
         return Ok(false);
     };
     let encoded = data.bytes(document.source())?;
-    let Ok(decoded) = decode_image_stream(
-        document,
-        &mask_dictionary,
-        encoded.as_ref(),
+    let params = ImageDecodeParams {
         width,
         height,
-        8,
-        1,
-    ) else {
-        return Ok(false);
+        bpc: Some(8),
+        num_components: Some(1),
+        ..Default::default()
     };
-    let Some(expected) = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+    let Ok(decoded) = decode_image_stream(document, &mask_dictionary, encoded.as_ref(), &params)
     else {
         return Ok(false);
     };
-    Ok(decoded.len() == expected && decoded.iter().all(|&sample| sample == u8::MAX))
+    Ok(decoded.embedded_alpha.is_none()
+        && packed_image_bytes(width, height, 8, 1) == Some(decoded.data.len())
+        && decoded.data.iter().all(|&sample| sample == u8::MAX))
 }
 
 fn paper_indexed_layered_source_safe(
@@ -1146,34 +1143,31 @@ fn decoded_pixels(
     let OwnedObject::Stream { dictionary, data } = image else {
         return Ok(None);
     };
-    let Some(expected) = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        .and_then(|pixels| pixels.checked_mul(components))
-        .filter(|&bytes| {
-            bytes != 0
-                && hayro_syntax::Limits::DEFAULT
-                    .max_decoded_stream_size
-                    .permits(bytes)
-        })
-    else {
+    let Ok(components) = u8::try_from(components) else {
         return Ok(None);
     };
+    let Some(expected) = packed_image_bytes(width, height, 8, components) else {
+        return Ok(None);
+    };
+    // These transforms retain separate PDF mask references but cannot retain
+    // an alpha channel stored inside the image codec itself.
+    if resolved_non_null(document, dictionary.get(b"SMaskInData".as_slice()))?
+        && resolved_integer(document, dictionary.get(b"SMaskInData".as_slice()))? != Some(0)
+    {
+        return Ok(None);
+    }
     let encoded = data.bytes(document.source())?;
-    let components_u8 = u8::try_from(components)
-        .map_err(|_| Error::Invalid("image component count exceeds u8".to_owned()))?;
-    let Ok(decoded) = decode_image_stream(
-        document,
-        dictionary,
-        encoded.as_ref(),
+    let params = ImageDecodeParams {
         width,
         height,
-        8,
-        components_u8,
-    ) else {
+        bpc: Some(8),
+        num_components: Some(components),
+        ..Default::default()
+    };
+    let Ok(decoded) = decode_image_stream(document, dictionary, encoded.as_ref(), &params) else {
         return Ok(None);
     };
-    Ok((expected == decoded.len()).then_some(decoded))
+    Ok((expected == decoded.data.len()).then_some(decoded.data))
 }
 
 fn direct_jpeg_is_strictly_finer_than_target(
@@ -1241,24 +1235,33 @@ fn transcode_source_safe(
     components: usize,
     jpeg_quality: u8,
 ) -> Result<bool> {
+    if resolved_bool(document, dictionary.get(b"ImageMask".as_slice()))?.unwrap_or(false) {
+        return Ok(false);
+    }
+    if let Some(mask) = dictionary.get(b"Mask".as_slice())
+        && let Some(mask) = document.resolve_current_value(CurrentValue::Owned(mask))?
+        && !mask.is_null()
+        && !mask.is_stream()
+    {
+        // Color-key transparency depends on exact samples.
+        return Ok(false);
+    }
     let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)
     else {
         return Ok(false);
     };
-    let Some(pipeline) = config.pipeline(document)? else {
+    let Ok(Some(pipeline)) = config.pipeline(document) else {
         return Ok(false);
     };
     if pipeline.contains_dct() {
-        let Ok(Some(jpeg)) = pipeline.dct_payload(document, source_bytes) else {
+        let Some(jpeg) = pipeline.dct_payload(document, source_bytes) else {
             return Ok(false);
         };
         if !device_color || jpeg.has_parameters() {
             return Ok(false);
         }
-        for key in [b"Decode".as_slice(), b"Mask".as_slice()] {
-            if resolved_non_null(document, dictionary.get(key))? {
-                return Ok(false);
-            }
+        if resolved_non_null(document, dictionary.get(b"Decode".as_slice()))? {
+            return Ok(false);
         }
         if !direct_jpeg_is_strictly_finer_than_target(jpeg.bytes.as_ref(), components, jpeg_quality)
         {
@@ -1477,7 +1480,7 @@ fn resize_image(
     }))
 }
 
-struct LayeredTransformSafety<'a> {
+struct ImageTransformSafety<'a> {
     binding_count: usize,
     non_xobject_references: &'a mut Option<HashSet<ObjectHandle>>,
 }
@@ -1488,7 +1491,7 @@ fn transform_one(
     options: ImageOptimizationOptions,
     target: Option<ImageResizeTarget>,
     flate_level: crate::FlateLevel,
-    layered_safety: &mut LayeredTransformSafety<'_>,
+    transform_safety: &mut ImageTransformSafety<'_>,
     stats: &mut ImageOptimizationStats,
 ) -> Result<bool> {
     let transform = {
@@ -1509,20 +1512,18 @@ fn transform_one(
     let Some(transform) = transform else {
         return Ok(false);
     };
-    if transform.layered_indexed.is_some() {
-        if layered_safety.binding_count == 0 {
-            return Ok(false);
-        }
-        if layered_safety.non_xobject_references.is_none() {
-            *layered_safety.non_xobject_references = Some(non_xobject_reference_targets(document)?);
-        }
-        if layered_safety
-            .non_xobject_references
-            .as_ref()
-            .is_some_and(|targets| targets.contains(&handle))
-        {
-            return Ok(false);
-        }
+    if transform.layered_indexed.is_some() && transform_safety.binding_count == 0 {
+        return Ok(false);
+    }
+    if transform_safety.non_xobject_references.is_none() {
+        *transform_safety.non_xobject_references = Some(non_xobject_reference_targets(document)?);
+    }
+    if transform_safety
+        .non_xobject_references
+        .as_ref()
+        .is_some_and(|targets| targets.contains(&handle))
+    {
+        return Ok(false);
     }
     stats.images_optimized = stats.images_optimized.saturating_add(1);
     if transform.paper_indexed {
@@ -1581,7 +1582,7 @@ pub fn optimize_images(
         .collect::<BTreeSet<_>>();
     for image in images {
         let binding_count = binding_counts.get(&image).copied().unwrap_or(0);
-        let mut layered_safety = LayeredTransformSafety {
+        let mut transform_safety = ImageTransformSafety {
             binding_count,
             non_xobject_references: &mut non_xobject_references,
         };
@@ -1591,7 +1592,7 @@ pub fn optimize_images(
             options,
             None,
             flate_level,
-            &mut layered_safety,
+            &mut transform_safety,
             &mut stats,
         )? {
             stats.references_reused = stats.references_reused.saturating_add(
@@ -1636,7 +1637,7 @@ pub fn optimize_images_with_resize_targets(
     let mut stats = ImageOptimizationStats::default();
     let mut non_xobject_references = None;
     for (image, target) in by_image {
-        let mut layered_safety = LayeredTransformSafety {
+        let mut transform_safety = ImageTransformSafety {
             binding_count: 0,
             non_xobject_references: &mut non_xobject_references,
         };
@@ -1646,7 +1647,7 @@ pub fn optimize_images_with_resize_targets(
             options,
             Some(target),
             flate_level,
-            &mut layered_safety,
+            &mut transform_safety,
             &mut stats,
         )? {
             stats.references_reused = stats.references_reused.saturating_add(
@@ -2677,6 +2678,56 @@ mod tests {
         let unsafe_targets = non_xobject_reference_targets(&document)?;
         assert!(bindings.get(&mask).copied().unwrap_or(0) > 0);
         assert!(unsafe_targets.contains(&mask));
+        Ok(())
+    }
+
+    #[test]
+    fn lossy_transform_protects_shared_masks_and_color_keys() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 64] /Resources << /XObject << /Ordinary 5 0 R /Shared 6 0 R /Masked 7 0 R /Keyed 8 0 R >> >> /Contents 4 0 R >>")?;
+        pdf.stream(4, b"", b"/Ordinary Do /Shared Do /Masked Do /Keyed Do")?;
+        let pixels: Vec<u8> = (0_u8..64).flat_map(|x| [x * 4; 64]).collect();
+        let base = "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8";
+        for (number, extra) in [(5, ""), (6, ""), (7, "/SMask 6 0 R"), (8, "/Mask [0 0]")] {
+            pdf.stream(number, format!("{base} {extra}").as_bytes(), &pixels)?;
+        }
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let pages = document.page_handles()?;
+        let options = ImageOptimizationOptions {
+            min_width: 0,
+            min_height: 0,
+            min_area: 0,
+            jpeg_quality: 85,
+            ..Default::default()
+        };
+        optimize_images(&mut document, &pages, options, crate::FlateLevel::SIZE)?;
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        let bindings = page_xobject_bindings(&output, output.page_handles()?[0])?;
+        for (name, expected) in [
+            (b"Ordinary".as_slice(), Some(b"DCTDecode".as_slice())),
+            (b"Shared", None),
+            (b"Keyed", None),
+        ] {
+            let handle = bindings
+                .handles
+                .get(name)
+                .copied()
+                .ok_or_else(|| Error::Invalid("image binding missing".into()))?;
+            let image = output
+                .current_owned_object(handle)?
+                .ok_or_else(|| Error::Invalid("image missing".into()))?;
+            let dictionary = image
+                .as_dictionary()
+                .ok_or_else(|| Error::Invalid("image dictionary missing".into()))?;
+            assert_eq!(source_filter(&output, dictionary)?.as_deref(), expected);
+            if expected.is_none() {
+                assert_eq!(output.decoded_stream_data(handle)?, pixels);
+            }
+        }
         Ok(())
     }
 

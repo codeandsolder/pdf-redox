@@ -1,6 +1,6 @@
 use crate::{
     EditDocument, ObjectHandle, OwnedDictionary, OwnedObject, Result, StreamData,
-    source::{CurrentValue, PageBoxCoordinates, into_owned_dictionary},
+    source::{ContentDecodeMode, CurrentValue, PageBoxCoordinates, into_owned_dictionary},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,13 +13,50 @@ pub struct PageRewriteResult<S> {
     pub rewritten_pages: BTreeSet<ObjectHandle>,
 }
 
+/// A decoded stream occurrence, retaining its original binding.
+pub enum DecodedContentChunk<'a> {
+    Indirect(ObjectHandle, Arc<Vec<u8>>),
+    Direct(CurrentValue<'a>, Arc<Vec<u8>>),
+}
+
+impl DecodedContentChunk<'_> {
+    pub const fn bytes(&self) -> &Arc<Vec<u8>> {
+        match self {
+            Self::Indirect(_, bytes) | Self::Direct(_, bytes) => bytes,
+        }
+    }
+
+    fn into_bytes(self) -> Arc<Vec<u8>> {
+        match self {
+            Self::Indirect(_, bytes) | Self::Direct(_, bytes) => bytes,
+        }
+    }
+
+    pub fn into_owned_stream(self, document: &EditDocument) -> Result<Option<OwnedObject>> {
+        match self {
+            Self::Indirect(handle, _) => document.current_owned_object(handle),
+            Self::Direct(value, _) => Ok(Some(value.into_cow().into_owned())),
+        }
+    }
+}
+
 /// Decode PDF content streams and arrays in order, resolving indirect values.
 /// An explicit work stack prevents deep arrays from overflowing the call stack;
 /// active references detect cycles without rejecting repeated sibling streams.
-pub fn decoded_content_value(
-    document: &EditDocument,
-    value: CurrentValue<'_>,
-) -> Result<Arc<Vec<u8>>> {
+pub fn visit_decoded_content_chunks<'a>(
+    document: &'a EditDocument,
+    value: CurrentValue<'a>,
+    visit: impl FnMut(DecodedContentChunk<'a>) -> Result<()>,
+) -> Result<()> {
+    visit_decoded_content_chunks_with_mode(document, value, ContentDecodeMode::Recovering, visit)
+}
+
+fn visit_decoded_content_chunks_with_mode<'a>(
+    document: &'a EditDocument,
+    value: CurrentValue<'a>,
+    mode: ContentDecodeMode,
+    mut visit: impl FnMut(DecodedContentChunk<'a>) -> Result<()>,
+) -> Result<()> {
     enum Task<'a> {
         Visit(CurrentValue<'a>),
         Array(crate::source::CurrentArrayIter<'a>),
@@ -30,7 +67,6 @@ pub fn decoded_content_value(
     let mut pending = smallvec::SmallVec::<[Task<'_>; 4]>::new();
     pending.push(Task::Visit(value));
     let mut active_references = BTreeSet::new();
-    let mut out: Option<Arc<Vec<u8>>> = None;
     while let Some(task) = pending.pop() {
         let value = match task {
             Task::Visit(value) => value,
@@ -52,9 +88,9 @@ pub fn decoded_content_value(
                     "cyclic indirect reference in page contents".to_owned(),
                 ));
             }
-            match document.content_read(handle)? {
+            match document.content_read_with_mode(handle, mode)? {
                 Some(crate::source::ContentRead::Bytes(decoded)) => {
-                    append_decoded_content(&mut out, decoded);
+                    visit(DecodedContentChunk::Indirect(handle, decoded))?;
                 }
                 Some(crate::source::ContentRead::Other(resolved)) => {
                     active_references.insert(handle);
@@ -66,14 +102,35 @@ pub fn decoded_content_value(
         } else if let Some(items) = value.array_items() {
             pending.push(Task::Array(items));
         } else if value.is_stream() {
-            let decoded = document.content_snapshot(&value)?;
-            append_decoded_content(&mut out, decoded);
+            let decoded = document.content_snapshot_with_mode(&value, mode)?;
+            visit(DecodedContentChunk::Direct(value, decoded))?;
         }
     }
-    Ok(out.unwrap_or_default())
+    Ok(())
 }
 
-fn append_decoded_content(out: &mut Option<Arc<Vec<u8>>>, decoded: Arc<Vec<u8>>) {
+/// Read the logical concatenation of all page content occurrences.
+pub fn decoded_content_value(
+    document: &EditDocument,
+    value: CurrentValue<'_>,
+) -> Result<Arc<Vec<u8>>> {
+    decoded_content_value_with_mode(document, value, ContentDecodeMode::Recovering)
+}
+
+pub fn decoded_content_value_with_mode(
+    document: &EditDocument,
+    value: CurrentValue<'_>,
+    mode: ContentDecodeMode,
+) -> Result<Arc<Vec<u8>>> {
+    let mut output = None;
+    visit_decoded_content_chunks_with_mode(document, value, mode, |chunk| {
+        append_decoded_content(&mut output, chunk.into_bytes());
+        Ok(())
+    })?;
+    Ok(output.unwrap_or_default())
+}
+
+pub fn append_decoded_content(out: &mut Option<Arc<Vec<u8>>>, decoded: Arc<Vec<u8>>) {
     let Some(previous) = out else {
         *out = Some(decoded);
         return;
@@ -111,6 +168,22 @@ pub fn resolved_number(
         return Ok(None);
     };
     resolved_number_value(document, CurrentValue::Owned(value))
+}
+
+/// Resolve an integral COS number without rounding or saturating.
+pub fn resolved_integer(
+    document: &EditDocument,
+    value: Option<&OwnedObject>,
+) -> Result<Option<i64>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    Ok(document
+        .resolve_current_value(CurrentValue::Owned(value))?
+        .and_then(|value| match value.number() {
+            Some(crate::source::NumericValue::Integer(integer)) => Some(integer),
+            _ => None,
+        }))
 }
 
 /// Resolve an array containing exactly `N` numeric values.
@@ -424,9 +497,12 @@ pub fn install_page_resource_bindings<'a>(
         );
         resources.insert(resource_type.to_vec(), OwnedObject::Dictionary(entries));
         let object = document.edit_handle(page)?;
-        if let Some(dictionary) = object.as_dictionary_mut() {
-            dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
-        }
+        let OwnedObject::Dictionary(dictionary) = object else {
+            return Err(crate::Error::Invalid(
+                "resource target is not a page dictionary".into(),
+            ));
+        };
+        dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
     }
     Ok(())
 }
@@ -436,15 +512,12 @@ pub fn replace_page_content_with_handle(
     page: ObjectHandle,
     bytes: Vec<u8>,
 ) -> Result<ObjectHandle> {
-    let stream = ObjectHandle::New(document.add_object(OwnedObject::Stream {
-        dictionary: OwnedDictionary::new(),
-        data: StreamData::Owned(bytes.into()),
-    }));
-    let object = document.edit_handle(page)?;
-    if let Some(dictionary) = object.as_dictionary_mut() {
-        dictionary.insert(b"Contents".to_vec(), OwnedObject::Reference(stream));
-    }
-    Ok(stream)
+    document.install_page_content_stream(
+        page,
+        OwnedDictionary::new(),
+        StreamData::Owned(bytes.into()),
+        None,
+    )
 }
 
 pub fn replace_page_content(
@@ -469,15 +542,9 @@ pub fn replace_page_content_flate(
         b"Filter".to_vec(),
         OwnedObject::Name(b"FlateDecode".to_vec()),
     );
-    let stream = ObjectHandle::New(document.add_object(OwnedObject::Stream {
-        dictionary,
-        data: StreamData::Owned(encoded.into()),
-    }));
-    let object = document.edit_handle(page)?;
-    if let Some(dict) = object.as_dictionary_mut() {
-        dict.insert(b"Contents".to_vec(), OwnedObject::Reference(stream));
-    }
-    Ok(())
+    document
+        .install_page_content_stream(page, dictionary, StreamData::Owned(encoded.into()), None)
+        .map(|_| ())
 }
 
 pub fn normalize_page_contents(document: &mut EditDocument, pages: &[ObjectHandle]) -> Result<()> {
@@ -666,7 +733,7 @@ mod tests {
         };
         assert!(matches!(
             page_content(&document, page),
-            Err(crate::Error::Invalid(message)) if message.contains("stream cannot be embedded")
+            Err(crate::Error::Invalid(_))
         ));
         Ok(())
     }
@@ -703,6 +770,78 @@ mod tests {
         }
         let decoded = decoded_content_value(&document, CurrentValue::Owned(&content))?;
         assert_eq!(decoded.as_slice(), b"q Q");
+        Ok(())
+    }
+
+    #[test]
+    fn page_content_install_rejects_non_dictionary_without_allocating() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R >>",
+        )?;
+        pdf.stream(4, b"", b"q Q")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let page = ObjectHandle::Existing(ObjectId::new(3, 0));
+        let stream = ObjectHandle::Existing(ObjectId::new(4, 0));
+        let checkpoint = document.new_object_checkpoint();
+        let before = document.write_compact()?;
+        for target in [stream, ObjectHandle::Existing(ObjectId::new(99, 0))] {
+            assert!(
+                replace_page_content_with_handle(&mut document, target, b"BT ET".to_vec()).is_err()
+            );
+            assert!(
+                replace_page_content_flate(
+                    &mut document,
+                    target,
+                    b"BT ET",
+                    crate::FlateLevel::SIZE
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(document.new_object_checkpoint(), checkpoint);
+        assert!(document.overlay().is_empty());
+        assert_eq!(document.write_compact()?, before);
+        assert_eq!(page_content(&document, page)?.as_slice(), b"q Q");
+        Ok(())
+    }
+
+    #[test]
+    fn page_content_install_updates_overlay_added_page_and_resource_binding() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let mut dictionary = OwnedDictionary::new();
+        dictionary.insert(b"Type".to_vec(), OwnedObject::Name(b"Page".to_vec()));
+        let page = ObjectHandle::New(document.add_object(OwnedObject::Dictionary(dictionary)));
+        let mut resources = OwnedDictionary::new();
+        resources.insert(
+            b"ProcSet".to_vec(),
+            OwnedObject::array(vec![OwnedObject::Name(b"PDF".to_vec())]),
+        );
+        let installed = document.install_page_content_stream(
+            page,
+            OwnedDictionary::new(),
+            StreamData::Owned(b"q Q".to_vec().into()),
+            Some(resources),
+        )?;
+        assert_eq!(page_content(&document, page)?.as_slice(), b"q Q");
+        assert_eq!(document.decoded_stream_data(installed)?, b"q Q");
+        let page_value = document
+            .current_value(page)?
+            .ok_or_else(|| crate::Error::Invalid("installed page missing".into()))?;
+        assert_eq!(
+            page_value
+                .dictionary_entry(b"Contents")
+                .and_then(|value| value.reference()),
+            Some(installed)
+        );
+        assert!(page_value.dictionary_entry(b"Resources").is_some());
         Ok(())
     }
 

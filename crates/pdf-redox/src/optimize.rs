@@ -16,7 +16,7 @@ use crate::{
     },
     flate::{FlateReuseCache, compress_unfiltered_streams, optimize_flate_streams_with_cache},
     font::{
-        FontGlyphUsageHints, FontOptimizationStats, FontUsageGraph, collect_font_usage_graph,
+        FontOptimizationStats, FontUsageGraph, collect_font_usage_graph,
         dense_compact_cidfont_type2_programs, dense_compact_cidfont_type2_programs_with_graph,
         probe_profitable_font_outline_subset, strip_cidfont_type2_cmaps_after_dedup,
         strip_font_editing_tables, subset_font_outlines_after_dedup,
@@ -115,24 +115,12 @@ const fn add_font_rendering_stats(total: &mut FontOptimizationStats, delta: Font
 
 fn run_font_graph_phase(
     document: &mut EditDocument,
-    pages: &[crate::ObjectHandle],
     cfg: &Config,
     before: &PdfAnalysis,
     flate_level: crate::FlateLevel,
     timings: &mut BTreeMap<String, f64>,
     font_rendering: &mut FontOptimizationStats,
 ) -> Result<FontGraphPhaseResult> {
-    // These source inventories mirror the two extra scopes scanned by
-    // `font_glyph_usage`. Earlier stages may delete or rewrite those scopes but
-    // do not create new Type3 fonts or tiling Pattern streams, so a complete
-    // source-negative inventory remains a valid negative hint here. Old cached
-    // analyses default to version 0 and therefore take both full scans.
-    let font_glyph_usage_hints = FontGlyphUsageHints {
-        no_tiling_pattern_scopes: before.font_glyph_scope_inventory_version >= 1
-            && before.tiling_pattern_scope_count == 0,
-        no_type3_font_scopes: before.font_glyph_scope_inventory_version >= 1
-            && before.type3_font_scope_count == 0,
-    };
     // The authoritative font ownership/subtype graph is expensive and most
     // documents have no profitable consumer for it. Source preflight records
     // conservative negative-only opportunities; old/incomplete analyses fall
@@ -149,13 +137,7 @@ fn run_font_graph_phase(
     let font_sparse_union = if sparse_union_possible {
         let graph = ensure_font_usage_graph(document, &mut post_dedup_font_graph, timings)?;
         timed(timings, "font-sparse-union", || {
-            union_sparse_cid_font_programs_after_dedup(
-                document,
-                pages,
-                flate_level,
-                graph,
-                font_glyph_usage_hints,
-            )
+            union_sparse_cid_font_programs_after_dedup(document, flate_level, graph)
         })?
     } else {
         timings.insert("font-sparse-union".to_owned(), 0.0);
@@ -176,26 +158,14 @@ fn run_font_graph_phase(
         false
     } else {
         outline_probe = timed(timings, "font-outline-opportunity", || {
-            probe_profitable_font_outline_subset(
-                document,
-                pages,
-                flate_level,
-                font_glyph_usage_hints,
-            )
+            probe_profitable_font_outline_subset(document, flate_level)
         })?;
         outline_probe.is_some()
     };
     let font_outline_subset = if outline_subset_possible {
         let graph = ensure_font_usage_graph(document, &mut post_dedup_font_graph, timings)?;
         timed(timings, "font-outline-subset", || {
-            subset_font_outlines_after_dedup(
-                document,
-                pages,
-                flate_level,
-                graph,
-                outline_probe,
-                font_glyph_usage_hints,
-            )
+            subset_font_outlines_after_dedup(document, flate_level, graph, outline_probe)
         })?
     } else {
         timings.insert("font-outline-subset".to_owned(), 0.0);
@@ -238,7 +208,6 @@ fn run_font_graph_phase(
 struct FontDedupContext<'a> {
     cfg: &'a Config,
     before: &'a PdfAnalysis,
-    pages: &'a [crate::ObjectHandle],
     preservation: &'a PreservationStats,
     scrub: &'a crate::scrub::ScrubStats,
     ext_gstate_dictionary_handles: Option<&'a [crate::ObjectHandle]>,
@@ -384,9 +353,7 @@ fn run_font_dedup_phase(
     context: FontDedupContext<'_>,
     timings: &mut BTreeMap<String, f64>,
 ) -> Result<FontDedupPhaseResult> {
-    let FontDedupContext {
-        cfg, before, pages, ..
-    } = context;
+    let FontDedupContext { cfg, before, .. } = context;
     let flate_level = cfg.optimization_goal.flate_level();
     // Strip rendering-irrelevant editing/layout state before font-program
     // dedup so producer subsets can converge to the same program.
@@ -423,7 +390,6 @@ fn run_font_dedup_phase(
         cid_cmap_source_inventory_still_valid,
     } = run_font_graph_phase(
         document,
-        pages,
         cfg,
         before,
         flate_level,
@@ -1217,7 +1183,6 @@ fn optimize_pdf_with_document(
         FontDedupContext {
             cfg,
             before,
-            pages: &stable_pages,
             preservation: &preservation,
             scrub: &scrub,
             ext_gstate_dictionary_handles,

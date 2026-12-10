@@ -9,8 +9,8 @@ use crate::{
     },
     content::{
         form_content, form_resources, page_box_numbers_matching, page_content, page_resources,
-        page_user_unit, resolved_bool, resolved_dictionary, resolved_non_null, resolved_number,
-        xobject_handles,
+        page_user_unit, resolved_bool, resolved_dictionary, resolved_integer, resolved_name,
+        resolved_non_null, resolved_number, xobject_handles,
     },
     content_stream::{
         InstructionOperand, instruction_operands_into, normalize_content_stream, operand_numbers,
@@ -25,6 +25,7 @@ use crate::{
     },
     prune::prune_xobject_candidates_for_content,
     source::CurrentValue,
+    stream_codec::{InlineFilterConfiguration, decode_image_stream, packed_image_bytes},
     vector_compact::{
         ProcessingPageScanner, ProcessingVectorAnalysis, compacted_rect_fill_len,
         merge_rect_fill_pair, rect_contains_rect,
@@ -1645,22 +1646,41 @@ const fn unit_f64_to_u8(value: f64) -> u8 {
 }
 
 fn dimensions(document: &EditDocument, dictionary: &OwnedDictionary) -> Result<Option<(u32, u32)>> {
-    let Some(width) = resolved_number(document, dictionary.get(b"Width".as_slice()))? else {
-        return Ok(None);
+    let dimension = |key| -> Result<Option<u32>> {
+        Ok(resolved_integer(document, dictionary.get(key))?
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|&value| value != 0))
     };
-    let Some(height) = resolved_number(document, dictionary.get(b"Height".as_slice()))? else {
-        return Ok(None);
-    };
-    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-        return Ok(None);
+    Ok(dimension(b"Width".as_slice())?
+        .zip(dimension(b"Height".as_slice())?)
+        .filter(|&(width, height)| hayro_syntax::Limits::DEFAULT.permits_image(width, height)))
+}
+
+fn sample_depth(
+    document: &EditDocument,
+    dictionary: &OwnedDictionary,
+    default: Option<u8>,
+) -> Result<Option<u8>> {
+    let value = dictionary.get(b"BitsPerComponent".as_slice());
+    if !resolved_non_null(document, value)? {
+        return Ok(default);
     }
-    let Some(width) = rounded_positive_u32(width) else {
-        return Ok(None);
-    };
-    let Some(height) = rounded_positive_u32(height) else {
-        return Ok(None);
-    };
-    Ok(Some((width, height)))
+    Ok(resolved_integer(document, value)?
+        .and_then(|value| u8::try_from(value).ok())
+        .filter(|depth| matches!(depth, 1 | 2 | 4 | 8)))
+}
+
+fn embedded_alpha_mode(
+    document: &EditDocument,
+    dictionary: &OwnedDictionary,
+) -> Result<Option<u8>> {
+    let value = dictionary.get(b"SMaskInData".as_slice());
+    if !resolved_non_null(document, value)? {
+        return Ok(Some(0));
+    }
+    Ok(resolved_integer(document, value)?
+        .and_then(|value| u8::try_from(value).ok())
+        .filter(|mode| matches!(mode, 0..=2)))
 }
 
 fn color_components(document: &EditDocument, value: &OwnedObject) -> Result<Option<usize>> {
@@ -1693,11 +1713,9 @@ fn color_components(document: &EditDocument, value: &OwnedObject) -> Result<Opti
                     let Some(dictionary) = profile.as_dictionary() else {
                         return Ok(None);
                     };
-                    let Some(n) = resolved_number(document, dictionary.get(b"N".as_slice()))?
+                    let Some(n) = resolved_integer(document, dictionary.get(b"N".as_slice()))?
+                        .and_then(|value| u8::try_from(value).ok())
                     else {
-                        return Ok(None);
-                    };
-                    let Some(n) = rounded_u8(n) else {
                         return Ok(None);
                     };
                     Ok((1..=4).contains(&n).then_some(usize::from(n)))
@@ -1826,10 +1844,17 @@ impl DeferredTile {
 }
 
 fn unpack_mask_samples(data: &[u8], width: u32, height: u32, bpc: u8) -> Option<Vec<u8>> {
+    if !matches!(bpc, 1 | 2 | 4 | 8) {
+        return None;
+    }
     let max = (1_u16 << bpc) - 1;
+    if data.len() < packed_image_bytes(width, height, bpc, 1)? {
+        return None;
+    }
+    let pixels = packed_image_bytes(width, height, 8, 1)?;
     let row_bits = usize::try_from(width).ok()?.checked_mul(usize::from(bpc))?;
     let row_bytes = row_bits.div_ceil(8);
-    let mut out = Vec::with_capacity(usize::try_from(width.checked_mul(height)?).ok()?);
+    let mut out = Vec::with_capacity(pixels);
     for row in 0..usize::try_from(height).ok()? {
         let bytes = data.get(row.checked_mul(row_bytes)?..(row + 1).checked_mul(row_bytes)?)?;
         let mut bit = 0usize;
@@ -1849,9 +1874,13 @@ fn unpack_packed_samples(data: &[u8], width: u32, height: u32, bpc: u8) -> Optio
         return None;
     }
     let mask = (1_u16 << bpc) - 1;
+    if data.len() < packed_image_bytes(width, height, bpc, 1)? {
+        return None;
+    }
+    let pixels = packed_image_bytes(width, height, 8, 1)?;
     let row_bits = usize::try_from(width).ok()?.checked_mul(usize::from(bpc))?;
     let row_bytes = row_bits.div_ceil(8);
-    let mut out = Vec::with_capacity(usize::try_from(width.checked_mul(height)?).ok()?);
+    let mut out = Vec::with_capacity(pixels);
     for row in 0..usize::try_from(height).ok()? {
         let bytes = data.get(row.checked_mul(row_bytes)?..(row + 1).checked_mul(row_bytes)?)?;
         let mut bit = 0usize;
@@ -1875,7 +1904,9 @@ fn expand_low_bit_device_gray(
         return Ok(None);
     }
     let max_sample = f64::from((1_u16 << bpc) - 1);
-    let (decode_min, decode_max) = decode_pair(document, dictionary)?.unwrap_or((0.0, 1.0));
+    let Some((decode_min, decode_max)) = decode_pair(document, dictionary, (0.0, 1.0))? else {
+        return Ok(None);
+    };
     let mut out = Vec::with_capacity(samples.len());
     for &sample in samples {
         let value = (f64::from(sample) / max_sample).mul_add(decode_max - decode_min, decode_min);
@@ -1887,8 +1918,13 @@ fn expand_low_bit_device_gray(
 fn decode_pair(
     document: &EditDocument,
     dictionary: &OwnedDictionary,
+    default: (f64, f64),
 ) -> Result<Option<(f64, f64)>> {
-    let Some(value) = dictionary.get(b"Decode".as_slice()) else {
+    let value = dictionary.get(b"Decode".as_slice());
+    if !resolved_non_null(document, value)? {
+        return Ok(Some(default));
+    }
+    let Some(value) = value else {
         return Ok(None);
     };
     let Some(OwnedObject::Array(values)) = document.resolve_owned_value(value)? else {
@@ -1897,13 +1933,11 @@ fn decode_pair(
     if values.len() != 2 {
         return Ok(None);
     }
-    let Some(min) = resolved_number(document, values.first())? else {
-        return Ok(None);
-    };
-    let Some(max) = resolved_number(document, values.get(1))? else {
-        return Ok(None);
-    };
-    Ok(Some((min, max)))
+    let min = resolved_number(document, values.first())?;
+    let max = resolved_number(document, values.get(1))?;
+    Ok(min
+        .zip(max)
+        .filter(|(min, max)| min.is_finite() && max.is_finite()))
 }
 
 #[expect(
@@ -1918,35 +1952,51 @@ fn decode_mask_stream(
     let Some(stream) = document.resolve_owned_value(value)? else {
         return Ok(None);
     };
-    let OwnedObject::Stream { dictionary, .. } = &stream else {
+    let OwnedObject::Stream { dictionary, data } = &stream else {
         return Ok(None);
     };
+    if resolved_non_null(document, dictionary.get(b"Matte".as_slice()))?
+        || resolved_non_null(document, dictionary.get(b"SMask".as_slice()))?
+        || resolved_non_null(document, dictionary.get(b"Mask".as_slice()))?
+        || resolved_bool(document, dictionary.get(b"Interpolate".as_slice()))?.unwrap_or(false)
+        || embedded_alpha_mode(document, dictionary)? != Some(0)
+    {
+        return Ok(None);
+    }
+    if !stencil_semantics
+        && !matches!(
+            resolved_name(document, dictionary.get(b"ColorSpace".as_slice()))?.as_deref(),
+            Some(b"DeviceGray" | b"G")
+        )
+    {
+        return Ok(None);
+    }
     let Some((width, height)) = dimensions(document, dictionary)? else {
         return Ok(None);
     };
-    let Some(bpc) = resolved_number(document, dictionary.get(b"BitsPerComponent".as_slice()))?
-        .or_else(|| {
-            resolved_number(document, dictionary.get(b"BPC".as_slice()))
-                .ok()
-                .flatten()
-        })
-    else {
+    let Some(bpc) = sample_depth(document, dictionary, stencil_semantics.then_some(1))? else {
         return Ok(None);
     };
-    let Some(bpc) = rounded_u8(bpc) else {
-        return Ok(None);
-    };
-    if !matches!(bpc, 1 | 2 | 4 | 8) {
+    if stencil_semantics && bpc != 1 {
         return Ok(None);
     }
-    let Ok(decoded) = document.decoded_stream_value(&crate::source::CurrentValue::Owned(&stream))
-    else {
+    let params = hayro_syntax::object::stream::ImageDecodeParams {
+        width,
+        height,
+        bpc: Some(bpc),
+        num_components: Some(1),
+        ..Default::default()
+    };
+    let encoded = data.bytes(document.source())?;
+    let Ok(decoded) = decode_image_stream(document, dictionary, encoded.as_ref(), &params) else {
         return Ok(None);
     };
-    let Some(mut alpha) = unpack_mask_samples(&decoded, width, height, bpc) else {
+    let Some(mut alpha) = unpack_mask_samples(&decoded.data, width, height, bpc) else {
         return Ok(None);
     };
-    let (decode_min, decode_max) = decode_pair(document, dictionary)?.unwrap_or((0.0, 1.0));
+    let Some((decode_min, decode_max)) = decode_pair(document, dictionary, (0.0, 1.0))? else {
+        return Ok(None);
+    };
     if decode_min != 0.0 || decode_max != 1.0 || stencil_semantics {
         for sample in &mut alpha {
             let mut value =
@@ -1972,6 +2022,7 @@ fn color_key_alpha(
     width: u32,
     height: u32,
     components: usize,
+    bpc: u8,
 ) -> Result<Option<AlphaPlane>> {
     let Some(OwnedObject::Array(values)) = document.resolve_owned_value(mask)? else {
         return Ok(None);
@@ -1981,13 +2032,16 @@ fn color_key_alpha(
     }
     let mut ranges = Vec::with_capacity(components);
     for pair in values.as_chunks::<2>().0 {
-        let Some(min) = resolved_number(document, pair.first())? else {
+        let Some(min) = resolved_integer(document, pair.first())? else {
             return Ok(None);
         };
-        let Some(max) = resolved_number(document, pair.get(1))? else {
+        let Some(max) = resolved_integer(document, pair.get(1))? else {
             return Ok(None);
         };
-        ranges.push((min.round(), max.round()));
+        if min < 0 || max < min || max > i64::from((1_u16 << bpc) - 1) {
+            return Ok(None);
+        }
+        ranges.push((min, max));
     }
     let expected = usize::try_from(width)
         .ok()
@@ -1999,7 +2053,7 @@ fn color_key_alpha(
     let mut alpha = Vec::with_capacity(samples.len() / components);
     for pixel in samples.chunks_exact(components) {
         let transparent = pixel.iter().zip(&ranges).all(|(&sample, &(min, max))| {
-            let sample = f64::from(sample);
+            let sample = i64::from(sample);
             sample >= min && sample <= max
         });
         alpha.push(if transparent { 0 } else { 255 });
@@ -2024,7 +2078,7 @@ fn indexed_palette(
     let Some(OwnedObject::Name(kind)) = document.resolve_owned_value(first)? else {
         return Ok(None);
     };
-    if !matches!(kind.as_slice(), b"Indexed" | b"I") || values.len() < 4 {
+    if !matches!(kind.as_slice(), b"Indexed" | b"I") || values.len() != 4 {
         return Ok(None);
     }
     let Some(base) = document.resolve_owned_value(&values[1])? else {
@@ -2039,10 +2093,9 @@ fn indexed_palette(
         },
         _ => return Ok(None),
     };
-    let Some(hival) = resolved_number(document, values.get(2))? else {
-        return Ok(None);
-    };
-    let Some(hival) = rounded_u8(hival) else {
+    let Some(hival) =
+        resolved_integer(document, values.get(2))?.and_then(|value| u8::try_from(value).ok())
+    else {
         return Ok(None);
     };
     let Some(lookup) = document.resolve_owned_value(&values[3])? else {
@@ -2051,7 +2104,7 @@ fn indexed_palette(
     let bytes = match lookup {
         OwnedObject::String(bytes) => bytes,
         OwnedObject::Stream { .. } => {
-            match document.decoded_stream_value(&crate::source::CurrentValue::Owned(&lookup)) {
+            match document.verified_lossless_stream_value(&CurrentValue::Owned(&lookup)) {
                 Ok(bytes) => bytes,
                 Err(_) => return Ok(None),
             }
@@ -2070,26 +2123,29 @@ fn indexed_palette(
 fn expand_indexed_samples(
     document: &EditDocument,
     dictionary: &OwnedDictionary,
-    color_space: &OwnedObject,
+    palette: (usize, u8, Vec<u8>),
     samples: &[u8],
     bpc: u8,
 ) -> Result<Option<(Vec<u8>, usize)>> {
-    let Some((components, hival, palette)) = indexed_palette(document, color_space)? else {
+    let (components, hival, palette) = palette;
+    let max_sample = f64::from((1_u16 << bpc) - 1);
+    let Some((min, max)) = decode_pair(document, dictionary, (0.0, max_sample))? else {
         return Ok(None);
     };
-    let decode = decode_pair(document, dictionary)?;
-    let max_sample = f64::from((1_u16 << bpc) - 1);
-    let mut out = Vec::with_capacity(samples.len().saturating_mul(components));
+    let Some(bytes) = samples.len().checked_mul(components).filter(|&size| {
+        hayro_syntax::Limits::DEFAULT
+            .max_decoded_stream_size
+            .permits(size)
+    }) else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(bytes);
     for &sample in samples {
-        let index = if let Some((min, max)) = decode {
-            let mapped = (f64::from(sample) / max_sample).mul_add(max - min, min);
-            let Some(index) = rounded_u8(mapped.clamp(0.0, f64::from(hival))) else {
-                return Ok(None);
-            };
-            usize::from(index)
-        } else {
-            usize::from(sample.min(hival))
+        let mapped = (f64::from(sample) / max_sample).mul_add(max - min, min);
+        let Some(index) = rounded_u8(mapped.clamp(0.0, f64::from(hival))) else {
+            return Ok(None);
         };
+        let index = usize::from(index);
         let start = index
             .checked_mul(components)
             .ok_or_else(|| Error::Invalid("Indexed palette offset overflow".to_owned()))?;
@@ -2113,43 +2169,16 @@ fn semantic_dictionary_key(dictionary: &OwnedDictionary) -> [u8; 32] {
     )
 }
 
-fn filter_contains_name(
-    document: &EditDocument,
-    value: &OwnedObject,
-    names: &[&[u8]],
-) -> Result<bool> {
-    let Some(value) = document.resolve_owned_value(value)? else {
-        return Ok(false);
-    };
-    match value {
-        OwnedObject::Name(name) => Ok(names.contains(&name.as_slice())),
-        OwnedObject::Array(values) => {
-            for value in &values {
-                if filter_contains_name(document, value, names)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        _ => Ok(false),
-    }
-}
-
 fn preserves_compact_color_encoding(
     document: &EditDocument,
     dictionary: &OwnedDictionary,
 ) -> Result<bool> {
-    let Some(filter) = dictionary
-        .get(b"Filter".as_slice())
-        .or_else(|| dictionary.get(b"F".as_slice()))
-    else {
+    let Ok(config) = InlineFilterConfiguration::from_dictionary(dictionary) else {
         return Ok(false);
     };
-    filter_contains_name(
-        document,
-        filter,
-        &[b"DCTDecode", b"DCT", b"JPXDecode", b"JPX"],
-    )
+    Ok(config
+        .pipeline(document)?
+        .is_some_and(|pipeline| pipeline.contains_compact_image_codec()))
 }
 
 fn encoded_stream_payload_len(
@@ -2311,16 +2340,9 @@ fn image_info(
     let Some((width, height)) = dimensions(document, dictionary)? else {
         return Ok(None);
     };
-    let Some(bpc) = resolved_number(document, dictionary.get(b"BitsPerComponent".as_slice()))?
-    else {
+    let Some(bpc) = sample_depth(document, dictionary, None)? else {
         return Ok(None);
     };
-    let Some(bpc) = rounded_u8(bpc) else {
-        return Ok(None);
-    };
-    if !matches!(bpc, 1 | 2 | 4 | 8) {
-        return Ok(None);
-    }
     let color_space = dictionary
         .get(b"ColorSpace".as_slice())
         .or_else(|| dictionary.get(b"CS".as_slice()));
@@ -2335,15 +2357,47 @@ fn image_info(
         resolved_color_space.as_ref(),
         Some(OwnedObject::Name(name)) if matches!(name.as_slice(), b"DeviceGray" | b"G")
     );
-    let indexed = indexed_palette(document, color_space)?.is_some();
+    let palette = if let Some(OwnedObject::Array(values)) = resolved_color_space.as_ref()
+        && matches!(
+            resolved_name(document, values.first())?.as_deref(),
+            Some(b"Indexed" | b"I")
+        ) {
+        let Some(palette) = indexed_palette(document, color_space)? else {
+            return Ok(None);
+        };
+        Some(palette)
+    } else {
+        None
+    };
+    let indexed = palette.is_some();
     if bpc != 8 && !indexed && !device_gray {
         return Ok(None);
     }
-    let Ok(raw_decoded) =
-        document.decoded_stream_value(&crate::source::CurrentValue::Owned(&object))
-    else {
+    let Ok(component_count) = u8::try_from(components) else {
         return Ok(None);
     };
+    let Some(expected) = packed_image_bytes(width, height, 8, component_count) else {
+        return Ok(None);
+    };
+    let Some(alpha_mode @ (0 | 1)) = embedded_alpha_mode(document, dictionary)? else {
+        // Premultiplied in-data alpha requires color unpremultiplication,
+        // which cannot be represented by this raw-sample transform.
+        return Ok(None);
+    };
+    let params = hayro_syntax::object::stream::ImageDecodeParams {
+        width,
+        height,
+        bpc: Some(bpc),
+        num_components: Some(component_count),
+        is_indexed: indexed,
+        ..Default::default()
+    };
+    let encoded = data.bytes(document.source())?;
+    let Ok(raw) = decode_image_stream(document, dictionary, encoded.as_ref(), &params) else {
+        return Ok(None);
+    };
+    let embedded_alpha = raw.embedded_alpha;
+    let raw_decoded = raw.data;
     let mut decoded = if (indexed || device_gray) && bpc != 8 {
         let Some(samples) = unpack_packed_samples(&raw_decoded, width, height, bpc) else {
             return Ok(None);
@@ -2352,28 +2406,18 @@ fn image_info(
     } else {
         raw_decoded
     };
-    let expected = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        .and_then(|n| n.checked_mul(components));
-    let Some(expected) = expected else {
-        return Ok(None);
-    };
     if decoded.len() < expected {
         return Ok(None);
     }
-    // Some producers append harmless bytes after the declared image sample grid.
-    // Renderers ignore those bytes because Width/Height/BPC define the raster payload.
+    // Renderers ignore bytes after the declared sample grid.
     decoded.truncate(expected);
-    if resolved_number(document, dictionary.get(b"SMaskInData".as_slice()))?
-        .is_some_and(|value| value != 0.0)
-    {
-        return Ok(None);
-    }
 
     let preserve_encoded_color = preserves_compact_color_encoding(document, dictionary)?;
     let has_soft_mask = resolved_non_null(document, dictionary.get(b"SMask".as_slice()))?;
     let has_explicit_mask = resolved_non_null(document, dictionary.get(b"Mask".as_slice()))?;
+    if alpha_mode == 1 && (has_soft_mask || has_explicit_mask) {
+        return Ok(None);
+    }
     let encoded_mask_bytes = if has_soft_mask {
         match dictionary.get(b"SMask".as_slice()) {
             Some(smask) => encoded_stream_payload_len(document, smask)?.unwrap_or(0),
@@ -2387,7 +2431,7 @@ fn image_info(
     } else {
         0
     };
-    if (has_soft_mask || has_explicit_mask) && !bake_masks {
+    if (alpha_mode == 1 || has_soft_mask || has_explicit_mask) && !bake_masks {
         return Ok(None);
     }
 
@@ -2395,7 +2439,16 @@ fn image_info(
     let mut mask_width = width;
     let mut mask_height = height;
     if bake_masks {
-        if let Some(smask) = dictionary.get(b"SMask".as_slice())
+        if alpha_mode == 1 {
+            let Some(data) = embedded_alpha else {
+                return Ok(None);
+            };
+            alpha = Some(AlphaPlane {
+                data: data.into(),
+                width,
+                height,
+            });
+        } else if let Some(smask) = dictionary.get(b"SMask".as_slice())
             && resolved_non_null(document, Some(smask))?
         {
             alpha = decode_mask_stream(document, smask, false)?;
@@ -2404,7 +2457,8 @@ fn image_info(
         {
             match document.resolve_owned_value(mask)? {
                 Some(OwnedObject::Array(_)) => {
-                    alpha = color_key_alpha(document, mask, &decoded, width, height, components)?;
+                    alpha =
+                        color_key_alpha(document, mask, &decoded, width, height, components, bpc)?;
                 }
                 Some(OwnedObject::Stream { ref dictionary, .. }) => {
                     let stencil = resolved_bool(document, dictionary.get(b"ImageMask".as_slice()))?
@@ -2414,7 +2468,7 @@ fn image_info(
                 _ => return Ok(None),
             }
         }
-        if (has_soft_mask || has_explicit_mask) && alpha.is_none() {
+        if (alpha_mode == 1 || has_soft_mask || has_explicit_mask) && alpha.is_none() {
             return Ok(None);
         }
         if let Some(alpha) = &alpha {
@@ -2423,9 +2477,9 @@ fn image_info(
         }
     }
 
-    if indexed {
+    if let Some(palette) = palette {
         let Some((expanded, expanded_components)) =
-            expand_indexed_samples(document, dictionary, color_space, &decoded, bpc)?
+            expand_indexed_samples(document, dictionary, palette, &decoded, bpc)?
         else {
             return Ok(None);
         };
@@ -2455,6 +2509,7 @@ fn image_info(
         b"W".as_slice(),
         b"H".as_slice(),
         b"SMask".as_slice(),
+        b"SMaskInData".as_slice(),
         b"Mask".as_slice(),
         // Obsolete Image XObject identifier; resource bindings carry identity.
         // It has no rendering semantics and must not prevent fragments from
@@ -2569,8 +2624,7 @@ fn image_may_have_pixel_transparency(
     };
     if resolved_bool(document, dictionary.get(b"ImageMask".as_slice()))?.unwrap_or(false)
         || resolved_bool(document, dictionary.get(b"IM".as_slice()))?.unwrap_or(false)
-        || resolved_number(document, dictionary.get(b"SMaskInData".as_slice()))?
-            .is_some_and(|value| value != 0.0)
+        || embedded_alpha_mode(document, &dictionary)? != Some(0)
     {
         return Ok(true);
     }
@@ -4940,24 +4994,24 @@ fn install_target(
 ) -> Result<()> {
     match target {
         ContentTarget::Page(page) => {
-            let stream = ObjectHandle::New(document.add_object(OwnedObject::Stream {
-                dictionary: OwnedDictionary::new(),
-                data: StreamData::Owned(content),
-            }));
-            let object = document.edit_handle(page)?;
-            if let Some(dictionary) = object.as_dictionary_mut() {
-                dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
-                dictionary.insert(b"Contents".to_vec(), OwnedObject::Reference(stream));
-            }
+            document.install_page_content_stream(
+                page,
+                OwnedDictionary::new(),
+                StreamData::Owned(content),
+                Some(resources),
+            )?;
         }
         ContentTarget::Form(form) => {
-            let object = document.edit_handle(form)?;
-            if let OwnedObject::Stream { dictionary, data } = object {
-                dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
-                dictionary.remove(b"Filter".as_slice());
-                dictionary.remove(b"DecodeParms".as_slice());
-                *data = StreamData::Owned(content);
+            if !document.stream_subtype_is(form, b"Form")? {
+                return Err(Error::Invalid("raster target is not a Form stream".into()));
             }
+            let OwnedObject::Stream { dictionary, data } = document.edit_handle(form)? else {
+                return Err(Error::Invalid("raster target is not a Form stream".into()));
+            };
+            dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
+            dictionary.remove(b"Filter".as_slice());
+            dictionary.remove(b"DecodeParms".as_slice());
+            *data = StreamData::Owned(content);
         }
     }
     Ok(())
@@ -7197,6 +7251,148 @@ mod tests {
         assert_eq!(cache.misses, 2);
         assert_eq!(cache.hits, 1);
         assert_eq!(cache.entries.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn raster_requires_complete_codec_and_declared_sample_evidence() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 9 0 R >>")?;
+        pdf.object(9, b"<< /Type /Pages /Kids [] /Count 0 >>")?;
+        let samples = [1, 64, 128, 255];
+        let encoded = crate::stream_codec::encode_flate(&samples, crate::FlateLevel::SIZE)?;
+        let base = b"/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode";
+        pdf.stream(2, base, &encoded)?;
+        pdf.stream(3, base, &encoded[..encoded.len() - 4])?;
+        pdf.stream(4, b"/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 0 /Columns 8 /Rows 1 >>", &[0x35, 0x14])?;
+        pdf.stream(5, b"/Type /XObject /Subtype /Image /Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 0 /Columns 8 /Rows 1 >>", &[0x35, 0x14])?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let handle = |number| ObjectHandle::Existing(ObjectId::new(number, 0));
+        let valid = image_info(&document, handle(2), true)?
+            .ok_or_else(|| Error::Invalid("valid Flate image rejected".into()))?;
+        assert_eq!(valid.data.as_ref(), samples);
+        assert!(image_info(&document, handle(3), true)?.is_none());
+        let fax = image_info(&document, handle(4), true)?
+            .ok_or_else(|| Error::Invalid("valid fax image rejected".into()))?;
+        assert_eq!(fax.data.as_ref(), &[0; 8]);
+        assert!(image_info(&document, handle(5), true)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_raster_requires_a_complete_palette_and_valid_decode() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 9 0 R >>")?;
+        pdf.object(9, b"<< /Type /Pages /Kids [] /Count 0 >>")?;
+        let base = "/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 1";
+        for (number, color) in [
+            (2, "/ColorSpace [/Indexed /DeviceRGB 1 <010203040506>]"),
+            (3, "/ColorSpace [/Indexed /DeviceRGB 1 <010203>]"),
+            (
+                4,
+                "/ColorSpace [/Indexed /DeviceRGB 1 <010203040506>] /Decode [0]",
+            ),
+            (
+                5,
+                "/ColorSpace [/Indexed /DeviceRGB 1 <010203040506>] /Decode [1 0]",
+            ),
+        ] {
+            pdf.stream(number, format!("{base} {color}").as_bytes(), &[0b0100_0000])?;
+        }
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let handle = |number| ObjectHandle::Existing(ObjectId::new(number, 0));
+        let valid = image_info(&document, handle(2), true)?
+            .ok_or_else(|| Error::Invalid("valid indexed image rejected".into()))?;
+        assert_eq!(valid.data.as_ref(), &[1, 2, 3, 4, 5, 6]);
+        assert!(image_info(&document, handle(3), true)?.is_none());
+        assert!(image_info(&document, handle(4), true)?.is_none());
+        let reversed = image_info(&document, handle(5), true)?
+            .ok_or_else(|| Error::Invalid("valid reversed palette rejected".into()))?;
+        assert_eq!(reversed.data.as_ref(), &[4, 5, 6, 1, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn jpx_embedded_alpha_respects_pdf_alpha_mode() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+
+        // Lossless 2x2 RGBA: red, green, blue, white; opacity 0/64/128/255.
+        let encoded = include_bytes!("../tests/fixtures/rgba-test.jp2");
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 9 0 R >>")?;
+        pdf.object(9, b"<< /Type /Pages /Kids [] /Count 0 >>")?;
+        let base = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode";
+        for mode in 0..=2 {
+            pdf.stream(
+                2 + mode,
+                format!("{base} /SMaskInData {mode}").as_bytes(),
+                encoded,
+            )?;
+        }
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let handle = |number| ObjectHandle::Existing(ObjectId::new(number, 0));
+        let opaque = image_info(&document, handle(2), true)?
+            .ok_or_else(|| Error::Invalid("valid opaque JPX rejected".into()))?;
+        assert_eq!(
+            opaque.data.as_ref(),
+            &[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+        );
+        assert!(opaque.alpha.is_none());
+        assert!(image_info(&document, handle(3), false)?.is_none());
+        let transparent = image_info(&document, handle(3), true)?
+            .ok_or_else(|| Error::Invalid("valid JPX alpha rejected".into()))?;
+        assert_eq!(transparent.data, opaque.data);
+        assert_eq!(
+            transparent
+                .alpha
+                .ok_or_else(|| Error::Invalid("JPX alpha lost".into()))?
+                .data
+                .as_ref(),
+            &[0, 64, 128, 255]
+        );
+        assert!(
+            !transparent
+                .dictionary_template
+                .contains_key(b"SMaskInData".as_slice())
+        );
+        assert!(image_info(&document, handle(4), true)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn raster_does_not_bake_unrepresented_mask_semantics() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 9 0 R >>")?;
+        pdf.object(9, b"<< /Type /Pages /Kids [] /Count 0 >>")?;
+        let base = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
+        for (image, mask, extra) in [
+            (2, 3, ""),
+            (4, 5, "/Matte [0.5]"),
+            (6, 7, "/Interpolate true"),
+        ] {
+            pdf.stream(
+                image,
+                format!("{base} /SMask {mask} 0 R").as_bytes(),
+                &[127],
+            )?;
+            pdf.stream(mask, format!("{base} {extra}").as_bytes(), &[64])?;
+        }
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let handle = |number| ObjectHandle::Existing(ObjectId::new(number, 0));
+        let valid = image_info(&document, handle(2), true)?
+            .ok_or_else(|| Error::Invalid("valid soft mask rejected".into()))?;
+        let alpha = valid
+            .alpha
+            .ok_or_else(|| Error::Invalid("soft mask lost".into()))?;
+        assert_eq!(alpha.data.as_ref(), &[64]);
+        assert!(image_info(&document, handle(4), true)?.is_none());
+        assert!(image_info(&document, handle(6), true)?.is_none());
         Ok(())
     }
 

@@ -393,6 +393,18 @@ pub trait DirectObjectVisitor {
         Ok(DirectWalkControl::Descend)
     }
 
+    /// Stream dictionaries participate in the ordinary dictionary walk,
+    /// but visitors that need stream-specific semantics can distinguish them.
+    fn visit_stream_dictionary(
+        &mut self,
+        document: &EditDocument,
+        root: CowObjectHandle,
+        path: &[DirectPathStep],
+        dictionary: DirectDictionaryView<'_, '_>,
+    ) -> Result<DirectWalkControl> {
+        self.visit_dictionary(document, root, path, dictionary)
+    }
+
     fn visit_array(
         &mut self,
         _document: &EditDocument,
@@ -449,15 +461,20 @@ fn visit_current_object<'a>(
                 DirectDictionaryView::Source(dictionary),
             )?,
         CurrentValue::Source(HayroMaybeRef::NotRef(HayroObject::Stream(stream)), _) => visitor
-            .visit_dictionary(
+            .visit_stream_dictionary(
                 document,
                 root,
                 path,
                 DirectDictionaryView::Source(stream.dict()),
             )?,
-        CurrentValue::Owned(
-            OwnedObject::Dictionary(dictionary) | OwnedObject::Stream { dictionary, .. },
-        ) => visitor.visit_dictionary(
+        CurrentValue::Owned(OwnedObject::Stream { dictionary, .. }) => visitor
+            .visit_stream_dictionary(
+                document,
+                root,
+                path,
+                DirectDictionaryView::Owned(dictionary),
+            )?,
+        CurrentValue::Owned(OwnedObject::Dictionary(dictionary)) => visitor.visit_dictionary(
             document,
             root,
             path,
