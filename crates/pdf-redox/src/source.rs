@@ -7,7 +7,7 @@ use hayro_syntax::{
 use smallvec::SmallVec;
 use std::{
     borrow::Cow,
-    cell::{Cell, RefCell},
+    cell::{Cell, Ref, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
     sync::Arc,
 };
@@ -1026,6 +1026,20 @@ fn current_descendants(
 const MAX_DECODED_CONTENT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DECODED_CONTENT_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
+/// Recovery is appropriate for display, but recovered bytes must not
+/// become evidence that a glyph-use scan saw the entire original stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ContentDecodeMode {
+    Recovering,
+    VerifiedLosslessFilters,
+}
+
+impl ContentDecodeMode {
+    const fn satisfies(self, requested: Self) -> bool {
+        matches!(self, Self::VerifiedLosslessFilters) || matches!(requested, Self::Recovering)
+    }
+}
+
 #[derive(Default)]
 struct DecodedContentCache {
     bytes: usize,
@@ -1038,6 +1052,7 @@ struct DecodedContentCache {
 
 struct CachedContentStream {
     bytes: Arc<Vec<u8>>,
+    mode: ContentDecodeMode,
     last_access: u64,
 }
 
@@ -1061,8 +1076,12 @@ impl DecodedContentCache {
         self.access_clock
     }
 
-    fn get(&mut self, id: ObjectId) -> Option<Arc<Vec<u8>>> {
-        if !self.streams.contains_key(&id) {
+    fn get(&mut self, id: ObjectId, mode: ContentDecodeMode) -> Option<Arc<Vec<u8>>> {
+        if !self
+            .streams
+            .get(&id)
+            .is_some_and(|stream| stream.mode.satisfies(mode))
+        {
             return None;
         }
         let age = self.next_access();
@@ -1080,7 +1099,13 @@ impl DecodedContentCache {
         }
     }
 
-    fn insert(&mut self, id: ObjectId, decoded: Arc<Vec<u8>>, capacity: usize) {
+    fn insert(
+        &mut self,
+        id: ObjectId,
+        decoded: Arc<Vec<u8>>,
+        mode: ContentDecodeMode,
+        capacity: usize,
+    ) {
         // Account for retained allocations, not merely their logical lengths.
         // Replacement invalidates the old entry even if the new one won't fit.
         self.evict(id);
@@ -1099,6 +1124,7 @@ impl DecodedContentCache {
             id,
             CachedContentStream {
                 bytes: decoded,
+                mode,
                 last_access: age,
             },
         );
@@ -1114,7 +1140,6 @@ pub enum ContentRead<'a> {
 }
 
 struct ReachableOutputCache {
-    generation: u64,
     traversal: Vec<ObjectHandle>,
     sorted: Vec<ObjectHandle>,
     streams: Option<Vec<ObjectHandle>>,
@@ -1137,7 +1162,6 @@ pub struct EditDocument {
     trailer: OwnedDictionary,
     overlay: ObjectOverlay,
     decoded_content_stream_cache: RefCell<DecodedContentCache>,
-    mutation_generation: Cell<u64>,
     reachable_output_cache: RefCell<Option<ReachableOutputCache>>,
     pending_reference_baselines: RefCell<HashMap<ObjectHandle, Vec<ObjectHandle>>>,
     reachability_cache_stats: Cell<ReachabilityCacheStats>,
@@ -1157,7 +1181,6 @@ impl EditDocument {
             trailer,
             overlay: ObjectOverlay::default(),
             decoded_content_stream_cache: RefCell::new(DecodedContentCache::default()),
-            mutation_generation: Cell::new(0),
             reachable_output_cache: RefCell::new(None),
             pending_reference_baselines: RefCell::new(HashMap::new()),
             reachability_cache_stats: Cell::new(ReachabilityCacheStats::default()),
@@ -1183,9 +1206,7 @@ impl EditDocument {
 
     fn mark_graph_maybe_mutated(&self) {
         self.pending_reference_baselines.borrow_mut().clear();
-        self.invalidate_reachable_metadata_cache();
-        self.mutation_generation
-            .set(self.mutation_generation.get().wrapping_add(1));
+        *self.reachable_output_cache.borrow_mut() = None;
     }
 
     fn mark_object_maybe_mutated(&self, handle: ObjectHandle) -> Result<()> {
@@ -1198,14 +1219,11 @@ impl EditDocument {
             return Ok(());
         }
 
-        let generation = self.mutation_generation.get();
         let reachable = self
             .reachable_output_cache
             .borrow()
             .as_ref()
-            .is_some_and(|cache| {
-                cache.generation == generation && cache.sorted.binary_search(&handle).is_ok()
-            });
+            .is_some_and(|cache| cache.sorted.binary_search(&handle).is_ok());
         if !reachable {
             return Ok(());
         }
@@ -1233,13 +1251,18 @@ impl EditDocument {
                     graph_changed = true;
                     break;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // Consuming the pending baselines must never leave the old
+                    // reachability proof reusable after an unsuccessful check.
+                    self.mark_graph_maybe_mutated();
+                    self.reachability_cache_stats.set(stats);
+                    return Err(error);
+                }
             }
         }
 
         if graph_changed {
-            self.mutation_generation
-                .set(self.mutation_generation.get().wrapping_add(1));
+            self.mark_graph_maybe_mutated();
         } else {
             stats.edge_stable_reuses = stats.edge_stable_reuses.saturating_add(1);
         }
@@ -1284,26 +1307,73 @@ impl EditDocument {
 
     /// Snapshot the tail of the unnumbered-object arena before speculative allocation.
     ///
-    /// The checkpoint is only for transactions that have not linked any subsequently
-    /// allocated handles into the reachable object graph. Handles allocated after the
-    /// checkpoint must be discarded together with a rollback because their indices may
-    /// be reused by later allocations.
+    /// Before rollback, remove all references to the speculative tail from retained
+    /// objects and discard outstanding tail handles, because their indices may be
+    /// reused by later allocations.
     pub(crate) const fn new_object_checkpoint(&self) -> NewObjectCheckpoint {
         NewObjectCheckpoint(self.overlay.added.len())
     }
 
-    /// Discard speculative tail allocations made after `new_object_checkpoint`.
+    /// Discard speculative tail allocations made after the checkpoint.
+    ///
+    /// The retained overlay, including unreachable objects and trailer values,
+    /// must not reference any discarded handle. Otherwise a later allocation
+    /// could silently reuse that index with a different object.
     ///
     /// # Errors
     ///
-    /// Returns an error when the checkpoint does not belong to the current overlay tail.
+    /// Returns an error when the checkpoint is outside the current overlay
+    /// or any retained value still refers to the discarded tail.
     pub(crate) fn rollback_new_objects(&mut self, checkpoint: NewObjectCheckpoint) -> Result<()> {
-        if checkpoint.0 > self.overlay.added.len() {
+        let tail = checkpoint.0;
+        if tail > self.overlay.added.len() {
             return Err(Error::Invalid(
                 "new-object rollback checkpoint exceeds current overlay length".to_owned(),
             ));
         }
-        self.overlay.added.truncate(checkpoint.0);
+        if tail == self.overlay.added.len() {
+            return Ok(());
+        }
+        let references_tail = |value: &OwnedObject| {
+            CurrentValue::Owned(value)
+                .editable_indirect_references()
+                .any(|handle| matches!(handle, ObjectHandle::New(id) if id.index() >= tail))
+        };
+        // Immutable source objects cannot contain overlay handles. Inspect only
+        // edited/added values that will survive the rollback.
+        let retained = self
+            .overlay
+            .existing
+            .values()
+            .filter_map(|change| match change {
+                ExistingObjectChange::Replace(object) => Some(object),
+                ExistingObjectChange::Delete => None,
+            });
+        if retained
+            .chain(&self.overlay.added[..tail])
+            .chain(self.trailer.values())
+            .any(references_tail)
+        {
+            return Err(Error::Invalid(
+                "retained object references speculative allocation".to_owned(),
+            ));
+        }
+        let cached_tail = self
+            .reachable_output_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|cache| {
+                cache
+                    .sorted
+                    .iter()
+                    .any(|handle| matches!(handle, ObjectHandle::New(id) if id.index() >= tail))
+            });
+        if cached_tail {
+            // A prior read may have observed the allocations before their
+            // incoming edges were removed. Do not retain that stale proof.
+            self.mark_graph_maybe_mutated();
+        }
+        self.overlay.added.truncate(tail);
         Ok(())
     }
 
@@ -1348,11 +1418,60 @@ impl EditDocument {
         }
     }
 
+    /// Install a new content stream and optionally replacement resources into
+    /// a page dictionary. Validate the target before allocating the stream;
+    /// after the page is materialized, no fallible operation may intervene
+    /// between publishing the reference and committing the allocation.
+    pub(crate) fn install_page_content_stream(
+        &mut self,
+        page: ObjectHandle,
+        stream_dictionary: OwnedDictionary,
+        data: StreamData,
+        resources: Option<OwnedDictionary>,
+    ) -> Result<ObjectHandle> {
+        if !self
+            .current_value(page)?
+            .is_some_and(|value| value.is_dictionary())
+        {
+            return Err(Error::Invalid(
+                "content target is not a page dictionary".into(),
+            ));
+        }
+        let stream = ObjectHandle::New(NewObjectId(self.overlay.added.len()));
+        let OwnedObject::Dictionary(dictionary) = self.edit_handle(page)? else {
+            return Err(Error::Invalid(
+                "content target did not materialize as a dictionary".into(),
+            ));
+        };
+        if let Some(resources) = resources {
+            dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
+        }
+        dictionary.insert(b"Contents".to_vec(), OwnedObject::Reference(stream));
+        self.overlay.added.push(OwnedObject::Stream {
+            dictionary: stream_dictionary,
+            data,
+        });
+        Ok(stream)
+    }
+
     /// Decode a source or overlay stream through the current filter graph.
     /// Read only the filter configuration and encoded payload.
     pub(crate) fn decoded_stream_value(&self, stream: &CurrentValue<'_>) -> Result<Vec<u8>> {
         let configuration = InlineFilterConfiguration::from_stream(stream)?;
         configuration.decode(self, stream.stream_bytes(self.source())?)
+    }
+
+    /// Decode a stream used as lossless rewrite evidence, checking complete lossless byte
+    /// filter members and predictor rows rather than accepting recovered output.
+    pub(crate) fn verified_lossless_stream_value(
+        &self,
+        stream: &CurrentValue<'_>,
+    ) -> Result<Vec<u8>> {
+        Ok(InlineFilterConfiguration::from_stream(stream)?
+            .pipeline(self)?
+            .ok_or_else(|| Error::Invalid("invalid or unsupported stream filter pipeline".into()))?
+            .decode_with_complete_lossless_filters(self, stream.stream_bytes(self.source())?)?
+            .into_owned())
     }
 
     /// Decode a current indirect stream through the standalone filter-codec bridge.
@@ -1372,8 +1491,17 @@ impl EditDocument {
     /// # Errors
     /// Returns errors for invalid or unsupported filter configurations and payloads.
     pub fn content_snapshot(&self, stream: &CurrentValue<'_>) -> Result<Arc<Vec<u8>>> {
+        self.content_snapshot_with_mode(stream, ContentDecodeMode::Recovering)
+    }
+
+    pub(crate) fn content_snapshot_with_mode(
+        &self,
+        stream: &CurrentValue<'_>,
+        mode: ContentDecodeMode,
+    ) -> Result<Arc<Vec<u8>>> {
         let configuration = InlineFilterConfiguration::from_stream(stream)?;
-        if configuration.is_unfiltered()
+        let unfiltered = configuration.is_unfiltered();
+        if unfiltered
             && let CurrentValue::Owned(OwnedObject::Stream {
                 data: StreamData::Owned(bytes),
                 ..
@@ -1389,13 +1517,34 @@ impl EditDocument {
             }
             _ => None,
         };
-        let decoded = Arc::new(configuration.decode(self, stream.stream_bytes(self.source())?)?);
+        if let Some(id) = cache_id
+            && let Some(decoded) = self.decoded_content_stream_cache.borrow_mut().get(id, mode)
+        {
+            return Ok(decoded);
+        }
+        let encoded = stream.stream_bytes(self.source())?;
+        let decoded = Arc::new(match mode {
+            ContentDecodeMode::Recovering => configuration.decode(self, encoded)?,
+            ContentDecodeMode::VerifiedLosslessFilters => configuration
+                .pipeline(self)?
+                .ok_or_else(|| {
+                    Error::Invalid("invalid or unsupported stream filter pipeline".into())
+                })?
+                .decode_with_complete_lossless_filters(self, encoded)?
+                .into_owned(),
+        });
         if let Some(id) = cache_id
             && decoded.capacity() <= MAX_DECODED_CONTENT_STREAM_BYTES
         {
+            let mode = if unfiltered {
+                ContentDecodeMode::VerifiedLosslessFilters
+            } else {
+                mode
+            };
             self.decoded_content_stream_cache.borrow_mut().insert(
                 id,
                 Arc::clone(&decoded),
+                mode,
                 MAX_DECODED_CONTENT_CACHE_BYTES,
             );
         }
@@ -1404,12 +1553,20 @@ impl EditDocument {
 
     /// Resolve a page/Form content reference without copying shared bytes.
     pub(crate) fn content_read(&self, handle: ObjectHandle) -> Result<Option<ContentRead<'_>>> {
+        self.content_read_with_mode(handle, ContentDecodeMode::Recovering)
+    }
+
+    pub(crate) fn content_read_with_mode(
+        &self,
+        handle: ObjectHandle,
+        mode: ContentDecodeMode,
+    ) -> Result<Option<ContentRead<'_>>> {
         let unchanged_source_id = match handle {
             ObjectHandle::Existing(id) if self.overlay.change(id).is_none() => Some(id),
             _ => None,
         };
         if let Some(id) = unchanged_source_id
-            && let Some(decoded) = self.decoded_content_stream_cache.borrow_mut().get(id)
+            && let Some(decoded) = self.decoded_content_stream_cache.borrow_mut().get(id, mode)
         {
             return Ok(Some(ContentRead::Bytes(decoded)));
         }
@@ -1419,7 +1576,9 @@ impl EditDocument {
         if !object.is_stream() {
             return Ok(Some(ContentRead::Other(object)));
         }
-        Ok(Some(ContentRead::Bytes(self.content_snapshot(&object)?)))
+        Ok(Some(ContentRead::Bytes(
+            self.content_snapshot_with_mode(&object, mode)?,
+        )))
     }
 
     /// Read decoded content as a stable snapshot, including after later edits.
@@ -1843,13 +2002,7 @@ impl EditDocument {
 
     fn ensure_reachable_output_cache(&self) -> Result<bool> {
         self.validate_pending_reference_changes()?;
-        let generation = self.mutation_generation.get();
-        if self
-            .reachable_output_cache
-            .borrow()
-            .as_ref()
-            .is_some_and(|cache| cache.generation == generation)
-        {
+        if self.reachable_output_cache.borrow().is_some() {
             return Ok(false);
         }
 
@@ -1884,7 +2037,6 @@ impl EditDocument {
         let mut sorted = traversal.clone();
         sorted.sort_unstable();
         *self.reachable_output_cache.borrow_mut() = Some(ReachableOutputCache {
-            generation,
             traversal,
             sorted,
             streams: None,
@@ -1902,24 +2054,19 @@ impl EditDocument {
         self.reachability_cache_stats.set(stats);
     }
 
-    fn reachable_output_traversal(&self) -> Result<Vec<ObjectHandle>> {
+    fn reachable_cache(&self) -> Result<Ref<'_, ReachableOutputCache>> {
         let rebuilt = self.ensure_reachable_output_cache()?;
         self.record_reachability_query(rebuilt);
-        self.reachable_output_cache
-            .borrow()
-            .as_ref()
-            .map(|cache| cache.traversal.clone())
-            .ok_or_else(|| Error::Invalid("reachable-output cache was not populated".to_owned()))
+        Ref::filter_map(self.reachable_output_cache.borrow(), Option::as_ref)
+            .map_err(|_| Error::Invalid("reachable-output cache was not populated".to_owned()))
+    }
+
+    fn reachable_output_traversal(&self) -> Result<Vec<ObjectHandle>> {
+        Ok(self.reachable_cache()?.traversal.clone())
     }
 
     pub(crate) fn reachable_output_objects(&self) -> Result<Vec<ObjectHandle>> {
-        let rebuilt = self.ensure_reachable_output_cache()?;
-        self.record_reachability_query(rebuilt);
-        self.reachable_output_cache
-            .borrow()
-            .as_ref()
-            .map(|cache| cache.sorted.clone())
-            .ok_or_else(|| Error::Invalid("reachable-output cache was not populated".to_owned()))
+        Ok(self.reachable_cache()?.sorted.clone())
     }
 
     pub(crate) fn stream_subtype_is(&self, handle: ObjectHandle, subtype: &[u8]) -> Result<bool> {
@@ -1951,16 +2098,13 @@ impl EditDocument {
     }
 
     pub(crate) fn reachable_streams(&self) -> Result<Vec<ObjectHandle>> {
-        let generation = self.mutation_generation.get();
-        if let Some(cache) = self.reachable_output_cache.borrow().as_ref()
-            && cache.generation == generation
-            && let Some(streams) = cache.streams.as_ref()
-        {
+        let cache = self.reachable_cache()?;
+        if let Some(streams) = cache.streams.as_ref() {
             return Ok(streams.clone());
         }
 
         let mut streams = Vec::new();
-        for handle in self.reachable_output_objects()? {
+        for &handle in &cache.sorted {
             let is_stream = match handle {
                 ObjectHandle::Existing(id) => match self.overlay.change(id) {
                     Some(ExistingObjectChange::Replace(OwnedObject::Stream { .. })) => true,
@@ -1979,9 +2123,8 @@ impl EditDocument {
             }
         }
 
-        if let Some(cache) = self.reachable_output_cache.borrow_mut().as_mut()
-            && cache.generation == generation
-        {
+        drop(cache);
+        if let Some(cache) = self.reachable_output_cache.borrow_mut().as_mut() {
             cache.streams = Some(streams.clone());
         }
         Ok(streams)
@@ -1991,24 +2134,20 @@ impl EditDocument {
         &self,
         subtype: &[u8],
     ) -> Result<Vec<ObjectHandle>> {
-        let generation = self.mutation_generation.get();
-        if let Some(cache) = self.reachable_output_cache.borrow().as_ref()
-            && cache.generation == generation
-            && let Some(streams) = cache.streams_by_subtype.get(subtype)
-        {
+        let cache = self.reachable_cache()?;
+        if let Some(streams) = cache.streams_by_subtype.get(subtype) {
             return Ok(streams.clone());
         }
 
         let mut streams = Vec::new();
-        for handle in self.reachable_output_objects()? {
+        for &handle in &cache.sorted {
             if self.stream_subtype_is(handle, subtype)? {
                 streams.push(handle);
             }
         }
 
-        if let Some(cache) = self.reachable_output_cache.borrow_mut().as_mut()
-            && cache.generation == generation
-        {
+        drop(cache);
+        if let Some(cache) = self.reachable_output_cache.borrow_mut().as_mut() {
             cache
                 .streams_by_subtype
                 .insert(subtype.to_vec(), streams.clone());
@@ -3089,44 +3228,74 @@ mod tests {
         let mut cache = DecodedContentCache::default();
         let capacity = 10;
 
-        cache.insert(one, b"one".to_vec().into(), capacity);
-        cache.insert(two, b"two".to_vec().into(), capacity);
-        cache.insert(three, b"four".to_vec().into(), capacity);
+        cache.insert(
+            one,
+            b"one".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        cache.insert(
+            two,
+            b"two".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        cache.insert(
+            three,
+            b"four".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
         assert_eq!(cache.bytes, capacity);
         assert_eq!(cache.oldest_first.len(), 3);
 
-        let Some(held) = cache.get(one) else {
+        let Some(held) = cache.get(one, ContentDecodeMode::Recovering) else {
             return Err(Error::Invalid("initial cache entry missing".to_owned()));
         };
-        let Some(again) = cache.get(one) else {
+        let Some(again) = cache.get(one, ContentDecodeMode::Recovering) else {
             return Err(Error::Invalid("cache hit should be shared".to_owned()));
         };
         assert!(Arc::ptr_eq(&held, &again));
         // The oldest entry is now two, not one.
-        cache.insert(four, b"xx".to_vec().into(), capacity);
-        assert!(cache.get(two).is_none());
-        assert!(cache.get(one).is_some());
-        assert!(cache.get(three).is_some());
-        assert!(cache.get(four).is_some());
+        cache.insert(
+            four,
+            b"xx".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        assert!(cache.get(two, ContentDecodeMode::Recovering).is_none());
+        assert!(cache.get(one, ContentDecodeMode::Recovering).is_some());
+        assert!(cache.get(three, ContentDecodeMode::Recovering).is_some());
+        assert!(cache.get(four, ContentDecodeMode::Recovering).is_some());
         assert_eq!(cache.bytes, 9);
         assert_eq!(cache.oldest_first.len(), 3);
 
         // Reinserting two evicts one (the least recently used after the reads).
-        cache.insert(two, b"long".to_vec().into(), capacity);
-        assert!(cache.get(one).is_none());
+        cache.insert(
+            two,
+            b"long".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        assert!(cache.get(one, ContentDecodeMode::Recovering).is_none());
         assert_eq!(held.as_ref(), b"one"); // Held snapshots outlive eviction.
         assert_eq!(cache.bytes, 10);
         assert_eq!(cache.oldest_first.len(), cache.streams.len());
 
         // A payload larger than the total capacity is not retained or allowed
         // to evict anything already useful.
-        cache.insert(one, b"larger than the capacity".to_vec().into(), capacity);
-        assert!(cache.get(one).is_none());
+        cache.insert(
+            one,
+            b"larger than the capacity".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        assert!(cache.get(one, ContentDecodeMode::Recovering).is_none());
         assert_eq!(cache.bytes, 10);
 
         // A clock rollover must not reorder the live cache entries.
         cache.access_clock = u64::MAX;
-        let Some(two_snapshot) = cache.get(two) else {
+        let Some(two_snapshot) = cache.get(two, ContentDecodeMode::Recovering) else {
             return Err(Error::Invalid(
                 "expected cached stream after clock rebase".to_owned(),
             ));
@@ -3139,8 +3308,13 @@ mod tests {
 
         // Replacing an already cached stream with an oversized payload must
         // invalidate its previous data, not preserve a stale cache hit.
-        cache.insert(four, b"payload larger than ten".to_vec().into(), capacity);
-        assert!(cache.get(four).is_none());
+        cache.insert(
+            four,
+            b"payload larger than ten".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        assert!(cache.get(four, ContentDecodeMode::Recovering).is_none());
         assert_eq!(cache.bytes, 4);
         assert_eq!(cache.oldest_first.len(), cache.streams.len());
         Ok(())
@@ -3341,6 +3515,53 @@ mod tests {
     }
 
     #[test]
+    fn recovered_content_cache_cannot_supply_verified_flate_evidence() -> Result<()> {
+        let mut pdf = crate::test_support::ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [4 0 R 5 0 R] >>",
+        )?;
+        let original = b"BT (complete) Tj ET";
+        let encoded = crate::stream_codec::encode_flate(original, crate::FlateLevel::SIZE)?;
+        pdf.stream(4, b"/Filter /FlateDecode", &encoded[..encoded.len() - 4])?;
+        pdf.stream(5, b"/Filter /FlateDecode", &encoded)?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let corrupt = ObjectHandle::Existing(ObjectId::new(4, 0));
+        let valid = ObjectHandle::Existing(ObjectId::new(5, 0));
+        let recovered = document.decoded_content_stream_data(corrupt)?;
+        assert_eq!(recovered.as_slice(), original);
+        assert!(
+            document
+                .content_read_with_mode(corrupt, ContentDecodeMode::VerifiedLosslessFilters)
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(
+            &recovered,
+            &document.decoded_content_stream_data(corrupt)?
+        ));
+        let ordinary = document.decoded_content_stream_data(valid)?;
+        let Some(ContentRead::Bytes(verified)) =
+            document.content_read_with_mode(valid, ContentDecodeMode::VerifiedLosslessFilters)?
+        else {
+            return Err(Error::Invalid("verified content not returned".into()));
+        };
+        assert_eq!(ordinary.as_slice(), verified.as_slice());
+        assert!(Arc::ptr_eq(
+            &verified,
+            &document.decoded_content_stream_data(valid)?
+        ));
+        let Some(ContentRead::Bytes(verified_again)) =
+            document.content_read_with_mode(valid, ContentDecodeMode::VerifiedLosslessFilters)?
+        else {
+            return Err(Error::Invalid("verified content not cached".into()));
+        };
+        assert!(Arc::ptr_eq(&verified, &verified_again));
+        Ok(())
+    }
+
+    #[test]
     fn content_snapshot_shares_overlay_bytes_and_survives_replacement() -> Result<()> {
         let mut document = EditDocument::from_bytes(sample_pdf())?;
         let payload = Arc::new(b"BT ET".to_vec());
@@ -3388,14 +3609,19 @@ mod tests {
         let mut payload = Vec::with_capacity(128);
         payload.push(42);
         let payload = Arc::new(payload);
-        cache.insert(id, Arc::clone(&payload), 64);
-        assert!(cache.get(id).is_none());
+        cache.insert(id, Arc::clone(&payload), ContentDecodeMode::Recovering, 64);
+        assert!(cache.get(id, ContentDecodeMode::Recovering).is_none());
         assert_eq!(cache.bytes, 0);
-        cache.insert(id, Arc::clone(&payload), payload.capacity());
+        cache.insert(
+            id,
+            Arc::clone(&payload),
+            ContentDecodeMode::Recovering,
+            payload.capacity(),
+        );
         assert_eq!(cache.bytes, payload.capacity());
         assert!(
             cache
-                .get(id)
+                .get(id, ContentDecodeMode::Recovering)
                 .is_some_and(|cached| Arc::ptr_eq(&payload, &cached))
         );
         cache.evict(id);
@@ -3450,6 +3676,121 @@ mod tests {
 
         let replacement = document.add_object(OwnedObject::Integer(7));
         assert_eq!(replacement.index(), speculative.index());
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_refuses_published_tail_until_unlinked() -> Result<()> {
+        let mut document = EditDocument::from_bytes(sample_pdf())?;
+        let page = ObjectId::new(3, 0);
+        let original = ObjectHandle::Existing(ObjectId::new(4, 0));
+        let checkpoint = document.new_object_checkpoint();
+        let added = document.add_object(OwnedObject::Stream {
+            dictionary: OwnedDictionary::new(),
+            data: StreamData::Owned(b"BT ET".to_vec().into()),
+        });
+        let handle = ObjectHandle::New(added);
+        let OwnedObject::Dictionary(dictionary) = document.edit_object(page)? else {
+            return Err(Error::Invalid("fixture page is not a dictionary".into()));
+        };
+        dictionary.insert(b"Contents".to_vec(), OwnedObject::Reference(handle));
+        assert_eq!(document.reachable_streams()?, vec![handle]);
+        assert!(document.rollback_new_objects(checkpoint).is_err());
+        assert_eq!(document.decoded_stream_data(handle)?, b"BT ET");
+        let OwnedObject::Dictionary(dictionary) = document.edit_object(page)? else {
+            return Err(Error::Invalid("fixture page is not a dictionary".into()));
+        };
+        dictionary.insert(b"Contents".to_vec(), OwnedObject::Reference(original));
+        document.rollback_new_objects(checkpoint)?;
+        let replacement = document.add_object(OwnedObject::Null);
+        assert_eq!(replacement, added);
+        assert_eq!(document.reachable_streams()?, vec![original]);
+        let reparsed = EditDocument::from_bytes(document.write_compact()?)?;
+        let pages = reparsed.page_handles()?;
+        assert_eq!(
+            crate::content::page_content(&reparsed, pages[0])?.as_slice(),
+            b"q Q"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_rejects_references_from_unreachable_objects_and_trailer() -> Result<()> {
+        let mut document = EditDocument::from_bytes(sample_pdf())?;
+        let prefix = document.add_object(OwnedObject::Null);
+        let checkpoint = document.new_object_checkpoint();
+        let tail = document.add_object(OwnedObject::Integer(42));
+        let reference = OwnedObject::Reference(ObjectHandle::New(tail));
+        *document.edit_added_object(prefix)? = OwnedObject::array(vec![reference.clone()]);
+        assert!(document.rollback_new_objects(checkpoint).is_err());
+        *document.edit_added_object(prefix)? = OwnedObject::Null;
+        document.trailer_mut().insert(b"Info".to_vec(), reference);
+        assert!(document.rollback_new_objects(checkpoint).is_err());
+        document.trailer_mut().remove(b"Info".as_slice());
+        document.rollback_new_objects(checkpoint)?;
+        assert!(document.overlay().added(tail).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_reachability_queries_never_restore_stale_stream_lists() -> Result<()> {
+        let mut document = EditDocument::from_bytes(sample_pdf())?;
+        let checkpoint = document.new_object_checkpoint();
+        let tail = document.add_object(OwnedObject::Null);
+        document.rollback_new_objects(checkpoint)?;
+        let original = ObjectHandle::Existing(ObjectId::new(4, 0));
+        assert_eq!(document.reachable_streams()?, vec![original]);
+        let page = ObjectId::new(3, 0);
+        let OwnedObject::Dictionary(dictionary) = document.edit_object(page)? else {
+            return Err(Error::Invalid("fixture page is not a dictionary".into()));
+        };
+        dictionary.insert(
+            b"Contents".to_vec(),
+            OwnedObject::Reference(ObjectHandle::New(tail)),
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                document.reachable_output_objects(),
+                Err(Error::MissingNewObject { .. })
+            ));
+            assert!(matches!(
+                document.reachable_streams(),
+                Err(Error::MissingNewObject { .. })
+            ));
+        }
+        let OwnedObject::Dictionary(dictionary) = document.edit_object(page)? else {
+            return Err(Error::Invalid("fixture page is not a dictionary".into()));
+        };
+        dictionary.insert(b"Contents".to_vec(), OwnedObject::Reference(original));
+        assert_eq!(document.reachable_streams()?, vec![original]);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_stream_subtypes_follow_indirect_name_edits() -> Result<()> {
+        let mut document = EditDocument::from_bytes(sample_pdf())?;
+        let name = document.add_object(OwnedObject::Name(b"Image".to_vec()));
+        let stream = ObjectId::new(4, 0);
+        let OwnedObject::Stream { dictionary, .. } = document.edit_object(stream)? else {
+            return Err(Error::Invalid("fixture stream is not a stream".into()));
+        };
+        dictionary.insert(
+            b"Subtype".to_vec(),
+            OwnedObject::Reference(ObjectHandle::New(name)),
+        );
+        assert_eq!(
+            document.reachable_streams_with_subtype(b"Image")?,
+            vec![ObjectHandle::Existing(stream)]
+        );
+        *document.edit_added_object(name)? = OwnedObject::Name(b"Form".to_vec());
+        assert_eq!(
+            document.reachable_streams_with_subtype(b"Image")?,
+            Vec::<ObjectHandle>::new()
+        );
+        assert_eq!(
+            document.reachable_streams_with_subtype(b"Form")?,
+            vec![ObjectHandle::Existing(stream)]
+        );
         Ok(())
     }
 

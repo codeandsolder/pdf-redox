@@ -9,6 +9,7 @@ mod compression_corpus;
 mod config;
 pub mod config_schema;
 mod content;
+mod content_scopes;
 pub(crate) mod content_stream;
 mod cos_fingerprint;
 pub mod cos_inspection;
@@ -29,6 +30,7 @@ pub(crate) mod hidden_text;
 mod icc_alternate;
 pub(crate) mod images;
 mod inline_images;
+mod inline_jpeg_scrub;
 #[cfg(feature = "interpret")]
 pub mod inspection;
 mod jpeg;
