@@ -99,7 +99,7 @@ fn canonical_device_color(name: &[u8]) -> Option<&'static [u8]> {
 }
 
 /// Normalize only the slots containing color-space definitions. Names in a
-/// Separation or DeviceN colorant list, for example, are not abbreviations.
+/// Separation or `DeviceN` colorant list, for example, are not abbreviations.
 fn normalize_color_space(mut value: &mut OwnedObject) -> bool {
     loop {
         match value {

@@ -551,9 +551,9 @@ mod tests {
         pdf.object(6, b"<< /Cycle 6 0 R >>")?;
         pdf.stream(7, b"", b"stream")?;
         pdf.stream(8, b"", b"different")?;
-        pdf.object(9, b"3 0 R")?;
+        pdf.object(9, b"null")?;
         pdf.object(10, b"[11 0 R]")?;
-        pdf.object(11, b"10 0 R")?;
+        pdf.object(11, b"null")?;
         pdf.stream(12, b"/F (external)", b"stream")?;
         let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
         let handle = |id| CowObjectHandle::Existing(ObjectId::new(id, 0));
@@ -578,6 +578,10 @@ mod tests {
         for id in [6, 99] {
             assert!(resolved_digest(&document, &dict(reference(id)))?.is_none());
         }
+        // Source indirect objects cannot contain a bare reference as their
+        // object body. Exercise alias chains in the editable COS graph.
+        *document.edit_handle(handle(9))? = reference(3);
+        *document.edit_handle(handle(11))? = reference(10);
         assert_eq!(original, resolved_digest(&document, &dict(reference(9)))?);
         assert!(resolved_digest(&document, &dict(reference(10)))?.is_none());
         assert!(resolved_digest(&document, &dict(reference(12)))?.is_none());
