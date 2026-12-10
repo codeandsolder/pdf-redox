@@ -797,25 +797,29 @@ fn record_font_file2_opportunity(
     }
 }
 
-fn filter_value_name(document: &EditDocument, value: CurrentValue<'_>) -> Result<String> {
-    let Some(value) = document.resolve_current_value(value)? else {
-        return Ok("null".to_owned());
+fn filter_atom_name(value: Option<CurrentValue<'_>>) -> String {
+    let Some(value) = value else {
+        return "null".to_owned();
     };
-    if let Some(name) = value.name() {
-        return Ok(format!("/{}", String::from_utf8_lossy(name)));
+    match value.scalar() {
+        Some(CosScalar::Name(name)) => format!("/{}", String::from_utf8_lossy(name)),
+        Some(CosScalar::Null) => "null".to_owned(),
+        // Filter arrays contain names, never recursively nested containers.
+        // Report invalid types without expanding arbitrary COS graphs.
+        _ if value.array_items().is_some() => "<invalid-array>".to_owned(),
+        _ => "<invalid-filter>".to_owned(),
     }
-    if let Some(values) = value.array_items() {
+}
+
+fn filter_value_name(document: &EditDocument, value: CurrentValue<'_>) -> Result<String> {
+    let value = document.resolve_current_value(value)?;
+    if let Some(values) = value.as_ref().and_then(CurrentValue::array_items) {
         let parts = values
-            .map(|value| filter_value_name(document, value))
+            .map(|value| document.resolve_current_value(value).map(filter_atom_name))
             .collect::<Result<Vec<_>>>()?;
         return Ok(format!("[{}]", parts.join(" ")));
     }
-    Ok(if value.is_null() {
-        "null".to_owned()
-    } else {
-        // Preserve the diagnostic spelling of malformed filter values.
-        format!("{:?}", value.into_cow())
-    })
+    Ok(filter_atom_name(value))
 }
 
 fn filter_name(document: &EditDocument, object: &CurrentValue<'_>) -> Result<String> {
@@ -1532,7 +1536,13 @@ impl ObjectAnalysisAccumulator {
         }
 
         let filter = filter_name(document, object)?;
-        *out.filter_counts.entry(filter.clone()).or_default() += 1;
+        *out.filter_counts.entry(filter).or_default() += 1;
+        let single_filter =
+            match crate::stream_codec::InlineFilterConfiguration::from_stream(object) {
+                Ok(config) => config.single_filter_name(document)?,
+                Err(_) => None,
+            };
+        let is_flate = matches!(single_filter.as_deref(), Some(b"FlateDecode" | b"Fl"));
 
         let subtype = dictionary_name(document, object, b"Subtype")?;
         let is_image = subtype.as_deref() == Some(b"Image");
@@ -1540,9 +1550,7 @@ impl ObjectAnalysisAccumulator {
         let is_font = preflight_refs.font.contains(&handle);
         let is_content_density_form =
             is_form && self.content_density_reachable_handles.contains(&handle);
-        let decoded = if is_font
-            || (self.deep && (is_form || filter == "/FlateDecode"))
-            || is_content_density_form
+        let decoded = if is_font || (self.deep && (is_form || is_flate)) || is_content_density_form
         {
             match document.decoded_stream_value(object) {
                 Ok(decoded) => Some(decoded),
@@ -1583,15 +1591,19 @@ impl ObjectAnalysisAccumulator {
             if self.deep {
                 record_payload(&mut self.image_payloads, raw.as_ref());
             }
-            if filter.contains("DCTDecode") {
-                let marker_hits = count_bytes(raw.as_ref(), &[0xff, 0xe1])
-                    + count_bytes(raw.as_ref(), &[0xff, 0xed])
-                    + count_bytes(raw.as_ref(), &[0xff, 0xfe]);
+            if matches!(single_filter.as_deref(), Some(b"DCTDecode" | b"DCT"))
+                && let Some(metadata) = crate::jpeg::jpeg_metadata(raw.as_ref())
+            {
+                let marker_hits = metadata
+                    .segments
+                    .iter()
+                    .filter(|marker| matches!(marker.code, 0xe1 | 0xed | 0xfe))
+                    .count();
                 push_risk(
                     &mut self.risks,
                     RiskKind::JpegMetadata,
                     marker_hits,
-                    "embedded JPEG carries EXIF/XMP/IPTC/comment marker candidates",
+                    "embedded JPEG carries EXIF/XMP/IPTC/comment markers",
                 );
             }
         }
@@ -1627,7 +1639,7 @@ impl ObjectAnalysisAccumulator {
             );
         }
 
-        if filter == "/FlateDecode" {
+        if is_flate {
             out.flate_stream_count += 1;
             if !is_image {
                 out.non_image_flate_stream_count += 1;
@@ -2777,6 +2789,39 @@ mod tests {
         );
         assert_eq!(analysis.object_role_counts.get("stream:other"), Some(&1));
         assert_eq!(analysis.object_role_counts.get("dict:Page"), Some(&1));
+        Ok(())
+    }
+
+    #[test]
+    fn filter_analysis_handles_cycles_aliases_and_actual_jpeg_markers() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(
+            1,
+            b"<< /Type /Catalog /Pages 2 0 R /Private [4 0 R 5 0 R 6 0 R] >>",
+        )?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>")?;
+        let flate = crate::stream_codec::encode_flate(b"fixture", crate::FlateLevel::PROCESSING)?;
+        pdf.stream(4, b"/Filter [/Fl]", &flate)?;
+        pdf.stream(5, b"/Filter 7 0 R", b"malformed filter")?;
+        pdf.object(7, b"[7 0 R]")?;
+        // The APP0 payload contains an escaped-looking marker byte pair.
+        // Only the real inter-scan COM segment should be counted.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xe0, 0, 4, 0xff, 0xe1, 0xff, 0xda, 0, 2, 0x11, 0xff, 0, 0xe1, 0xff,
+            0xfe, 0, 3, b'x', 0xff, 0xd9,
+        ];
+        pdf.stream(6, b"/Subtype /Image /Filter [/DCT]", &jpeg)?;
+        let report = analyze_pdf_preflight(&pdf.finish(1)?)?.into_report();
+        assert_eq!(report.flate_stream_count, 1);
+        assert_eq!(report.filter_counts.get("[/Fl]"), Some(&1));
+        assert_eq!(report.filter_counts.get("[<invalid-array>]"), Some(&1));
+        assert_eq!(report.filter_counts.get("[/DCT]"), Some(&1));
+        let jpeg_risk = report
+            .risks
+            .iter()
+            .find(|risk| risk.kind == RiskKind::JpegMetadata);
+        assert_eq!(jpeg_risk.map(|risk| risk.count), Some(1));
         Ok(())
     }
 
