@@ -53,7 +53,7 @@ pub(crate) mod test_support;
 mod vector_compact;
 pub(crate) mod writer;
 
-pub use analyze::{analyze_pdf, analyze_pdf_preflight};
+pub use analyze::{VerifiedAnalysis, analyze_pdf, analyze_pdf_preflight};
 pub use compression_corpus::{
     CompressionSampleCandidate, CompressionSampleKind, CompressionSampleScanStats,
     compression_baseline_sizes, visit_compression_sample_candidates,

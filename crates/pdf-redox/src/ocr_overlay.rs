@@ -71,7 +71,7 @@ pub struct OcrOverlayReport {
     pub skipped_unreviewed: usize,
     /// Lines overlapping existing searchable PDF words (including mixed lines).
     pub skipped_native_text_overlap: usize,
-    /// Overlapping OCR detections suppressed after higher-confidence selections.
+    /// Overlapping OCR detections suppressed after reviewed or higher-confidence selections.
     pub skipped_duplicate_lines: usize,
     /// Pages receiving a text overlay.
     pub pages_rewritten: usize,
@@ -101,12 +101,14 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
 
-fn signed_area(points: &[[f64; 2]; 4]) -> f64 {
-    points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .take(4)
-        .map(|(a, b)| a[0].mul_add(b[1], -b[0] * a[1]))
+fn signed_area(points: &[[f64; 2]]) -> f64 {
+    let Some((&origin, rest)) = points.split_first() else {
+        return 0.0;
+    };
+    // Triangulate relative to a vertex rather than subtracting products of
+    // absolute page coordinates, which lose small areas at large offsets.
+    rest.windows(2)
+        .map(|pair| cross(origin, pair[0], pair[1]))
         .sum::<f64>()
         / 2.0
 }
@@ -161,20 +163,6 @@ fn cross(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
     dx.mul_add(p[1] - a[1], -dy * (p[0] - a[0]))
 }
 
-fn polygon_area(points: &[[f64; 2]]) -> f64 {
-    if points.len() < 3 {
-        return 0.0;
-    }
-    points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .take(points.len())
-        .map(|(a, b)| a[0].mul_add(b[1], -a[1] * b[0]))
-        .sum::<f64>()
-        .abs()
-        / 2.0
-}
-
 fn overlap(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> f64 {
     // The AABB is ONLY a cheap rejection test. Using AABB *area* as an
     // overlap score incorrectly suppresses neighboring rotated labels:
@@ -224,7 +212,7 @@ fn overlap(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> f64 {
         }
         polygon = clipped;
     }
-    let intersection = polygon_area(&polygon);
+    let intersection = signed_area(&polygon).abs();
     let min_area = signed_area(a).min(signed_area(b));
     if min_area > 0.0 {
         (intersection / min_area).clamp(0.0, 1.0)
@@ -259,7 +247,7 @@ fn native_intersection(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> bool {
             let normal = [-dy / length, dx / length];
             let extremes = |poly: &[[f64; 2]; 4]| -> (f64, f64) {
                 poly.iter()
-                    .map(|p| p[0].mul_add(normal[0], p[1] * normal[1]))
+                    .map(|p| (p[0] - a[0][0]).mul_add(normal[0], (p[1] - a[0][1]) * normal[1]))
                     .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), value| {
                         (lo.min(value), hi.max(value))
                     })
@@ -317,7 +305,8 @@ fn validate(ocr: &OcrDocument, pages: usize, options: OcrOverlayOptions) -> Resu
 /// compression. OCR text regions can describe ungrouped outlines, images, or
 /// one-off labels. All lines are subject to the native-searchable-text overlap
 /// check; unreviewed model predictions additionally need explicit opt-in
-/// and a confidence threshold.
+/// and a confidence threshold. Reviewed corrections take precedence over
+/// automatic predictions when their regions overlap.
 ///
 /// # Errors
 ///
@@ -341,7 +330,11 @@ pub fn apply_ocr_overlay(
     let mut accepted = BTreeMap::<usize, Vec<&OcrLine>>::new();
     for page in &ocr.pages {
         let mut candidates = page.lines.iter().collect::<Vec<_>>();
-        candidates.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+        candidates.sort_by(|a, b| {
+            b.reviewed
+                .cmp(&a.reviewed)
+                .then_with(|| b.confidence.total_cmp(&a.confidence))
+        });
         let mut selected = Vec::<&OcrLine>::new();
         for line in candidates {
             report.scanned_lines += 1;
@@ -510,6 +503,85 @@ mod tests {
         assert!(!valid_box(&concave));
         let bow_tie = [[0., 0.], [10., 0.], [0., 10.], [10., 10.]];
         assert!(!valid_box(&bow_tie));
+    }
+
+    #[test]
+    fn overlap_and_admission_are_invariant_to_large_page_offsets() {
+        let first = [[0., 0.], [1., 0.], [1., 0.5], [0., 0.5]];
+        let second = [[0.5, 0.], [1.5, 0.], [1.5, 0.5], [0.5, 0.5]];
+        let distant = [[2., 0.], [3., 0.], [3., 0.5], [2., 0.5]];
+        for offset in [0., 99_000_000., -99_000_000.] {
+            let translate = |quad: [[f64; 2]; 4]| quad.map(|[x, y]| [x + offset, y + offset]);
+            let first = translate(first);
+            let second = translate(second);
+            let distant = translate(distant);
+            assert!(valid_box(&first));
+            assert!(valid_box(&second));
+            assert!((overlap(&first, &first) - 1.).abs() < 1e-9);
+            assert!((overlap(&first, &second) - 0.5).abs() < 1e-9);
+            assert!(overlap(&first, &distant).abs() < 1e-9);
+            assert!(native_intersection(&first, &second));
+            assert!(!native_intersection(&first, &distant));
+        }
+    }
+
+    #[test]
+    fn reviewed_ocr_correction_takes_precedence_over_model_confidence() -> Result<()> {
+        use crate::{content::page_content, test_support::ClassicPdfBuilder};
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>")?;
+        let ink = b"q 0 0 5 8 re f Q";
+        pdf.stream(4, b"", ink)?;
+        let input = pdf.finish(1)?;
+        let prediction = OcrLine {
+            text: "B".to_owned(),
+            confidence: 1.0,
+            quad: [[0., 0.], [35., 0.], [35., 10.], [0., 10.]],
+            reviewed: false,
+        };
+        let correction = OcrLine {
+            text: "A".to_owned(),
+            confidence: 0.2,
+            reviewed: true,
+            ..prediction
+        };
+        let ocr = OcrDocument {
+            schema_version: 3,
+            pdf_sha256: sha256_hex(&input),
+            model: "test model".to_owned(),
+            pages: vec![OcrPage {
+                page: 1,
+                lines: vec![prediction, correction],
+                native_text_regions: Vec::new(),
+            }],
+        };
+        let (output, report) = apply_ocr_overlay(
+            &input,
+            &ocr,
+            OcrOverlayOptions {
+                apply_unreviewed: true,
+                ..OcrOverlayOptions::default()
+            },
+        )?;
+        assert_eq!(report.accepted_lines, 1);
+        assert_eq!(report.skipped_duplicate_lines, 1);
+        let document = EditDocument::from_bytes(output)?;
+        let pages = document.page_handles()?;
+        let content = page_content(&document, pages[0])?;
+        assert!(
+            content
+                .windows(b"/ActualText <FEFF0041>".len())
+                .any(|w| w == b"/ActualText <FEFF0041>")
+        );
+        assert!(
+            !content
+                .windows(b"/ActualText <FEFF0042>".len())
+                .any(|w| w == b"/ActualText <FEFF0042>")
+        );
+        assert!(content.ends_with(ink));
+        Ok(())
     }
 
     #[test]

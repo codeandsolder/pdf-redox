@@ -68,6 +68,14 @@ impl<'a> DirectStreams<'a> {
 impl OutputPlan {
     fn new(document: &EditDocument) -> Result<Self> {
         let catalog_handle = ObjectHandle::Existing(document.source().catalog_id());
+        if !document
+            .current_value(catalog_handle)?
+            .is_some_and(|value| value.is_dictionary())
+        {
+            return Err(Error::Invalid(
+                "output document catalog must be a dictionary".to_owned(),
+            ));
+        }
         let reachable = document.reachable_output_objects()?;
         output_object_count(reachable.len())?;
 
@@ -269,6 +277,16 @@ fn write_scalar(
     document: &EditDocument,
     plan: &OutputPlan,
 ) -> Result<()> {
+    if let Some(reference) = value.reference() {
+        return write_reference(output, document, plan, reference);
+    }
+    write_direct_scalar(output, value)
+}
+
+/// Serialize a scalar which contains neither a container nor an unresolved
+/// reference. Both the PDF writer and detached filter serializer use this
+/// exact representation for source and overlay numbers.
+pub fn write_direct_scalar(output: &mut Vec<u8>, value: &CurrentValue<'_>) -> Result<()> {
     // Source numbers retain Hayro's original formatting/canonicalization,
     // including integers that cannot round-trip through binary64.
     if let CurrentValue::Source(MaybeRef::NotRef(Object::Number(number)), _) = value {
@@ -283,12 +301,9 @@ fn write_scalar(
         Some(CosScalar::Number(NumericValue::Real(value))) => write_pdf_real(output, value)?,
         Some(CosScalar::Name(value)) => write_pdf_name(output, value),
         Some(CosScalar::String(value)) => write_pdf_string(output, value),
-        Some(CosScalar::Reference(reference)) => {
-            write_reference(output, document, plan, reference)?;
-        }
-        None => {
+        Some(CosScalar::Reference(_)) | None => {
             return Err(Error::Invalid(
-                "non-scalar COS value has no child cursor".to_owned(),
+                "expected a direct scalar COS value".to_owned(),
             ));
         }
     }
@@ -1167,6 +1182,18 @@ mod tests {
             }
         };
         assert_eq!(stream.as_ref(), b"q Q");
+        Ok(())
+    }
+
+    #[test]
+    fn both_writers_reject_non_dictionary_catalogs() -> crate::Result<()> {
+        let mut document = EditDocument::from_bytes(sample_pdf(false))?;
+        let catalog = document.source().catalog_id();
+        document
+            .overlay_mut()
+            .replace(catalog, OwnedObject::Integer(42));
+        assert!(write_pdf(&document).is_err());
+        assert!(write_pdf_with_object_streams(&document, crate::FlateLevel::PROCESSING).is_err());
         Ok(())
     }
 

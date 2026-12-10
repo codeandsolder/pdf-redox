@@ -230,7 +230,7 @@ pub fn analyze_corpus(root: &Path, top: usize) -> Result<CorpusReport, Box<dyn s
             }
         };
         let analysis = match analyze_pdf(&input) {
-            Ok(analysis) => analysis,
+            Ok(analysis) => analysis.into_report(),
             Err(error) => {
                 failed += 1;
                 push_failure(root, path, error.to_string(), &mut failure_examples);

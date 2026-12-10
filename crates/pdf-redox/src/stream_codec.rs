@@ -1,10 +1,11 @@
 //! Stream filter decoding and encoding for the copy-on-write document layer.
 
 use crate::{
-    EditDocument, Error, OwnedDictionary, OwnedObject, Result,
-    source::{CurrentValue, NumericValue},
+    EditDocument, Error, ObjectHandle, OwnedDictionary, OwnedObject, Result,
+    source::{CurrentChildKey, CurrentChildren, CurrentValue},
 };
-use std::borrow::Cow;
+use smallvec::SmallVec;
+use std::{borrow::Cow, collections::HashSet};
 
 const EXTERNAL_STREAM_KEYS: [&[u8]; 3] = [b"F", b"FFilter", b"FDecodeParms"];
 
@@ -19,64 +20,266 @@ pub fn has_external_file_stream_entries(dictionary: &OwnedDictionary) -> bool {
         .any(|key| dictionary.contains_key(*key))
 }
 
-fn write_resolved_value(
-    document: &EditDocument,
-    value: CurrentValue<'_>,
-    output: &mut Vec<u8>,
-    depth: usize,
-) -> Result<()> {
-    if depth > 256 {
-        return Err(Error::Invalid(
-            "stream filter dictionary nesting exceeds supported depth".to_owned(),
-        ));
-    }
-    let Some(value) = document.resolve_current_value(value)? else {
-        output.extend_from_slice(b"null");
-        return Ok(());
-    };
+/// Canonical PDF filter names, including the inline-image abbreviations.
+pub fn canonical_filter_name(name: &[u8]) -> Option<&'static [u8]> {
+    Some(match name {
+        b"AHx" | b"ASCIIHexDecode" => b"ASCIIHexDecode",
+        b"A85" | b"ASCII85Decode" => b"ASCII85Decode",
+        b"LZW" | b"LZWDecode" => b"LZWDecode",
+        b"Fl" | b"FlateDecode" => b"FlateDecode",
+        b"RL" | b"RunLengthDecode" => b"RunLengthDecode",
+        b"CCF" | b"CCITTFaxDecode" => b"CCITTFaxDecode",
+        b"DCT" | b"DCTDecode" => b"DCTDecode",
+        b"JBIG2Decode" => b"JBIG2Decode",
+        b"JPXDecode" => b"JPXDecode",
+        b"Crypt" => b"Crypt",
+        _ => return None,
+    })
+}
 
-    if value.is_stream() {
-        return Err(Error::Invalid(
-            "stream cannot be embedded in stream filter parameters".to_owned(),
-        ));
-    }
-    if value.is_null() {
-        output.extend_from_slice(b"null");
-    } else if let Some(value) = value.boolean() {
-        output.extend_from_slice(if value { b"true" } else { b"false" });
-    } else if let Some(number) = value.number() {
-        match number {
-            NumericValue::Integer(value) => output.extend_from_slice(value.to_string().as_bytes()),
-            NumericValue::Real(value) => crate::writer::write_pdf_real(output, value)?,
-        }
-    } else if let Some(name) = value.name() {
-        crate::writer::write_pdf_name(output, name);
-    } else if let Some(string) = value.string() {
-        crate::writer::write_pdf_string(output, string);
-    } else if let Some(values) = value.array_items() {
-        output.push(b'[');
-        for (index, value) in values.enumerate() {
-            if index != 0 {
-                output.push(b' ');
-            }
-            write_resolved_value(document, value, output, depth + 1)?;
-        }
-        output.push(b']');
-    } else if let Some(entries) = value.dictionary_entries() {
-        output.extend_from_slice(b"<<");
-        for (name, value) in entries {
-            output.push(b' ');
-            crate::writer::write_pdf_name(output, name.as_ref());
-            output.push(b' ');
-            write_resolved_value(document, value, output, depth + 1)?;
+struct FilterStage<'a> {
+    name: &'static [u8],
+    parameters: Option<CurrentValue<'a>>,
+}
+
+impl FilterStage<'_> {
+    fn serialize(&self, document: &EditDocument) -> Result<Vec<u8>> {
+        let mut output = b"<< /Filter ".to_vec();
+        crate::writer::write_pdf_name(&mut output, self.name);
+        if let Some(value) = self.parameters.as_ref() {
+            output.extend_from_slice(b" /DecodeParms ");
+            // Borrow the resolved view without materializing the COS tree.
+            let value = match value {
+                CurrentValue::Owned(value) => CurrentValue::Owned(value),
+                CurrentValue::Source(value, id) => {
+                    use hayro_syntax::object::MaybeRef;
+                    let value = match value {
+                        MaybeRef::Ref(reference) => MaybeRef::Ref(*reference),
+                        MaybeRef::NotRef(object) => MaybeRef::NotRef(object.clone()),
+                    };
+                    CurrentValue::Source(value, *id)
+                }
+            };
+            write_resolved_value(document, value, &mut output)?;
         }
         output.extend_from_slice(b" >>");
-    } else {
-        return Err(Error::Invalid(
-            "unresolved stream filter parameter".to_owned(),
-        ));
+        Ok(output)
     }
-    Ok(())
+}
+
+/// A validated chain has one parameter slot per filter. Only byte-oriented
+/// reversible wrappers can be removed ahead of a terminal JPEG.
+pub struct FilterPipeline<'a> {
+    stages: Vec<FilterStage<'a>>,
+}
+
+impl<'a> FilterPipeline<'a> {
+    pub fn contains_dct(&self) -> bool {
+        self.stages.iter().any(|stage| stage.name == b"DCTDecode")
+    }
+
+    pub fn dct_payload(
+        mut self,
+        document: &'a EditDocument,
+        mut bytes: Cow<'a, [u8]>,
+    ) -> Result<Option<DctPayload<'a>>> {
+        let Some(terminal) = self.stages.pop() else {
+            return Ok(None);
+        };
+        if terminal.name != b"DCTDecode"
+            || self.stages.iter().any(|stage| {
+                !matches!(
+                    stage.name,
+                    b"ASCIIHexDecode"
+                        | b"ASCII85Decode"
+                        | b"FlateDecode"
+                        | b"LZWDecode"
+                        | b"RunLengthDecode"
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let wrapped = !self.stages.is_empty();
+        for stage in self.stages {
+            let dictionary = stage.serialize(document)?;
+            let Ok(decoded) =
+                hayro_syntax::object::stream::decode_standalone_stream(&dictionary, bytes.as_ref())
+            else {
+                return Ok(None);
+            };
+            bytes = Cow::Owned(decoded);
+        }
+        Ok(Some(DctPayload {
+            bytes,
+            terminal,
+            wrapped,
+        }))
+    }
+}
+
+pub struct DctPayload<'a> {
+    pub bytes: Cow<'a, [u8]>,
+    terminal: FilterStage<'a>,
+    wrapped: bool,
+}
+
+impl DctPayload<'_> {
+    pub const fn has_parameters(&self) -> bool {
+        self.terminal.parameters.is_some()
+    }
+
+    pub fn image_decoding_matches(
+        &self,
+        document: &EditDocument,
+        candidate: &[u8],
+        params: &hayro_syntax::object::stream::ImageDecodeParams,
+    ) -> Result<bool> {
+        let dictionary = self.terminal.serialize(document)?;
+        let decode = |data| {
+            hayro_syntax::object::stream::decode_standalone_image_stream(&dictionary, data, params)
+        };
+        let Ok(before) = decode(self.bytes.as_ref()) else {
+            return Ok(false);
+        };
+        Ok(decode(candidate).is_ok_and(|after| before == after))
+    }
+
+    /// Keep a lone DCT filter exactly as written. For a wrapped stream,
+    /// replace the complete pipeline by its terminal DCT stage only.
+    pub fn replacement_filters(self) -> Option<OwnedDictionary> {
+        if !self.wrapped {
+            return None;
+        }
+        let mut dictionary =
+            OwnedDictionary::from([(b"Filter".to_vec(), OwnedObject::Name(b"DCTDecode".to_vec()))]);
+        if let Some(value) = self.terminal.parameters {
+            dictionary.insert(b"DecodeParms".to_vec(), value.into_cow().into_owned());
+        }
+        Some(dictionary)
+    }
+}
+
+pub fn install_replacement_filters(
+    dictionary: &mut OwnedDictionary,
+    replacement: Option<OwnedDictionary>,
+) {
+    if let Some(replacement) = replacement {
+        dictionary.remove(b"Filter".as_slice());
+        dictionary.remove(b"DecodeParms".as_slice());
+        dictionary.extend(replacement);
+    }
+}
+
+struct FilterFrame<'a> {
+    children: CurrentChildren<'a>,
+    reference_start: usize,
+}
+
+fn release_references(
+    active: &mut HashSet<ObjectHandle>,
+    path: &mut SmallVec<[ObjectHandle; 4]>,
+    start: usize,
+) {
+    for handle in path.drain(start..) {
+        active.remove(&handle);
+    }
+}
+
+fn check_filter_expansion(output: &[u8]) -> Result<()> {
+    // Resolving a shared indirect DAG can expand exponentially even without
+    // cycles. Bound this auxiliary serialization by the same byte budget
+    // that Hayro uses for decoded streams.
+    if hayro_syntax::Limits::DEFAULT
+        .max_decoded_stream_size
+        .permits(output.len())
+    {
+        Ok(())
+    } else {
+        Err(Error::Invalid(
+            "resolved filter dictionary exceeds decoder byte limit".to_owned(),
+        ))
+    }
+}
+
+fn write_resolved_value<'a>(
+    document: &'a EditDocument,
+    value: CurrentValue<'a>,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    let mut frames = SmallVec::<[FilterFrame<'a>; 4]>::new();
+    let mut active = HashSet::new();
+    let mut path = SmallVec::<[ObjectHandle; 4]>::new();
+    let mut next = Some(value);
+
+    loop {
+        if let Some(mut value) = next.take() {
+            let start = path.len();
+            let missing = loop {
+                let Some(handle) = value.reference() else {
+                    break false;
+                };
+                if !active.insert(handle) {
+                    return Err(Error::Invalid("cyclic stream filter parameters".to_owned()));
+                }
+                path.push(handle);
+                let Some(resolved) = document.current_value(handle)? else {
+                    break true;
+                };
+                value = resolved;
+            };
+
+            if missing {
+                // Missing source objects have the ordinary COS null semantics.
+                output.extend_from_slice(b"null");
+                release_references(&mut active, &mut path, start);
+            } else if value.is_stream() {
+                return Err(Error::Invalid(
+                    "stream cannot be embedded in stream filter parameters".to_owned(),
+                ));
+            } else if let Some(children) = value.children(false) {
+                match &children {
+                    CurrentChildren::Array(_) => output.push(b'['),
+                    CurrentChildren::Dictionary(_) => output.extend_from_slice(b"<<"),
+                }
+                frames.push(FilterFrame {
+                    children,
+                    reference_start: start,
+                });
+            } else {
+                crate::writer::write_direct_scalar(output, &value)?;
+                release_references(&mut active, &mut path, start);
+            }
+            check_filter_expansion(output)?;
+        }
+
+        let Some(frame) = frames.last_mut() else {
+            return Ok(());
+        };
+        if let Some((key, child)) = frame.children.next() {
+            match key {
+                CurrentChildKey::Array(index) => {
+                    if index != 0 {
+                        output.push(b' ');
+                    }
+                }
+                CurrentChildKey::Dictionary(name) => {
+                    output.push(b' ');
+                    crate::writer::write_pdf_name(output, name.as_ref());
+                    output.push(b' ');
+                }
+            }
+            next = Some(child);
+        } else {
+            match &frame.children {
+                CurrentChildren::Array(_) => output.push(b']'),
+                CurrentChildren::Dictionary(_) => output.extend_from_slice(b" >>"),
+            }
+            release_references(&mut active, &mut path, frame.reference_start);
+            frames.pop();
+        }
+        check_filter_expansion(output)?;
+    }
 }
 
 /// The only COS entries needed to decode an inline payload. Read them once
@@ -110,12 +313,120 @@ impl<'a> InlineFilterConfiguration<'a> {
         Self::from_lookup(|key| stream.dictionary_entry(key))
     }
 
-    fn from_dictionary(dictionary: &'a OwnedDictionary) -> Result<Self> {
+    pub(crate) fn from_dictionary(dictionary: &'a OwnedDictionary) -> Result<Self> {
         Self::from_lookup(|key| dictionary.get(key).map(CurrentValue::Owned))
     }
 
     pub const fn is_unfiltered(&self) -> bool {
         self.filter.is_none()
+    }
+
+    /// Resolve a scalar filter name or the sole entry of a filter array.
+    /// Keep a multi-stage pipeline distinct from a single codec.
+    pub(crate) fn single_filter_name(self, document: &EditDocument) -> Result<Option<Vec<u8>>> {
+        let Some(filter) = self.filter else {
+            return Ok(None);
+        };
+        let Some(mut filter) = document.resolve_current_value(filter)? else {
+            return Ok(None);
+        };
+        if let Some(mut filters) = filter.array_items() {
+            let Some(first) = filters.next() else {
+                return Ok(None);
+            };
+            if filters.next().is_some() {
+                return Ok(None);
+            }
+            let Some(resolved) = document.resolve_current_value(first)? else {
+                return Ok(None);
+            };
+            filter = resolved;
+        }
+        Ok(filter.name().map(<[u8]>::to_vec))
+    }
+
+    pub fn pipeline(self, document: &'a EditDocument) -> Result<Option<FilterPipeline<'a>>> {
+        let Some(filter) = self.filter else {
+            return Ok(Some(FilterPipeline { stages: Vec::new() }));
+        };
+        let Some(filter) = document.resolve_current_value(filter)? else {
+            return Ok(None);
+        };
+        let is_array = filter.array_items().is_some();
+        let mut names = Vec::new();
+        if let Some(values) = filter.array_items() {
+            for value in values {
+                let Some(value) = document.resolve_current_value(value)? else {
+                    return Ok(None);
+                };
+                let Some(name) = value.name().and_then(canonical_filter_name) else {
+                    return Ok(None);
+                };
+                names.push(name);
+            }
+        } else {
+            let Some(name) = filter.name().and_then(canonical_filter_name) else {
+                return Ok(None);
+            };
+            names.push(name);
+        }
+
+        let parameters = match self.parameters {
+            Some(value) => {
+                let Some(value) = document.resolve_current_value(value)? else {
+                    return Ok(None);
+                };
+                Some(value)
+            }
+            None => None,
+        }
+        .filter(|value| !value.is_null());
+        let mut slots = Vec::new();
+        if let Some(parameters) = parameters {
+            if is_array {
+                let Some(values) = parameters.array_items() else {
+                    return Ok(None);
+                };
+                for value in values {
+                    let Some(parameter) = document.resolve_current_value(value)? else {
+                        return Ok(None);
+                    };
+                    let parameter = (!parameter.is_null()).then_some(parameter);
+                    if parameter
+                        .as_ref()
+                        .is_some_and(|value| !value.is_dictionary())
+                    {
+                        return Ok(None);
+                    }
+                    slots.push(parameter);
+                }
+            } else if parameters.is_dictionary() {
+                slots.push(Some(parameters));
+            } else {
+                return Ok(None);
+            }
+        }
+        if slots.len() > names.len() {
+            return Ok(None);
+        }
+        slots.resize_with(names.len(), || None);
+        let stages = names
+            .into_iter()
+            .zip(slots)
+            .map(|(name, parameters)| FilterStage { name, parameters })
+            .collect();
+        Ok(Some(FilterPipeline { stages }))
+    }
+
+    pub fn dct_payload(
+        self,
+        document: &'a EditDocument,
+        bytes: Cow<'a, [u8]>,
+    ) -> Result<Option<DctPayload<'a>>> {
+        let Some(pipeline) = self.pipeline(document)? else {
+            return Ok(None);
+        };
+        pipeline.dct_payload(document, bytes)
     }
 
     pub fn is_direct(&self) -> bool {
@@ -141,7 +452,7 @@ impl<'a> InlineFilterConfiguration<'a> {
             output.push(b' ');
             crate::writer::write_pdf_name(&mut output, key);
             output.push(b' ');
-            write_resolved_value(document, value, &mut output, 0)?;
+            write_resolved_value(document, value, &mut output)?;
         }
         output.extend_from_slice(b" >>");
         Ok(Some(output))
@@ -367,30 +678,16 @@ pub fn is_unfiltered_or_lone_flate(
     document: &EditDocument,
     dictionary: &OwnedDictionary,
 ) -> Result<bool> {
-    if has_external_file_stream_entries(dictionary) {
+    let Ok(config) = InlineFilterConfiguration::from_dictionary(dictionary) else {
         return Ok(false);
-    }
-    let Some(filter) = dictionary.get(b"Filter".as_slice()) else {
+    };
+    if config.is_unfiltered() {
         return Ok(true);
-    };
-    let Some(filter) = document.resolve_owned_value(filter)? else {
-        return Ok(false);
-    };
-    match filter {
-        OwnedObject::Name(name) => Ok(matches!(name.as_slice(), b"FlateDecode" | b"Fl")),
-        OwnedObject::Array(values) if values.len() == 1 => {
-            let Some(value) = values.first() else {
-                return Ok(false);
-            };
-            let Some(value) = document.resolve_owned_value(value)? else {
-                return Ok(false);
-            };
-            Ok(
-                matches!(value, OwnedObject::Name(name) if matches!(name.as_slice(), b"FlateDecode" | b"Fl")),
-            )
-        }
-        _ => Ok(false),
     }
+    Ok(matches!(
+        config.single_filter_name(document)?.as_deref(),
+        Some(b"FlateDecode" | b"Fl")
+    ))
 }
 
 /// Normalize a rewritten stream to plain Flate with no predictor parameters.
@@ -456,6 +753,58 @@ mod tests {
             }
             ordinary.remove(key);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn filter_parameters_resolve_shared_deep_graphs_but_reject_cycles() -> Result<()> {
+        use crate::{ObjectId, test_support::ClassicPdfBuilder};
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        )?;
+        pdf.object(4, b"<< /Predictor 1 /Private [5 0 R 5 0 R] >>")?;
+        pdf.object(5, b"0")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let parameters = ObjectHandle::Existing(ObjectId::new(4, 0));
+        let shared = ObjectHandle::Existing(ObjectId::new(5, 0));
+        let mut nested = OwnedObject::Integer(42);
+        for _ in 0..300 {
+            nested = OwnedObject::array(vec![nested]);
+        }
+        *document.edit_handle(shared)? = nested;
+
+        let dictionary = OwnedDictionary::from([
+            (
+                b"Filter".to_vec(),
+                OwnedObject::Name(b"FlateDecode".to_vec()),
+            ),
+            (b"DecodeParms".to_vec(), OwnedObject::Reference(parameters)),
+        ]);
+        let original = b"deep shared filter parameters";
+        let encoded = encode_flate(original, crate::FlateLevel::PROCESSING)?;
+        assert_eq!(decode_stream(&document, &dictionary, &encoded)?, original);
+
+        // A back edge through a container is different from a shared child.
+        *document.edit_handle(shared)? =
+            OwnedObject::array(vec![OwnedObject::Reference(parameters)]);
+        assert!(matches!(
+            decode_stream(&document, &dictionary, &encoded),
+            Err(Error::Invalid(message)) if message.contains("cyclic")
+        ));
+
+        // An alias-only cycle must also be rejected, rather than silently
+        // replacing the decoder's parameters with a null.
+        *document.edit_handle(parameters)? = OwnedObject::Reference(shared);
+        *document.edit_handle(shared)? = OwnedObject::Reference(parameters);
+        assert!(matches!(
+            decode_stream(&document, &dictionary, &encoded),
+            Err(Error::Invalid(message)) if message.contains("cyclic")
+        ));
         Ok(())
     }
 

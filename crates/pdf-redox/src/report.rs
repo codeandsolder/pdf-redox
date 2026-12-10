@@ -495,19 +495,11 @@ pub struct PdfAnalysis {
     pub warnings: Vec<String>,
 }
 
-impl PdfAnalysis {
-    /// Returns whether this analysis belongs to these exact input bytes.
-    #[must_use = "the result determines whether the report belongs to this exact input"]
-    pub fn matches_input(&self, input: &[u8]) -> bool {
-        self.input_bytes == input.len() && self.input_sha256 == crate::analyze::input_sha256(input)
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 /// Metrics and diagnostics produced by a complete optimization run.
 pub struct OptimizationReport {
     /// Analysis of the exact input bytes used for the optimization run.
-    pub before: PdfAnalysis,
+    pub before: crate::VerifiedAnalysis,
     /// Final rewritten PDF size in bytes.
     pub after_bytes: usize,
     /// Signed byte difference between the input and rewritten PDF; negative values indicate growth.
@@ -515,250 +507,170 @@ pub struct OptimizationReport {
     /// Signed percentage size reduction relative to the input PDF.
     pub saved_percent: f64,
     /// Wall-clock milliseconds spent in major optimizer stages. Intended for profiling, not stable API ordering.
-    #[serde(default)]
     pub stage_timings_ms: BTreeMap<String, f64>,
-    #[serde(default)]
     /// Number of reachability queries.
     pub reachability_queries: u64,
-    #[serde(default)]
     /// Number of reachability rebuilds.
     pub reachability_rebuilds: u64,
-    #[serde(default)]
     /// Number of reachability cache hits.
     pub reachability_cache_hits: u64,
-    #[serde(default)]
     /// Number of reachability edge checks.
     pub reachability_edge_checks: u64,
-    #[serde(default)]
     /// Number of reachability edge stable reuses.
     pub reachability_edge_stable_reuses: u64,
     /// Removed privacy-sensitive items keyed by removal category.
     pub privacy_items_removed: BTreeMap<String, usize>,
     /// Bytes removed by JPEG metadata.
     pub jpeg_metadata_bytes_removed: usize,
-    #[serde(default)]
     /// Number of JPEG entropy streams considered.
     pub jpeg_entropy_streams_considered: usize,
-    #[serde(default)]
     /// Number of JPEG entropy streams optimized.
     pub jpeg_entropy_streams_optimized: usize,
-    #[serde(default)]
     /// Original encoded byte size attributed to JPEG entropy.
     pub jpeg_entropy_original_encoded_bytes: usize,
-    #[serde(default)]
     /// Optimized encoded byte size attributed to JPEG entropy.
     pub jpeg_entropy_optimized_encoded_bytes: usize,
     /// Number of hidden text items removed.
     pub hidden_text_items_removed: usize,
     /// Self-contained large diagonal `BT..ET` text objects removed by the explicit watermark-like cleanup.
-    #[serde(default)]
     pub large_diagonal_text_objects_removed: usize,
-    #[serde(default)]
     /// Number of repeated page object groups removed.
     pub repeated_page_object_groups_removed: usize,
-    #[serde(default)]
     /// Number of repeated page objects removed.
     pub repeated_page_objects_removed: usize,
-    #[serde(default)]
     /// Number of repeated page text objects removed.
     pub repeated_page_text_objects_removed: usize,
-    #[serde(default)]
     /// Number of repeated page `XObject` paints removed.
     pub repeated_page_xobject_paints_removed: usize,
-    #[serde(default)]
     /// Number of repeated page object pages rewritten.
     pub repeated_page_object_pages_rewritten: usize,
     /// Redundant opaque raster image paint operations removed from page content.
-    #[serde(default)]
     pub dead_image_paints_removed: usize,
     /// Pages rewritten by redundant opaque image-paint elimination.
-    #[serde(default)]
     pub dead_image_paint_pages_rewritten: usize,
     /// Decoded PDF content-stream bytes removed by redundant image paints.
-    #[serde(default)]
     pub dead_image_paint_decoded_bytes_removed: usize,
-    #[serde(default)]
     /// Number of raster hidden text items pruned.
     pub raster_hidden_text_items_pruned: usize,
-    #[serde(default)]
     /// Number of vector pages compacted.
     pub vector_pages_compacted: usize,
-    #[serde(default)]
     /// Number of vector fill groups batched.
     pub vector_fill_groups_batched: usize,
-    #[serde(default)]
     /// Number of vector covered fills pruned.
     pub vector_covered_fills_pruned: usize,
-    #[serde(default)]
     /// Number of vector fill paints eliminated.
     pub vector_fill_paints_eliminated: usize,
-    #[serde(default)]
     /// Bytes removed by vector decoded.
     pub vector_decoded_bytes_removed: usize,
-    #[serde(default)]
     /// Estimated encoded bytes saved by vector.
     pub vector_estimated_flate_bytes_saved: usize,
-    #[serde(default)]
     /// Number of vector path forms created.
     pub vector_path_forms_created: usize,
-    #[serde(default)]
     /// Number of vector path form pages rewritten.
     pub vector_path_form_pages_rewritten: usize,
-    #[serde(default)]
     /// Number of vector path form occurrences replaced.
     pub vector_path_form_occurrences_replaced: usize,
-    #[serde(default)]
     /// Decoded bytes factored out by vector path form decoded.
     pub vector_path_form_decoded_bytes_factored: usize,
-    #[serde(default)]
     /// Estimated encoded bytes saved by vector path form.
     pub vector_path_form_estimated_flate_bytes_saved: usize,
-    #[serde(default)]
     /// Number of vector transformed forms created.
     pub vector_transformed_forms_created: usize,
-    #[serde(default)]
     /// Number of vector transformed form pages rewritten.
     pub vector_transformed_form_pages_rewritten: usize,
-    #[serde(default)]
     /// Number of vector transformed form occurrences replaced.
     pub vector_transformed_form_occurrences_replaced: usize,
-    #[serde(default)]
     /// Number of vector transformed form operators eliminated.
     pub vector_transformed_form_operators_eliminated: usize,
-    #[serde(default)]
     /// Estimated encoded bytes saved by vector transformed form.
     pub vector_transformed_form_estimated_flate_bytes_saved: usize,
-    #[serde(default)]
     /// Number of shared resource-aware q-block run Forms created.
     pub vector_shared_run_forms_created: usize,
-    #[serde(default)]
     /// Number of pages rewritten by shared q-block run factoring.
     pub vector_shared_run_pages_rewritten: usize,
-    #[serde(default)]
     /// Number of q-block occurrences replaced by shared run Forms.
     pub vector_shared_run_blocks_replaced: usize,
-    #[serde(default)]
     /// Decoded duplicate bytes factored into shared run Forms.
     pub vector_shared_run_decoded_bytes_factored: usize,
-    #[serde(default)]
     /// Estimated encoded bytes saved by shared q-block run factoring.
     pub vector_shared_run_estimated_flate_bytes_saved: usize,
-    #[serde(default)]
     /// Number of pages rewritten by repeated clipping-path hoisting.
     pub repeated_clip_pages_rewritten: usize,
-    #[serde(default)]
     /// Number of adjacent repeated clipping-path runs hoisted.
     pub repeated_clip_runs_hoisted: usize,
-    #[serde(default)]
     /// Number of original q-blocks covered by repeated clipping-path hoisting.
     pub repeated_clip_blocks_hoisted: usize,
-    #[serde(default)]
     /// Decoded page-content bytes removed by repeated clipping-path hoisting.
     pub repeated_clip_decoded_bytes_removed: usize,
-    #[serde(default)]
     /// Estimated encoded bytes saved by repeated clipping-path hoisting.
     pub repeated_clip_estimated_flate_bytes_saved: usize,
-    #[serde(default)]
     /// Number of path coordinate operands shortened within the physical-error gate.
     pub vector_path_coordinates_canonicalized: usize,
-    #[serde(default)]
     /// Number of pages rewritten by path-coordinate canonicalization.
     pub vector_path_coordinate_pages_rewritten: usize,
-    #[serde(default)]
     /// Decoded bytes removed by path-coordinate canonicalization.
     pub vector_path_coordinate_decoded_bytes_removed: usize,
-    #[serde(default)]
     /// Estimated encoded bytes saved by path-coordinate canonicalization.
     pub vector_path_coordinate_estimated_flate_bytes_saved: usize,
     /// Number of pages rewritten by optional-content boundary coalescing.
-    #[serde(default)]
     pub marked_content_pages_rewritten: usize,
     /// Number of redundant adjacent optional-content boundary pairs coalesced.
-    #[serde(default)]
     pub marked_content_boundaries_coalesced: usize,
     /// Decoded page-content bytes removed by optional-content boundary coalescing.
-    #[serde(default)]
     pub marked_content_decoded_bytes_removed: usize,
     /// Estimated encoded bytes saved by optional-content boundary coalescing.
-    #[serde(default)]
     pub marked_content_estimated_flate_bytes_saved: usize,
     /// Number of pages rewritten by bounded Processing-mode polyline simplification.
-    #[serde(default)]
     pub polyline_simplification_pages_rewritten: usize,
     /// Number of line vertices removed within the bounded page-space deviation.
-    #[serde(default)]
     pub polyline_simplification_vertices_removed: usize,
     /// Number of filled-path cubics replaced with line segments within the page-space envelope.
-    #[serde(default)]
     pub polyline_simplification_cubics_simplified: usize,
     /// Decoded page-content bytes removed by bounded polyline simplification.
-    #[serde(default)]
     pub polyline_simplification_decoded_bytes_removed: usize,
     /// Estimated encoded bytes saved by bounded polyline simplification.
-    #[serde(default)]
     pub polyline_simplification_estimated_flate_bytes_saved: usize,
     /// Number of pages rewritten by exact collinear path compaction.
-    #[serde(default)]
     pub collinear_path_pages_rewritten: usize,
     /// Number of Form `XObjects` rewritten by exact collinear path compaction.
-    #[serde(default)]
     pub collinear_path_forms_rewritten: usize,
     /// Number of exact forward-collinear line vertices removed.
-    #[serde(default)]
     pub collinear_path_vertices_removed: usize,
     /// Decoded page-content bytes removed by exact collinear path compaction.
-    #[serde(default)]
     pub collinear_path_decoded_bytes_removed: usize,
     /// Estimated encoded bytes saved by exact collinear path compaction.
-    #[serde(default)]
     pub collinear_path_estimated_flate_bytes_saved: usize,
     /// Number of pages rewritten by outlined-glyph Type3 factoring.
-    #[serde(default)]
     pub outlined_glyph_pages_rewritten: usize,
     /// Number of synthetic Type3 fonts created from outlined glyphs.
-    #[serde(default)]
     pub outlined_glyph_fonts_created: usize,
     /// Number of reusable outlined glyph shapes created.
-    #[serde(default)]
     pub outlined_glyph_shapes_created: usize,
     /// Number of outlined glyph occurrences replaced with Type3 text shows.
-    #[serde(default)]
     pub outlined_glyph_occurrences_replaced: usize,
     /// Number of source paint operations covered by outlined glyph factoring.
-    #[serde(default)]
     pub outlined_glyph_source_paints_replaced: usize,
     /// Decoded page-content bytes removed by outlined glyph factoring.
-    #[serde(default)]
     pub outlined_glyph_decoded_bytes_removed: usize,
     /// Estimated encoded bytes saved by outlined glyph factoring.
-    #[serde(default)]
     pub outlined_glyph_estimated_flate_bytes_saved: usize,
     /// Number of pages rewritten by bounded compound paint batching.
-    #[serde(default)]
     pub paint_batch_pages_rewritten: usize,
-    #[serde(default)]
     /// Number of bounded compound paint groups created.
     pub paint_batch_groups_created: usize,
-    #[serde(default)]
     /// Number of source paint operations participating in batching.
     pub paint_batch_source_paints_batched: usize,
-    #[serde(default)]
     /// Number of paint operations eliminated by batching.
     pub paint_batch_paints_eliminated: usize,
     /// Number of pages rewritten by repeated fenced-stroke Form factoring.
-    #[serde(default)]
     pub stroke_form_pages_rewritten: usize,
     /// Number of reusable Form `XObjects` created for repeated independently-stroked paths.
-    #[serde(default)]
     pub stroke_forms_created: usize,
     /// Number of fenced stroke occurrences replaced by Form invocations.
-    #[serde(default)]
     pub stroke_form_occurrences_replaced: usize,
     /// Decoded source bytes covered by repeated fenced-stroke Form factoring.
-    #[serde(default)]
     pub stroke_form_decoded_bytes_factored: usize,
     /// Estimated encoded bytes saved by repeated fenced-stroke Form factoring.
-    #[serde(default)]
     pub stroke_form_estimated_flate_bytes_saved: usize,
     /// Number of metadata duplicate streams detected.
     pub metadata_duplicate_streams_detected: usize,
@@ -772,80 +684,55 @@ pub struct OptimizationReport {
     pub font_duplicate_raw_bytes: usize,
     /// Number of font references canonicalized.
     pub font_references_canonicalized: usize,
-    #[serde(default)]
     /// Number of font duplicate dictionaries detected.
     pub font_duplicate_dictionaries_detected: usize,
-    #[serde(default)]
     /// Number of font dictionary references canonicalized.
     pub font_dictionary_references_canonicalized: usize,
-    #[serde(default)]
     /// Number of `ExtGState` duplicate dictionaries detected.
     pub extgstate_duplicate_dictionaries_detected: usize,
-    #[serde(default)]
     /// Number of `ExtGState` dictionary references canonicalized.
     pub extgstate_dictionary_references_canonicalized: usize,
-    #[serde(default)]
     /// Number of structure attribute duplicate dictionaries detected.
     pub structure_attribute_duplicate_dictionaries_detected: usize,
-    #[serde(default)]
     /// Number of structure attribute references canonicalized.
     pub structure_attribute_references_canonicalized: usize,
-    #[serde(default)]
     /// Number of font programs rendering optimized.
     pub font_programs_rendering_optimized: usize,
-    #[serde(default)]
     /// Original encoded byte size attributed to font rendering.
     pub font_rendering_original_encoded_bytes: usize,
-    #[serde(default)]
     /// Optimized encoded byte size attributed to font rendering.
     pub font_rendering_optimized_encoded_bytes: usize,
-    #[serde(default)]
     /// Bytes removed by font rendering decoded table.
     pub font_rendering_decoded_table_bytes_removed: usize,
-    #[serde(default)]
     /// Number of font programs glyph subset.
     pub font_programs_glyph_subset: usize,
-    #[serde(default)]
     /// Decoded bytes removed by embedded-font glyph subsetting.
     pub font_glyph_subset_decoded_bytes_removed: usize,
     /// Number of embedded `CIDFontType2`-only TrueType programs whose internal `cmap` was removed.
-    #[serde(default)]
     pub font_cid_cmaps_removed: usize,
     /// Decoded bytes removed from redundant embedded TrueType `cmap` tables.
-    #[serde(default)]
     pub font_cid_cmap_decoded_bytes_removed: usize,
     /// Original encoded bytes of programs changed by `CIDFontType2` `cmap` removal.
-    #[serde(default)]
     pub font_cid_cmap_original_encoded_bytes: usize,
     /// Encoded bytes after `CIDFontType2` `cmap` removal.
-    #[serde(default)]
     pub font_cid_cmap_optimized_encoded_bytes: usize,
     /// Number of `CIDFontType2` TrueType programs densely GID-remapped.
-    #[serde(default)]
     pub font_dense_programs_remapped: usize,
     /// Number of explicit `CIDToGIDMap` streams rewritten for dense GIDs.
-    #[serde(default)]
     pub font_dense_cid_to_gid_maps_rewritten: usize,
     /// Number of dead TrueType glyph slots removed by dense GID compaction.
-    #[serde(default)]
     pub font_dense_glyph_slots_removed: usize,
     /// Decoded font-program bytes removed by dense GID compaction.
-    #[serde(default)]
     pub font_dense_decoded_bytes_removed: usize,
     /// Original encoded bytes for dense-remapped font programs plus maps.
-    #[serde(default)]
     pub font_dense_original_encoded_bytes: usize,
     /// Optimized encoded bytes for dense-remapped font programs plus maps.
-    #[serde(default)]
     pub font_dense_optimized_encoded_bytes: usize,
     /// Number of exact duplicate sampled Function streams detected.
-    #[serde(default)]
     pub sampled_function_duplicate_streams_detected: usize,
     /// Duplicate encoded bytes attributable to sampled Function streams.
-    #[serde(default)]
     pub sampled_function_duplicate_raw_bytes: usize,
     /// Number of references redirected to canonical sampled Function streams.
-    #[serde(default)]
     pub sampled_function_references_canonicalized: usize,
     /// Number of to unicode duplicate streams detected.
     pub to_unicode_duplicate_streams_detected: usize,
@@ -870,25 +757,18 @@ pub struct OptimizationReport {
     /// Number of image references canonicalized.
     pub image_references_canonicalized: usize,
     /// Number of exact duplicate coloured tiling-pattern cell payload groups factored.
-    #[serde(default)]
     pub pattern_payload_groups_factored: usize,
     /// Number of Pattern streams rewritten as wrappers around shared cell Forms.
-    #[serde(default)]
     pub pattern_payload_patterns_rewritten: usize,
     /// Number of shared Form `XObjects` created for duplicate Pattern cell payloads.
-    #[serde(default)]
     pub pattern_payload_forms_created: usize,
     /// Duplicate encoded Pattern cell payload bytes moved behind shared Forms, before wrapper overhead.
-    #[serde(default)]
     pub pattern_payload_duplicate_raw_bytes_factored: usize,
     /// Number of metadata-variant Form payload groups factored behind shared canonical Forms.
-    #[serde(default)]
     pub form_metadata_payload_groups_factored: usize,
     /// Number of metadata-preserving Form wrappers emitted.
-    #[serde(default)]
     pub form_metadata_payload_wrappers_rewritten: usize,
     /// Duplicate encoded Form payload bytes moved behind wrappers, before wrapper overhead.
-    #[serde(default)]
     pub form_metadata_payload_duplicate_raw_bytes_factored: usize,
     /// Number of form duplicate streams detected.
     pub form_duplicate_streams_detected: usize,
@@ -920,27 +800,20 @@ pub struct OptimizationReport {
     pub icc_duplicate_raw_bytes: usize,
     /// Number of ICC references canonicalized.
     pub icc_references_canonicalized: usize,
-    #[serde(default)]
     /// Number of large ICC profiles eligible for alternate-space elision.
     pub icc_alternate_profiles_eligible: usize,
-    #[serde(default)]
     /// Number of ICC profiles made unreachable by alternate-space elision.
     pub icc_alternate_profiles_elided: usize,
-    #[serde(default)]
     /// Number of `ICCBased` color-space values replaced by their declared alternate.
     pub icc_alternate_references_rewritten: usize,
-    #[serde(default)]
     /// Encoded ICC profile bytes made unreachable by alternate-space elision.
     pub icc_alternate_encoded_bytes_elided: usize,
     /// Number of raster images transcoded.
     pub raster_images_transcoded: usize,
-    #[serde(default)]
     /// Number of paper-like RGB raster images rewritten as Indexed color.
     pub raster_paper_indexed_images: usize,
-    #[serde(default)]
     /// Number of those Indexed rewrites emitted as several source-grid local-palette layers.
     pub raster_paper_indexed_layered_images: usize,
-    #[serde(default)]
     /// Number of those Indexed rewrites emitted as a weighted base plus sparse correction layer.
     pub raster_paper_indexed_residual_images: usize,
     /// Number of raster images resized.
@@ -959,168 +832,114 @@ pub struct OptimizationReport {
     pub raster_original_pixels: u64,
     /// Total pixels represented by raster optimized.
     pub raster_optimized_pixels: u64,
-    #[serde(default)]
     /// Number of raster inline fragmented scopes rewritten.
     pub raster_inline_fragmented_scopes_rewritten: usize,
-    #[serde(default)]
     /// Number of raster inline occurrences externalized.
     pub raster_inline_occurrences_externalized: usize,
-    #[serde(default)]
     /// Number of raster pixel clusters reconstructed.
     pub raster_pixel_clusters_reconstructed: usize,
-    #[serde(default)]
     /// Number of raster pixel paints reconstructed.
     pub raster_pixel_paints_reconstructed: usize,
-    #[serde(default)]
     /// Number of raster native fragment groups reconstructed.
     pub raster_native_fragment_groups_reconstructed: usize,
-    #[serde(default)]
     /// Number of raster native fragment paints reconstructed.
     pub raster_native_fragment_paints_reconstructed: usize,
-    #[serde(default)]
     /// Number of raster stripe groups merged.
     pub raster_stripe_groups_merged: usize,
-    #[serde(default)]
     /// Number of raster stripe paints merged.
     pub raster_stripe_paints_merged: usize,
-    #[serde(default)]
     /// Number of raster masks baked.
     pub raster_masks_baked: usize,
-    #[serde(default)]
     /// Number of raster transparent paints pruned.
     pub raster_transparent_paints_pruned: usize,
-    #[serde(default)]
     /// Number of raster occluded paints pruned.
     pub raster_occluded_paints_pruned: usize,
-    #[serde(default)]
     /// Number of raster transparent margins cropped.
     pub raster_transparent_margins_cropped: usize,
-    #[serde(default)]
     /// Number of raster background margins cropped.
     pub raster_background_margins_cropped: usize,
-    #[serde(default)]
     /// Total pixels represented by raster cropped removed.
     pub raster_cropped_pixels_removed: u64,
-    #[serde(default)]
     /// Number of raster binary images packed.
     pub raster_binary_images_packed: usize,
-    #[serde(default)]
     /// Number of raster binary masks packed.
     pub raster_binary_masks_packed: usize,
-    #[serde(default)]
     /// Number of raster stencil images emitted.
     pub raster_stencil_images_emitted: usize,
-    #[serde(default)]
     /// Number of raster constant color mask stencils emitted.
     pub raster_constant_color_mask_stencils_emitted: usize,
-    #[serde(default)]
     /// Number of raster relaxed stencil images emitted.
     pub raster_relaxed_stencil_images_emitted: usize,
-    #[serde(default)]
     /// Number of raster bilevel ccitt images emitted.
     pub raster_bilevel_ccitt_images_emitted: usize,
-    #[serde(default)]
     /// Number of raster bilevel Flate images emitted.
     pub raster_bilevel_flate_images_emitted: usize,
-    #[serde(default)]
     /// Whether exact raster rendering.
     pub exact_raster_rendering: bool,
-    #[serde(default)]
     /// Estimated encoded bytes saved by raster binary image encoded.
     pub raster_binary_image_encoded_bytes_saved: u64,
-    #[serde(default)]
     /// Number of raster deferred tile candidates.
     pub raster_deferred_tile_candidates: usize,
-    #[serde(default)]
     /// Number of raster deferred tile paints consumed.
     pub raster_deferred_tile_paints_consumed: usize,
-    #[serde(default)]
     /// Number of raster staging `XObject` entries removed.
     pub raster_staging_xobject_entries_removed: usize,
-    #[serde(default)]
     /// Number of staged inline reconstruction batches rejected because their encoded payload
     /// would not beat restoring the original inline representation.
     pub raster_inline_reconstruction_payload_rejections: usize,
-    #[serde(default)]
     /// Number of raster rewritten `XObject` entries removed.
     pub raster_rewritten_xobject_entries_removed: usize,
-    #[serde(default)]
     /// Number of resource entries pruned.
     pub resource_entries_pruned: usize,
-    #[serde(default)]
     /// Number of resource font entries pruned.
     pub resource_font_entries_pruned: usize,
-    #[serde(default)]
     /// Number of resource `XObject` entries pruned.
     pub resource_xobject_entries_pruned: usize,
-    #[serde(default)]
     /// Number of resource ext gstate entries pruned.
     pub resource_ext_gstate_entries_pruned: usize,
-    #[serde(default)]
     /// Number of resource pattern entries pruned.
     pub resource_pattern_entries_pruned: usize,
-    #[serde(default)]
     /// Number of resource properties entries pruned.
     pub resource_properties_entries_pruned: usize,
-    #[serde(default)]
     /// Number of resource shading entries pruned.
     pub resource_shading_entries_pruned: usize,
-    #[serde(default)]
     /// Number of page tree nodes before.
     pub page_tree_nodes_before: usize,
-    #[serde(default)]
     /// Number of page tree nodes after.
     pub page_tree_nodes_after: usize,
-    #[serde(default)]
     /// Number of page tree nodes removed.
     pub page_tree_nodes_removed: usize,
-    #[serde(default)]
     /// Number of page tree pages reparented.
     pub page_tree_pages_reparented: usize,
-    #[serde(default)]
     /// Number of redundant inherited page-tree entries removed because every descendant
     /// path supplies the same key below that node.
     pub shadowed_page_tree_inherited_entries_removed: usize,
-    #[serde(default)]
     /// Number of name trees repacked.
     pub name_trees_repacked: usize,
-    #[serde(default)]
     /// Number of name tree nodes before.
     pub name_tree_nodes_before: usize,
-    #[serde(default)]
     /// Number of name tree nodes after.
     pub name_tree_nodes_after: usize,
-    #[serde(default)]
     /// Number of name tree nodes removed.
     pub name_tree_nodes_removed: usize,
-    #[serde(default)]
     /// Number of named destination wrappers inlined.
     pub named_destination_wrappers_inlined: usize,
-    #[serde(default)]
     /// Number of indirect named-destination arrays inlined into name-tree leaves.
     pub named_destination_arrays_inlined: usize,
-    #[serde(default)]
     /// Number of destination arrays retargeted from stale page copies to live pages.
     pub stale_page_destination_references_rewritten: usize,
-    #[serde(default)]
     /// Number of microstroke pages rasterized.
     pub microstroke_pages_rasterized: usize,
-    #[serde(default)]
     /// Number of microstroke runs rasterized.
     pub microstroke_runs_rasterized: usize,
-    #[serde(default)]
     /// Number of microstroke strokes rasterized.
     pub microstroke_strokes_rasterized: usize,
-    #[serde(default)]
     /// Total encoded payload bytes attributed to microstroke image.
     pub microstroke_image_payload_bytes: usize,
-    #[serde(default)]
     /// Number of microstroke ccitt images.
     pub microstroke_ccitt_images: usize,
-    #[serde(default)]
     /// Number of microstroke Flate images.
     pub microstroke_flate_images: usize,
-    #[serde(default)]
     /// Estimated encoded bytes saved by microstroke.
     pub microstroke_estimated_flate_bytes_saved: usize,
     /// Number of print images placed.
@@ -1144,16 +963,12 @@ pub struct OptimizationReport {
     /// Estimated encoded-byte saving from the Flate streams selected for recompression.
     pub flate_estimated_savings_bytes: usize,
     /// Number of large highly-compressible streams that received a high-effort Flate trial.
-    #[serde(default)]
     pub flate_high_effort_streams_tested: usize,
     /// Number of streams for which high-effort Flate beat the configured baseline and was installed.
-    #[serde(default)]
     pub flate_high_effort_streams_selected: usize,
     /// Additional encoded bytes saved by selected high-effort Flate beyond the configured baseline.
-    #[serde(default)]
     pub flate_high_effort_extra_savings_bytes: usize,
     /// Structured semantic-preservation accounting.
-    #[serde(default)]
     pub preservation: PreservationStats,
     /// Human-readable non-fatal notes produced during optimization.
     pub notes: Vec<String>,
