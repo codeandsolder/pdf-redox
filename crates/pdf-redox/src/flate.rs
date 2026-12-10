@@ -20,7 +20,7 @@ const MAX_REUSED_FLATE_BYTES: usize = 64 * 1024 * 1024;
 // The fresh PDF writer emits ` /Filter /FlateDecode` for an unfiltered
 // stream. An encoded payload must save more than those 21 dictionary bytes
 // before adding the filter can decrease the output size.
-const NEW_FLATE_FILTER_BYTES: usize = b" /Filter /FlateDecode".len();
+pub const NEW_FLATE_FILTER_BYTES: usize = b" /Filter /FlateDecode".len();
 // RFC 1950 requires a two-byte header and a four-byte Adler-32 trailer,
 // even before accounting for the (nonempty) DEFLATE payload.
 const MIN_ZLIB_WRAPPER_BYTES: usize = 6;
@@ -150,6 +150,37 @@ fn should_test_high_effort(
         && decoded_len >= ADAPTIVE_FLATE_MIN_DECODED_BYTES
         && baseline_len.saturating_mul(100)
             <= decoded_len.saturating_mul(ADAPTIVE_FLATE_MAX_BASELINE_RATIO_PERCENT)
+}
+
+/// Maximum payload for adding plain Flate while strictly reducing the
+/// serialized stream cost (excluding the generated Length integer).
+const fn new_filter_payload_limit(raw_len: usize) -> Option<usize> {
+    raw_len.checked_sub(NEW_FLATE_FILTER_BYTES + 1)
+}
+
+/// Apply the same unfiltered-stream admission and adaptive compression
+/// policy as the batched optimizer, for a single prospective rewrite.
+pub fn profitable_unfiltered_encoding(
+    decoded: &[u8],
+    level: crate::FlateLevel,
+) -> Result<Option<Vec<u8>>> {
+    let Some(limit) = new_filter_payload_limit(decoded.len()) else {
+        return Ok(None);
+    };
+    let Some(mut baseline) = crate::stream_codec::encode_flate_capped(decoded, limit, level)?
+    else {
+        return Ok(None);
+    };
+    if should_test_high_effort(decoded.len(), level, baseline.len(), true)
+        && let Some(improved) = crate::stream_codec::encode_flate_capped(
+            decoded,
+            baseline.len().saturating_sub(1),
+            crate::FlateLevel::SIZE,
+        )?
+    {
+        baseline = improved;
+    }
+    Ok(Some(baseline))
 }
 
 /// Keep ordinary bytes in their original source or overlay allocation. Only
@@ -282,11 +313,7 @@ fn batch_missing_baselines(
         // No encoding longer than raw_len - 22 can ever be selected.
         let limits = indices
             .iter()
-            .map(|&index| {
-                candidates[index]
-                    .raw_len
-                    .saturating_sub(NEW_FLATE_FILTER_BYTES + 1)
-            })
+            .map(|&index| new_filter_payload_limit(candidates[index].raw_len).unwrap_or_default())
             .collect::<Vec<_>>();
         batcher.encode_many_capped(&inputs, &limits, level)?
     };

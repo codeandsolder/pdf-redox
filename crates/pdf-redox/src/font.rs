@@ -9,6 +9,7 @@ use crate::{
         DirectDictionaryView, DirectObjectVisitor, DirectPathStep, DirectWalkControl,
         walk_direct_output_objects,
     },
+    flate::{NEW_FLATE_FILTER_BYTES, profitable_unfiltered_encoding},
     source::CurrentValue,
 };
 use sha2::{Digest, Sha256};
@@ -432,37 +433,135 @@ fn incoming_reference_owners(document: &EditDocument) -> Result<IncomingReferenc
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontStreamEncoding {
+    Unfiltered,
+    Flate { original_filter_cost: usize },
+}
+
+impl FontStreamEncoding {
+    fn from_dictionary(dictionary: &OwnedDictionary) -> Self {
+        match dictionary.get(b"Filter".as_slice()) {
+            None => Self::Unfiltered,
+            // A direct name's spelling is emitted unchanged. A reference or
+            // singleton array costs at least as much as the abbreviated name.
+            Some(OwnedObject::Name(name)) => Self::Flate {
+                original_filter_cost: b" /Filter /".len() + name.len(),
+            },
+            Some(_) => Self::Flate {
+                original_filter_cost: b" /Filter /Fl".len(),
+            },
+        }
+    }
+
+    fn original_cost(
+        self,
+        decoded: &[u8],
+        raw_len: usize,
+        level: crate::FlateLevel,
+    ) -> Result<usize> {
+        match self {
+            Self::Unfiltered => Ok(profitable_unfiltered_encoding(decoded, level)?
+                .map_or(raw_len, |encoded| encoded_stream_cost(encoded.len(), true))),
+            Self::Flate {
+                original_filter_cost,
+            } => Ok(raw_len.saturating_add(original_filter_cost)),
+        }
+    }
+
+    fn encode_candidate(
+        self,
+        decoded: &[u8],
+        level: crate::FlateLevel,
+    ) -> Result<EncodedFontStream> {
+        match self {
+            Self::Unfiltered => Ok(match profitable_unfiltered_encoding(decoded, level)? {
+                Some(bytes) => EncodedFontStream {
+                    bytes,
+                    plain_flate: true,
+                },
+                None => EncodedFontStream {
+                    bytes: decoded.to_vec(),
+                    plain_flate: false,
+                },
+            }),
+            Self::Flate { .. } => Ok(EncodedFontStream {
+                bytes: encode_flate(decoded, level)?,
+                plain_flate: true,
+            }),
+        }
+    }
+}
+
+const fn encoded_stream_cost(payload_len: usize, plain_flate: bool) -> usize {
+    payload_len.saturating_add(if plain_flate {
+        NEW_FLATE_FILTER_BYTES
+    } else {
+        0
+    })
+}
+
+struct EncodedFontStream {
+    bytes: Vec<u8>,
+    plain_flate: bool,
+}
+
+impl EncodedFontStream {
+    const fn cost(&self) -> usize {
+        encoded_stream_cost(self.bytes.len(), self.plain_flate)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct EditableFontProgram {
+    decoded: Vec<u8>,
+    raw_len: usize,
+    encoding: FontStreamEncoding,
+}
+
 struct SparseCidUnionCandidate {
     program: CowObjectHandle,
     descriptors: Vec<CowObjectHandle>,
     base_name: Vec<u8>,
     font: Vec<u8>,
     raw_len: usize,
+    original_cost: usize,
+    encoding: FontStreamEncoding,
 }
 
-/// Decode a stream eligible for in-place TrueType transformations.
-///
-/// A present /Filter and the lone-Flate policy are required by all three
-/// passes. Malformed encoded font programs remain untouched.
+/// Decode an inline unfiltered or lone-Flate font program. A validated
+/// encoding accompanies the bytes so the rewrite cannot confuse compression
+/// savings with savings from the font transformation itself.
 fn editable_font_program(
     document: &EditDocument,
     program: CowObjectHandle,
-) -> Result<Option<(Vec<u8>, usize)>> {
+) -> Result<Option<EditableFontProgram>> {
     let Some(object) = document.current_owned_object_cow(program)? else {
         return Ok(None);
     };
     let OwnedObject::Stream { dictionary, data } = object.as_ref() else {
         return Ok(None);
     };
-    if !dictionary.contains_key(b"Filter".as_slice())
-        || !is_unfiltered_or_lone_flate(document, dictionary)?
-    {
+    if !is_unfiltered_or_lone_flate(document, dictionary)? {
         return Ok(None);
     }
     let raw = data.bytes(document.source())?;
-    Ok(decode_stream(document, dictionary, raw.as_ref())
-        .ok()
-        .map(|decoded| (decoded, raw.len())))
+    let raw_len = raw.len();
+    let encoding = FontStreamEncoding::from_dictionary(dictionary);
+    let decoded = match encoding {
+        FontStreamEncoding::Unfiltered => raw.into_owned(),
+        FontStreamEncoding::Flate { .. } => {
+            let Ok(decoded) = decode_stream(document, dictionary, raw.as_ref()) else {
+                return Ok(None);
+            };
+            decoded
+        }
+    };
+    Ok(Some(EditableFontProgram {
+        decoded,
+        raw_len,
+        encoding,
+    }))
 }
 
 #[expect(
@@ -515,24 +614,33 @@ fn union_sparse_cid_font_programs(
             continue;
         };
 
-        let Some((decoded, raw_len)) = editable_font_program(document, program)? else {
+        let Some(EditableFontProgram {
+            decoded,
+            raw_len,
+            encoding,
+        }) = editable_font_program(document, program)?
+        else {
             continue;
         };
         if decoded.get(..4) != Some(&[0, 1, 0, 0]) {
             continue;
         }
-        let font = sfnt_for_pdf_rendering(&decoded)
-            .map(|(trimmed, _)| trimmed)
-            .unwrap_or(decoded);
-        let Some(_) = sparse_cid_union_skeleton_hash(&font) else {
+        let trimmed = sfnt_for_pdf_rendering(&decoded).map(|(trimmed, _)| trimmed);
+        if sparse_cid_union_skeleton_hash(trimmed.as_deref().unwrap_or(&decoded)).is_none() {
+            continue;
+        }
+        let Ok(original_cost) = encoding.original_cost(&decoded, raw_len, flate_level) else {
             continue;
         };
+        let font = trimmed.unwrap_or(decoded);
         candidates.push(SparseCidUnionCandidate {
             program,
             descriptors: descriptors.clone(),
             base_name,
             font,
             raw_len,
+            original_cost,
+            encoding,
         });
     }
 
@@ -614,33 +722,29 @@ fn union_sparse_cid_font_programs(
         if !closure_ok {
             continue;
         }
-        let Some(object) = document.current_owned_object_cow(canonical.program)? else {
+        let Ok(encoded) = canonical
+            .encoding
+            .encode_candidate(&union_font, flate_level)
+        else {
             continue;
         };
-        let OwnedObject::Stream { dictionary, .. } = object.as_ref() else {
-            continue;
-        };
-        if !is_unfiltered_or_lone_flate(document, dictionary)? {
+        let original_cost = indices
+            .iter()
+            .map(|index| candidates[*index].original_cost)
+            .sum::<usize>();
+        if encoded.cost() >= original_cost {
             continue;
         }
-        let Ok(encoded) = encode_flate(&union_font, flate_level) else {
-            continue;
-        };
         let original_encoded = indices
             .iter()
             .map(|index| candidates[*index].raw_len)
             .sum::<usize>();
-        if encoded.len() >= original_encoded {
-            continue;
-        }
-
-        let encoded_len = encoded.len();
-        drop(object);
+        let encoded_len = encoded.bytes.len();
         replace_font_program_data(
             document,
             canonical.program,
-            encoded,
-            true,
+            encoded.bytes,
+            encoded.plain_flate,
             union_font.len(),
             true,
         )?;
@@ -1380,42 +1484,44 @@ pub fn strip_font_editing_tables(
         if !graph.exclusive_programs.contains(&program) {
             continue;
         }
-        let Some((decoded, raw_len)) = editable_font_program(document, program)? else {
+        let Some(EditableFontProgram {
+            decoded,
+            raw_len,
+            encoding,
+        }) = editable_font_program(document, program)?
+        else {
             continue;
         };
 
-        let mut candidate = decoded;
-        let unwrapped = single_font_ttc_to_sfnt(&candidate).is_some_and(|unwrapped| {
-            candidate = unwrapped;
-            true
-        });
-        let (trimmed, removed_decoded_bytes) =
-            if let Some((trimmed, removed)) = sfnt_for_pdf_rendering(&candidate) {
-                candidate = trimmed;
-                (true, removed)
-            } else {
-                (false, 0)
-            };
-        let changed = unwrapped || trimmed;
-        if !changed {
+        let unwrapped = single_font_ttc_to_sfnt(&decoded);
+        let candidate = unwrapped.as_deref().unwrap_or(&decoded);
+        let trimmed = sfnt_for_pdf_rendering(candidate);
+        if unwrapped.is_none() && trimmed.is_none() {
             continue;
         }
-        let Ok(encoded) = encode_flate(&candidate, flate_level) else {
+        let (candidate, removed_decoded_bytes) =
+            trimmed.as_ref().map_or((candidate, 0), |(bytes, removed)| {
+                (bytes.as_slice(), *removed)
+            });
+        let Ok(original_cost) = encoding.original_cost(&decoded, raw_len, flate_level) else {
             continue;
         };
-        if encoded.len() >= raw_len {
+        let Ok(encoded) = encoding.encode_candidate(candidate, flate_level) else {
+            continue;
+        };
+        if encoded.cost() >= original_cost {
             continue;
         }
 
         stats.programs_optimized += 1;
         stats.original_encoded_bytes += raw_len;
-        stats.optimized_encoded_bytes += encoded.len();
+        stats.optimized_encoded_bytes += encoded.bytes.len();
         stats.decoded_table_bytes_removed += removed_decoded_bytes;
         replace_font_program_data(
             document,
             program,
-            encoded,
-            true,
+            encoded.bytes,
+            encoded.plain_flate,
             candidate.len(),
             graph.fontfile2_programs.contains(&program),
         )?;
@@ -1677,32 +1783,11 @@ pub fn probe_profitable_font_outline_subset(
             if gids.is_empty() {
                 continue;
             }
-            let Some(object) = document.current_owned_object_cow(*program)? else {
+            let Some(source) = editable_font_program(document, *program)? else {
                 continue;
             };
-            let OwnedObject::Stream { dictionary, data } = object.as_ref() else {
-                continue;
-            };
-            if !dictionary.contains_key(b"Filter".as_slice())
-                || !is_unfiltered_or_lone_flate(document, dictionary)?
-            {
-                continue;
-            }
-            let raw = data.bytes(document.source())?;
-            let Ok(decoded) = decode_stream(document, dictionary, raw.as_ref()) else {
-                continue;
-            };
-            let candidate = single_font_ttc_to_sfnt(&decoded).unwrap_or(decoded);
-            for (mut subset, _) in font_program_subset_candidates(&candidate, gids, true, true) {
-                if let Some((trimmed, _)) = sfnt_for_pdf_rendering(&subset) {
-                    subset = trimmed;
-                }
-                let Ok(encoded) = encode_flate(&subset, flate_level) else {
-                    continue;
-                };
-                if encoded.len() < raw.len() {
-                    break 'programs true;
-                }
+            if best_font_outline_candidate(&source, gids, true, true, flate_level).is_some() {
+                break 'programs true;
             }
         }
         false
@@ -1713,10 +1798,54 @@ pub fn probe_profitable_font_outline_subset(
 }
 
 struct FontOutlineCandidate {
-    encoded: Vec<u8>,
+    encoded: EncodedFontStream,
     decoded_len: usize,
     glyph_bytes_removed: usize,
     table_bytes_removed: usize,
+}
+
+fn best_font_outline_candidate(
+    source: &EditableFontProgram,
+    gids: &BTreeSet<u16>,
+    allow_cff: bool,
+    allow_truetype: bool,
+    flate_level: crate::FlateLevel,
+) -> Option<FontOutlineCandidate> {
+    let unwrapped = single_font_ttc_to_sfnt(&source.decoded);
+    let candidate = unwrapped.as_deref().unwrap_or(&source.decoded);
+    let variants = font_program_subset_candidates(candidate, gids, allow_cff, allow_truetype);
+    if variants.is_empty() {
+        return None;
+    }
+    let mut best_cost = source
+        .encoding
+        .original_cost(&source.decoded, source.raw_len, flate_level)
+        .ok()?;
+    let mut best = None;
+    for (mut subset, glyph_bytes_removed) in variants {
+        let table_bytes_removed = if let Some((trimmed, removed)) = sfnt_for_pdf_rendering(&subset)
+        {
+            subset = trimmed;
+            removed
+        } else {
+            0
+        };
+        let Ok(encoded) = source.encoding.encode_candidate(&subset, flate_level) else {
+            continue;
+        };
+        let cost = encoded.cost();
+        if cost >= best_cost {
+            continue;
+        }
+        best_cost = cost;
+        best = Some(FontOutlineCandidate {
+            encoded,
+            decoded_len: subset.len(),
+            glyph_bytes_removed,
+            table_bytes_removed,
+        });
+    }
+    best
 }
 
 pub fn subset_font_outlines_after_dedup(
@@ -1754,57 +1883,30 @@ pub fn subset_font_outlines_after_dedup(
             continue;
         }
 
-        let Some((decoded, raw_len)) = editable_font_program(document, program)? else {
+        let Some(source) = editable_font_program(document, program)? else {
             continue;
         };
-        let candidate = single_font_ttc_to_sfnt(&decoded).unwrap_or(decoded);
-        let variants = font_program_subset_candidates(
-            &candidate,
+        let Some(best) = best_font_outline_candidate(
+            &source,
             gids,
             usage.cidfont_type0_only(),
             usage.cidfont_type2_only(),
-        );
-        let mut best = None::<FontOutlineCandidate>;
-        for (mut subset, glyph_subset_removed_bytes) in variants {
-            let removed_decoded_bytes =
-                if let Some((trimmed, removed)) = sfnt_for_pdf_rendering(&subset) {
-                    subset = trimmed;
-                    removed
-                } else {
-                    0
-                };
-            let Ok(encoded) = encode_flate(&subset, flate_level) else {
-                continue;
-            };
-            if encoded.len() >= raw_len
-                || best
-                    .as_ref()
-                    .is_some_and(|current| current.encoded.len() <= encoded.len())
-            {
-                continue;
-            }
-            best = Some(FontOutlineCandidate {
-                encoded,
-                decoded_len: subset.len(),
-                glyph_bytes_removed: glyph_subset_removed_bytes,
-                table_bytes_removed: removed_decoded_bytes,
-            });
-        }
-        let Some(best) = best else {
+            flate_level,
+        ) else {
             continue;
         };
 
         stats.programs_optimized += 1;
         stats.programs_glyph_subset += 1;
-        stats.original_encoded_bytes += raw_len;
-        stats.optimized_encoded_bytes += best.encoded.len();
+        stats.original_encoded_bytes += source.raw_len;
+        stats.optimized_encoded_bytes += best.encoded.bytes.len();
         stats.decoded_table_bytes_removed += best.table_bytes_removed;
         stats.glyph_subset_decoded_bytes_removed += best.glyph_bytes_removed;
         replace_font_program_data(
             document,
             program,
-            best.encoded,
-            true,
+            best.encoded.bytes,
+            best.encoded.plain_flate,
             best.decoded_len,
             graph.fontfile2_programs.contains(&program),
         )?;
@@ -2728,6 +2830,93 @@ mod tests {
             0
         );
         assert_eq!(document.write_compact()?, before);
+        Ok(())
+    }
+
+    fn make_font_unfiltered(document: &mut EditDocument, program: CowObjectHandle) -> Result<()> {
+        let bytes = document.decoded_stream_data(program)?.as_ref().to_vec();
+        let length =
+            i64::try_from(bytes.len()).map_err(|_| Error::Invalid("fixture font length".into()))?;
+        let OwnedObject::Stream { dictionary, data } = document.edit_handle(program)? else {
+            return Err(Error::Invalid("fixture font stream".into()));
+        };
+        dictionary.remove(b"Filter".as_slice());
+        dictionary.remove(b"DecodeParms".as_slice());
+        dictionary.insert(b"Length1".to_vec(), OwnedObject::Integer(length));
+        *data = StreamData::Owned(bytes.into());
+        Ok(())
+    }
+
+    fn compress_fixture_streams(document: &mut EditDocument) -> Result<()> {
+        let batcher = crate::stream_codec::FlateBatchEncoder::new(std::num::NonZeroUsize::MIN)?;
+        crate::flate::compress_unfiltered_streams(
+            document,
+            crate::FlateLevel::SIZE,
+            &mut crate::flate::FlateReuseCache::default(),
+            &batcher,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn unfiltered_font_table_stripping_beats_compression_alone() -> Result<()> {
+        let program = CowObjectHandle::Existing(ObjectId::new(7, 0));
+        let mut original = EditDocument::from_bytes(hayro_font_fixture_with_filter_array(false)?)?;
+        make_font_unfiltered(&mut original, program)?;
+        let input = original.write_compact()?;
+        let mut baseline = EditDocument::from_bytes(input.clone())?;
+        let mut document = EditDocument::from_bytes(input)?;
+        compress_fixture_streams(&mut baseline)?;
+        let stats = strip_font_editing_tables(&mut document, crate::FlateLevel::SIZE)?;
+        assert_eq!(stats.programs_optimized, 1);
+        assert_eq!(stats.decoded_table_bytes_removed, 8192);
+        compress_fixture_streams(&mut document)?;
+        let output = document.write_compact()?;
+        assert!(output.len() < baseline.write_compact()?.len());
+        let mut reparsed = EditDocument::from_bytes(output)?;
+        assert_eq!(
+            strip_font_editing_tables(&mut reparsed, crate::FlateLevel::SIZE)?.programs_optimized,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unfiltered_outline_probe_and_rewrite_beat_compression_alone() -> Result<()> {
+        let mut original = EditDocument::from_bytes(identity_cid_outline_fixture()?)?;
+        make_font_unfiltered(
+            &mut original,
+            CowObjectHandle::Existing(ObjectId::new(5, 0)),
+        )?;
+        let input = original.write_compact()?;
+        let mut baseline = EditDocument::from_bytes(input.clone())?;
+        let mut document = EditDocument::from_bytes(input)?;
+        compress_fixture_streams(&mut baseline)?;
+        let probe = probe_profitable_font_outline_subset(&document, crate::FlateLevel::SIZE)?
+            .ok_or_else(|| Error::Invalid("profitable unfiltered outline subset missing".into()))?;
+        let graph = collect_font_usage_graph(&document)?;
+        let stats = subset_font_outlines_after_dedup(
+            &mut document,
+            crate::FlateLevel::SIZE,
+            &graph,
+            Some(probe),
+        )?;
+        assert_eq!(stats.programs_glyph_subset, 1);
+        compress_fixture_streams(&mut document)?;
+        let output = document.write_compact()?;
+        assert!(output.len() < baseline.write_compact()?.len());
+        let reparsed = EditDocument::from_bytes(output)?;
+        let (used, _) = font_glyph_usage(&reparsed)?;
+        let (&program, gids) = used
+            .iter()
+            .next()
+            .ok_or_else(|| Error::Invalid("retained font missing".into()))?;
+        assert_eq!(gids, &BTreeSet::from([1, 2]));
+        let decoded = reparsed.decoded_stream_data(program)?;
+        let offsets = sfnt_glyph_offsets(decoded.as_ref())
+            .ok_or_else(|| Error::Invalid("subset loca missing".into()))?;
+        assert_eq!(offsets[3], offsets[4]);
+        assert!(offsets[3] > offsets[2]);
         Ok(())
     }
 
@@ -3687,6 +3876,13 @@ mod tests {
 
     #[test]
     fn shared_post_dedup_graph_survives_sparse_union_redirects() -> Result<()> {
+        for unfiltered in [false, true] {
+            verify_sparse_union_redirects(unfiltered)?;
+        }
+        Ok(())
+    }
+
+    fn verify_sparse_union_redirects(unfiltered: bool) -> Result<()> {
         use write_fonts::read::{FontRef, TableProvider};
 
         let mut document = EditDocument::from_bytes(identity_cid_duplicate_program_fixture()?)?;
@@ -3712,6 +3908,14 @@ mod tests {
             replace_font_program_data(&mut document, program, encoded, true, sparse.len(), true)?;
         }
 
+        if unfiltered {
+            for id in [5, 10] {
+                make_font_unfiltered(
+                    &mut document,
+                    CowObjectHandle::Existing(ObjectId::new(id, 0)),
+                )?;
+            }
+        }
         let dedup = crate::dedup::canonicalize_font_program_streams(&mut document)?;
         assert_eq!(dedup.duplicate_streams_detected, 0);
         let graph = collect_font_usage_graph(&document)?;
