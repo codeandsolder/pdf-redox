@@ -518,6 +518,8 @@ fn config_panel(s: &State) -> impl WidgetView<State> + use<> {
         }),
         flex_row(presets),
         flex_row(second_presets),
+        text_button("Restore after settings", State::restore_result_config)
+            .disabled(!s.can_restore_result_config()),
         portal(flex_col(fields).gap(5.px()).width(Dim::Stretch)).flex(1.0),
     ))
     .padding(6.px())
@@ -1182,6 +1184,7 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
         workspace.flex(1.0),
         workspace_footer(s),
         prose(summary),
+        s.result_config_status().map(prose),
         prose(s.display_status()),
     ))
     .gap(5.px())

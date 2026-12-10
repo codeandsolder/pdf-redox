@@ -67,8 +67,16 @@ impl ConfigEditor {
     }
 
     pub fn preset(&mut self, preset: Preset) {
-        self.value = preset.config();
+        self.replace(preset.config());
+    }
+
+    pub fn replace(&mut self, value: Config) {
+        self.value = value;
         self.drafts.clear();
+    }
+
+    pub fn matches(&self, value: &Config) -> bool {
+        &self.value == value && self.drafts.values().all(|(_, error)| error.is_none())
     }
 
     fn mutate(&mut self, key: FieldKey, mut edit: impl FnMut(ConfigField<'_>)) {

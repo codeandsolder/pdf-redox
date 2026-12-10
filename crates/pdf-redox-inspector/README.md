@@ -13,6 +13,11 @@ The separate output field defaults to the original filename with an
 `.optimized.pdf` suffix. Enter a fresh destination path and select **Save after**
 to write the result; opening a comparison file does not change this destination.
 The inspector never overwrites an existing file.
+The status below the workspace identifies whether the after PDF was generated
+with the current settings, with earlier settings, or opened externally.
+Editing settings while optimization runs does not change the configuration
+recorded for its result. **Restore after settings** restores the exact
+configuration that generated the result, including hidden-text overrides.
 
 ## Inspecting a page
 

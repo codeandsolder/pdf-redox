@@ -81,6 +81,7 @@ fn pick_samples(
             ticket: 0,
             side: Side::Before,
             tile: TileKey::at(index, scale, point),
+            sampling_extent: extent,
             point,
             previous: None,
         };

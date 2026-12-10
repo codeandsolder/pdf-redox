@@ -9,7 +9,7 @@ use crate::{
         difference::RenderedDifference,
     },
 };
-use pdf_redox::{HiddenTextFinding, ObjectId, cos_inspection::CosInspection};
+use pdf_redox::{Config, HiddenTextFinding, ObjectId, cos_inspection::CosInspection};
 use std::{collections::BTreeSet, path::PathBuf};
 use tokio::{
     runtime::Handle,
@@ -121,6 +121,7 @@ pub struct State {
     pub jump_revision: u64,
     pub revision: u64,
     pub report: Option<ReportView>,
+    result_config: Option<Box<Config>>,
     pub report_mode: ReportMode,
     pub report_include_inactive: bool,
     pub initial_after: Option<PathBuf>,
@@ -183,6 +184,7 @@ impl State {
             jump_revision: 0,
             revision: 0,
             report: None,
+            result_config: None,
             report_mode: ReportMode::Metrics,
             report_include_inactive: false,
             initial_after: None,
@@ -217,6 +219,29 @@ impl State {
                 self.busy = self.send(Request::Optimize(Box::new(config)));
             }
             Err(error) => self.status = error,
+        }
+    }
+
+    /// The after document is immutable until a successful replacement. Draft
+    /// settings can change even while its optimization is running.
+    pub fn result_config_status(&self) -> Option<&'static str> {
+        self.docs[Side::After.index()].as_ref()?;
+        Some(match &self.result_config {
+            Some(config) if self.config.matches(config) => "After: current optimizer settings",
+            Some(_) => "After: previous optimizer settings · optimize again to apply edits",
+            None => "After: external PDF · optimizer settings unknown",
+        })
+    }
+
+    pub fn can_restore_result_config(&self) -> bool {
+        self.result_config
+            .as_ref()
+            .is_some_and(|config| !self.config.matches(config))
+    }
+
+    pub fn restore_result_config(&mut self) {
+        if let Some(config) = &self.result_config {
+            self.config.replace(config.as_ref().clone());
         }
     }
 
@@ -809,6 +834,7 @@ impl State {
                         ticket: self.pick_ticket,
                         side,
                         tile,
+                        sampling_extent: page.sampling_extent,
                         point,
                         previous: self.selection,
                     }));
@@ -911,6 +937,7 @@ impl State {
         self.active = side;
         self.clamp_page();
         self.report = None;
+        self.result_config = None;
         self.status = format!("Opened {side:?}");
         self.invalidate();
         if side == Side::Before
@@ -923,10 +950,11 @@ impl State {
     pub fn receive(&mut self, reply: Reply) {
         match reply {
             Reply::Opened(side, info) => self.opened(side, info),
-            Reply::Optimized(info, report) => {
+            Reply::Optimized(info, config, report) => {
                 self.busy = false;
                 self.object_history[Side::After.index()] = ObjectHistory::default();
                 self.docs[1] = Some(info);
+                self.result_config = Some(config);
                 self.clamp_page();
                 self.report = match report {
                     Ok(report) => {
@@ -1062,6 +1090,56 @@ mod tests {
         assert!(
             matches!(rx.try_recv()?, Request::Save(path) if path == std::path::Path::new("export.pdf"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn result_settings_follow_the_completed_run_not_the_editable_draft()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.docs[0] = Some(document("original.pdf", 1));
+        assert_eq!(state.result_config_status(), None);
+        state.optimize();
+        let Request::Optimize(config) = rx.try_recv()? else {
+            return Err("expected optimizer request".into());
+        };
+        let original = config.as_ref().clone();
+        state
+            .config
+            .boolean(("Preservation", "links"), !original.preservation.links);
+        state.receive(Reply::Optimized(
+            document("result.pdf", 1),
+            config,
+            Err("report unavailable".to_owned()),
+        ));
+        assert!(state.can_restore_result_config());
+        assert_eq!(
+            state.result_config_status(),
+            Some("After: previous optimizer settings · optimize again to apply edits")
+        );
+        state.receive(Reply::Failed("another run failed".to_owned()));
+        assert!(state.can_restore_result_config());
+        state.restore_result_config();
+        assert_eq!(state.config.config()?, original);
+        assert!(!state.can_restore_result_config());
+        state.config.number(
+            ("Raster layout", "max_reconstructed_pixels"),
+            "-1".to_owned(),
+        );
+        assert!(state.can_restore_result_config());
+        state.restore_result_config();
+        assert_eq!(state.config.config()?, original);
+        state.receive(Reply::Opened(Side::After, document("external.pdf", 1)));
+        assert_eq!(
+            state.result_config_status(),
+            Some("After: external PDF · optimizer settings unknown")
+        );
+        assert!(!state.can_restore_result_config());
+        state.receive(Reply::Opened(Side::Before, document("new.pdf", 1)));
+        assert_eq!(state.result_config_status(), None);
         Ok(())
     }
 
@@ -1240,6 +1318,7 @@ mod tests {
         state.docs[0] = Some(info);
         state.pages[0] = Some(RenderedPage {
             inspection: inspection.clone(),
+            sampling_extent: inspection.extent,
             tiles: Vec::new(),
         });
         state.canvas_size = Size::new(1200.0, 800.0);
@@ -1349,6 +1428,7 @@ mod tests {
             Box::new(crate::worker::RenderResult {
                 pages: [
                     Some(RenderedPage {
+                        sampling_extent: inspection.extent,
                         inspection,
                         tiles: Vec::new(),
                     }),

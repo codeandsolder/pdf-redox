@@ -67,6 +67,7 @@ impl DocumentInfo {
 #[derive(Debug)]
 pub struct RenderedPage {
     pub inspection: Arc<PageInspection>,
+    pub sampling_extent: Rect,
     pub tiles: Vec<(TileKey, ImageBrush)>,
 }
 
@@ -82,6 +83,7 @@ pub struct PickRequest {
     pub ticket: u64,
     pub side: Side,
     pub tile: TileKey,
+    pub sampling_extent: Rect,
     pub point: Point,
     pub previous: Option<usize>,
 }
@@ -100,7 +102,7 @@ pub enum Request {
 #[derive(Debug)]
 pub enum Reply {
     Opened(Side, DocumentInfo),
-    Optimized(DocumentInfo, Result<Box<ReportView>, String>),
+    Optimized(DocumentInfo, Box<Config>, Result<Box<ReportView>, String>),
     Rendered(RenderKey, Box<RenderResult>),
     Object(u64, Side, ObjectId, Result<CosInspection, String>),
     Picked(u64, Side, usize, Result<Option<usize>, String>),
@@ -251,9 +253,10 @@ fn render(
     }
     let inspection = document.inspect(page_index)?;
     let page = &document.source.syntax().pages()[page_index];
+    let sampling_extent = sampling_extent.unwrap_or(inspection.extent);
     fill_tiles(
         page,
-        sampling_extent.unwrap_or(inspection.extent),
+        sampling_extent,
         keys,
         &mut document.tiles,
         document.clock,
@@ -278,7 +281,11 @@ fn render(
         };
         document.tiles.remove(&oldest);
     }
-    Ok(Some(RenderedPage { inspection, tiles }))
+    Ok(Some(RenderedPage {
+        inspection,
+        sampling_extent,
+        tiles,
+    }))
 }
 
 fn tile_image(bytes: Vec<u8>) -> ImageBrush {
@@ -510,13 +517,17 @@ fn pick_with(
         return Ok(None);
     };
     let cache = hayro::RenderCache::new();
-    let region = document.tiles.get(&request.tile).map_or_else(
-        || RasterRegion::containing(request.tile, inspection.extent),
-        |tile| tile.region,
-    );
+    // A render queued after the displayed frame can replace the cache entry
+    // with an edge group of a different extent. Pick the sampling layout
+    // attached to the frame, never whichever layout happens to be cached.
+    let region = RasterRegion::containing(request.tile, request.sampling_extent);
+    let cached = document
+        .tiles
+        .get(&request.tile)
+        .filter(|tile| tile.region == region);
     let probe = PixelProbe::new(region, request.tile, offset)?;
     let sample = |omit: Option<&PaintAddress>| probe.sample(page, &cache, omit, cutout);
-    let base_pixel = if let Some(tile) = document.tiles.get(&request.tile) {
+    let base_pixel = if let Some(tile) = cached {
         <[u8; 4]>::try_from(&tile.image.image.data.data()[offset..offset + 4])
             .map_err(|error| error.to_string())?
     } else {
@@ -684,6 +695,7 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
                     documents[1] = Some(document);
                     Reply::Optimized(
                         info,
+                        config,
                         ReportView::new(&report)
                             .map(Box::new)
                             .map_err(|error| error.to_string()),
@@ -825,6 +837,7 @@ pub mod tests {
             ticket: 0,
             side: Side::Before,
             tile,
+            sampling_extent: first.sampling_extent,
             point,
             previous: None,
         };
@@ -894,6 +907,32 @@ pub mod tests {
     }
 
     #[test]
+    fn picking_a_displayed_frame_survives_replacement_of_its_edge_group()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut document = comparison_document(300, 100, b"0 0 0 rg 10 10 20 20 re f")?;
+        let point = Point::new(20.0, 80.0);
+        let tile = TileKey::at(0, 1.0, point);
+        let displayed = render(&mut document, 0, &[tile], None)?.ok_or("missing page")?;
+        let request = PickRequest {
+            ticket: 0,
+            side: Side::Before,
+            tile,
+            sampling_extent: displayed.sampling_extent,
+            point,
+            previous: None,
+        };
+        let expected = pick(&mut document, &request)?.ok_or("paint not selected")?;
+        // Simulate a registered comparison rendered by the worker before
+        // the UI has consumed its reply and replaced its displayed frame.
+        let registered = Rect::new(0.0, 0.0, 700.0, 100.0);
+        render(&mut document, 0, &[tile], Some(registered))?;
+        assert_eq!(pick(&mut document, &request)?, Some(expected));
+        document.tiles.clear();
+        assert_eq!(pick(&mut document, &request)?, Some(expected));
+        Ok(())
+    }
+
+    #[test]
     fn grouped_raster_and_pixel_probes_agree_across_tile_boundaries()
     -> Result<(), Box<dyn std::error::Error>> {
         let source = SourcePdf::from_bytes(fixture()?)?;
@@ -911,6 +950,7 @@ pub mod tests {
                 ticket: 0,
                 side: Side::Before,
                 tile,
+                sampling_extent: document.inspect(0)?.extent,
                 point,
                 previous: None,
             };
@@ -951,6 +991,7 @@ pub mod tests {
                     ticket: 1,
                     side: Side::Before,
                     tile,
+                    sampling_extent: rendered.sampling_extent,
                     point,
                     previous: None,
                 },
