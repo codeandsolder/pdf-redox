@@ -75,6 +75,34 @@ fn property(parent: &DirectObjectTarget, name: &[u8]) -> DirectObjectTarget {
     child(parent, DirectPathStep::DictKey(name.to_vec()))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ResourceOwnerProperties {
+    resources: bool,
+    default_resources: bool,
+}
+
+impl ResourceOwnerProperties {
+    fn record(&mut self, step: &DirectPathStep) {
+        if let DirectPathStep::DictKey(key) = step {
+            match key.as_slice() {
+                b"Resources" => self.resources = true,
+                b"DR" => self.default_resources = true,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn accepts(self, key: &[u8]) -> bool {
+        match key {
+            b"Resources" => self.resources,
+            b"DR" => self.default_resources,
+            _ => false,
+        }
+    }
+}
+
+pub type ResourceOwnerPaths = BTreeMap<Vec<DirectPathStep>, ResourceOwnerProperties>;
+
 /// Page and annotation/field dictionaries retain their object identity.
 /// All intermediate resource dictionaries, maps, fonts, graphics states and
 /// content streams are copied only if a descendant actually changes.
@@ -85,6 +113,7 @@ pub struct ContentScopes {
     streams: BTreeSet<DirectObjectTarget>,
     type3_fonts: BTreeSet<DirectObjectTarget>,
     resources: BTreeSet<DirectObjectTarget>,
+    resource_owners: BTreeMap<ObjectHandle, ResourceOwnerPaths>,
     implicit_streams: BTreeSet<(DirectObjectTarget, Role)>,
     annotation_pages: BTreeMap<DirectObjectTarget, BTreeSet<DirectObjectTarget>>,
 }
@@ -108,6 +137,15 @@ impl Inventory<'_> {
         };
         if !role.accepts(self.document, &value)? {
             return Ok(());
+        }
+        if role == Role::Resources {
+            self.graph
+                .resource_owners
+                .entry(parent.root)
+                .or_default()
+                .entry(parent.path.clone())
+                .or_default()
+                .record(&step);
         }
         self.graph
             .incoming
@@ -280,6 +318,10 @@ impl ContentScopes {
             inventory.visit(&target, role)?;
         }
         Ok(inventory.graph)
+    }
+
+    pub fn resource_owners(&self, root: ObjectHandle) -> Option<&ResourceOwnerPaths> {
+        self.resource_owners.get(&root)
     }
 
     pub fn streams(&self) -> impl Iterator<Item = &DirectObjectTarget> {
