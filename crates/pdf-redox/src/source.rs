@@ -1026,17 +1026,17 @@ fn current_descendants(
 const MAX_DECODED_CONTENT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DECODED_CONTENT_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
-/// Recovery is appropriate for display, but recovered Flate bytes must not
+/// Recovery is appropriate for display, but recovered bytes must not
 /// become evidence that a glyph-use scan saw the entire original stream.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ContentDecodeMode {
     Recovering,
-    VerifiedFlate,
+    VerifiedLosslessFilters,
 }
 
 impl ContentDecodeMode {
     const fn satisfies(self, requested: Self) -> bool {
-        matches!(self, Self::VerifiedFlate) || matches!(requested, Self::Recovering)
+        matches!(self, Self::VerifiedLosslessFilters) || matches!(requested, Self::Recovering)
     }
 }
 
@@ -1461,13 +1461,16 @@ impl EditDocument {
         configuration.decode(self, stream.stream_bytes(self.source())?)
     }
 
-    /// Decode a stream used as lossless rewrite evidence, checking Flate
-    /// framing and predictor rows rather than accepting recovered output.
-    pub(crate) fn verified_flate_stream_value(&self, stream: &CurrentValue<'_>) -> Result<Vec<u8>> {
+    /// Decode a stream used as lossless rewrite evidence, checking complete lossless byte
+    /// filter members and predictor rows rather than accepting recovered output.
+    pub(crate) fn verified_lossless_stream_value(
+        &self,
+        stream: &CurrentValue<'_>,
+    ) -> Result<Vec<u8>> {
         Ok(InlineFilterConfiguration::from_stream(stream)?
             .pipeline(self)?
             .ok_or_else(|| Error::Invalid("invalid or unsupported stream filter pipeline".into()))?
-            .decode_with_verified_flate(self, stream.stream_bytes(self.source())?, None)?
+            .decode_with_complete_lossless_filters(self, stream.stream_bytes(self.source())?, None)?
             .into_owned())
     }
 
@@ -1522,19 +1525,19 @@ impl EditDocument {
         let encoded = stream.stream_bytes(self.source())?;
         let decoded = Arc::new(match mode {
             ContentDecodeMode::Recovering => configuration.decode(self, encoded)?,
-            ContentDecodeMode::VerifiedFlate => configuration
+            ContentDecodeMode::VerifiedLosslessFilters => configuration
                 .pipeline(self)?
                 .ok_or_else(|| {
                     Error::Invalid("invalid or unsupported stream filter pipeline".into())
                 })?
-                .decode_with_verified_flate(self, encoded, None)?
+                .decode_with_complete_lossless_filters(self, encoded, None)?
                 .into_owned(),
         });
         if let Some(id) = cache_id
             && decoded.capacity() <= MAX_DECODED_CONTENT_STREAM_BYTES
         {
             let mode = if unfiltered {
-                ContentDecodeMode::VerifiedFlate
+                ContentDecodeMode::VerifiedLosslessFilters
             } else {
                 mode
             };
@@ -3531,7 +3534,7 @@ mod tests {
         assert_eq!(recovered.as_slice(), original);
         assert!(
             document
-                .content_read_with_mode(corrupt, ContentDecodeMode::VerifiedFlate)
+                .content_read_with_mode(corrupt, ContentDecodeMode::VerifiedLosslessFilters)
                 .is_err()
         );
         assert!(Arc::ptr_eq(
@@ -3540,7 +3543,7 @@ mod tests {
         ));
         let ordinary = document.decoded_content_stream_data(valid)?;
         let Some(ContentRead::Bytes(verified)) =
-            document.content_read_with_mode(valid, ContentDecodeMode::VerifiedFlate)?
+            document.content_read_with_mode(valid, ContentDecodeMode::VerifiedLosslessFilters)?
         else {
             return Err(Error::Invalid("verified content not returned".into()));
         };
@@ -3550,7 +3553,7 @@ mod tests {
             &document.decoded_content_stream_data(valid)?
         ));
         let Some(ContentRead::Bytes(verified_again)) =
-            document.content_read_with_mode(valid, ContentDecodeMode::VerifiedFlate)?
+            document.content_read_with_mode(valid, ContentDecodeMode::VerifiedLosslessFilters)?
         else {
             return Err(Error::Invalid("verified content not cached".into()));
         };

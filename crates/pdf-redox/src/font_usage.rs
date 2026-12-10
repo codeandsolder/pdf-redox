@@ -81,7 +81,7 @@ fn cid_to_gid_mapping(
     if value.is_name(b"Identity") {
         return Ok(Some(CidToGidMapping::Identity));
     }
-    let Ok(decoded) = document.verified_flate_stream_value(&value) else {
+    let Ok(decoded) = document.verified_lossless_stream_value(&value) else {
         return Ok(None);
     };
     let (pairs, remainder) = decoded.as_chunks::<2>();
@@ -744,7 +744,7 @@ impl PlannedScan {
                 let Ok(content) = decoded_content_value_with_mode(
                     document,
                     contents,
-                    ContentDecodeMode::VerifiedFlate,
+                    ContentDecodeMode::VerifiedLosslessFilters,
                 ) else {
                     return Ok(true);
                 };
@@ -757,9 +757,10 @@ impl PlannedScan {
                 let Some(stream) = document.resolve_current_value(value)? else {
                     return Ok(true);
                 };
-                let Ok(content) =
-                    document.content_snapshot_with_mode(&stream, ContentDecodeMode::VerifiedFlate)
-                else {
+                let Ok(content) = document.content_snapshot_with_mode(
+                    &stream,
+                    ContentDecodeMode::VerifiedLosslessFilters,
+                ) else {
                     return Ok(true);
                 };
                 content

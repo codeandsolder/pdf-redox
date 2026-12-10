@@ -500,7 +500,7 @@ fn optimize_flate_streams_bounded(
             continue;
         }
         let Ok(decoded) = pipeline
-            .decode_with_verified_flate(document, raw, None)
+            .decode_with_complete_lossless_filters(document, raw, None)
             .map(std::borrow::Cow::into_owned)
         else {
             continue;
