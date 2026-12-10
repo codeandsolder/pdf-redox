@@ -704,9 +704,14 @@ fn analyze_page_content(
     for &page in pages {
         let verified = crate::content::verified_page_content(document, page)?;
         let complete_decode = verified.is_some();
-        let content = match verified {
-            Some(content) => content,
-            None => page_content(document, page)?,
+        let Some(content) = (match verified {
+            Some(content) => Some(content),
+            None => crate::content::content_evidence(page_content(document, page))?,
+        }) else {
+            out.representation
+                .record_unknown_page("unavailable-content");
+            out.page_incomplete_parse_count = out.page_incomplete_parse_count.saturating_add(1);
+            continue;
         };
         let resources = page_resources(document, page)?.unwrap_or_default();
         let mut classifier = crate::page_representation::begin_page_classifier(document, page)?;
@@ -724,7 +729,7 @@ fn analyze_page_content(
             out.representation
                 .record(classifier.finish(incomplete || !complete_decode));
         } else {
-            out.representation.record_unknown_page();
+            out.representation.record_unknown_page("missing-page-box");
         }
         out.page_instruction_count = out
             .page_instruction_count

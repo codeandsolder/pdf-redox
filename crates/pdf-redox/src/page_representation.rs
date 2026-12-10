@@ -64,9 +64,9 @@ impl PageRepresentationSummary {
         }
     }
 
-    pub fn record_unknown_page(&mut self) {
+    pub fn record_unknown_page(&mut self, reason: &'static str) {
         self.unknown_pages = self.unknown_pages.saturating_add(1);
-        *self.unknown_reasons.entry("missing-page-box").or_default() += 1;
+        *self.unknown_reasons.entry(reason).or_default() += 1;
     }
 
     pub const fn finish_document(&mut self) {
