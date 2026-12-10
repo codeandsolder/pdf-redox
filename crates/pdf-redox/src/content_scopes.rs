@@ -82,6 +82,7 @@ pub struct ContentScopes {
     roots: BTreeSet<DirectObjectTarget>,
     incoming: BTreeMap<DirectObjectTarget, BTreeSet<Binding>>,
     streams: BTreeSet<DirectObjectTarget>,
+    type3_fonts: BTreeSet<DirectObjectTarget>,
 }
 
 struct Inventory<'a> {
@@ -162,6 +163,7 @@ impl Inventory<'_> {
             Role::ExtGStateFont => self.bind(target, DirectPathStep::ArrayIndex(0), Role::Type3)?,
             Role::SoftMask => self.key(target, b"G", Role::Stream)?,
             Role::Type3 => {
+                self.graph.type3_fonts.insert(target.clone());
                 self.key(target, b"Resources", Role::Resources)?;
                 self.key(target, b"CharProcs", Role::CharProcs)?;
             }
@@ -269,6 +271,10 @@ impl ContentScopes {
 
     pub fn streams(&self) -> impl Iterator<Item = &DirectObjectTarget> {
         self.streams.iter()
+    }
+
+    pub fn type3_fonts(&self) -> impl Iterator<Item = &DirectObjectTarget> {
+        self.type3_fonts.iter()
     }
 
     /// Copy the closure of changed semantic nodes, then install all new

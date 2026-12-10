@@ -5831,6 +5831,10 @@ impl RasterTargetTransaction<'_> {
                 resources,
                 &content,
                 &applied.obsolete_resource_names,
+                match self.target {
+                    ContentTarget::Page(page) => Some(page),
+                    ContentTarget::Form(_) => None,
+                },
             )?;
             resources = updated;
             removed
