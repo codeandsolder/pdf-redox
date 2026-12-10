@@ -350,7 +350,7 @@ fn is_file_attachment_annotation(document: &EditDocument, value: CurrentValue<'_
 
 /// Remove file-attachment annotations and their popups, retaining every
 /// other annotation in its original order. Only materialize changed pages.
-pub(crate) fn drop_file_attachment_annotations(document: &mut EditDocument) -> Result<usize> {
+pub fn drop_file_attachment_annotations(document: &mut EditDocument) -> Result<usize> {
     let (pages, _) = preservation_page_tree_targets(document)?;
     let mut count = 0;
     for page in pages {

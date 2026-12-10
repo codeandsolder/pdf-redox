@@ -319,7 +319,7 @@ struct FormNode<'a> {
     scope: FormScope,
 }
 
-impl<'a> FormNode<'a> {
+impl FormNode<'_> {
     fn property(&self, key: &[u8], scope: FormScope) -> Option<Self> {
         let value = self.value.dictionary_entry(key)?;
         let mut target = self.target.clone();
@@ -332,7 +332,7 @@ impl<'a> FormNode<'a> {
     }
 }
 
-/// Plan field edits against the actual AcroForm hierarchy. Direct field
+/// Plan field edits against the actual `AcroForm` hierarchy. Direct field
 /// dictionaries and indirect field arrays use the same path representation.
 /// An inherited /FT applies until overridden by a descendant; track that
 /// finite context on indirect edges so cycles and aliased fields terminate.

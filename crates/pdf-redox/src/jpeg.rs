@@ -1,13 +1,13 @@
 use std::ops::Range;
 
 /// Byte-exact APP/COM locations. Entropy-coded bytes never enter this inventory.
-pub(crate) struct MetadataSegment {
+pub struct MetadataSegment {
     pub code: u8,
     pub range: Range<usize>,
     pub after_scan: bool,
 }
 
-pub(crate) struct JpegMetadata {
+pub struct JpegMetadata {
     pub segments: Vec<MetadataSegment>,
     pub eoi: Range<usize>,
 }
@@ -33,7 +33,7 @@ fn next_scan_marker(data: &[u8], mut position: usize) -> Option<usize> {
 
 /// Validate marker boundaries all the way to EOI, including progressive
 /// and other multi-scan JPEGs. Bytes after EOI are outside the marker stream.
-pub(crate) fn jpeg_metadata(data: &[u8]) -> Option<JpegMetadata> {
+pub fn jpeg_metadata(data: &[u8]) -> Option<JpegMetadata> {
     if !data.starts_with(&[0xff, 0xd8]) {
         return None;
     }
@@ -88,7 +88,7 @@ pub(crate) fn jpeg_metadata(data: &[u8]) -> Option<JpegMetadata> {
 }
 
 /// Append the portions of a source range not covered by ordered marker spans.
-pub(crate) fn append_excluding_markers<'a>(
+pub fn append_excluding_markers<'a>(
     output: &mut Vec<u8>,
     data: &[u8],
     range: Range<usize>,
