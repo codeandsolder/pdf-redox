@@ -459,6 +459,13 @@ struct OperandSpan {
     object: OperandObject,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DiagonalTextPaint {
+    object_start: usize,
+    strong: bool,
+    repeat_eligible: bool,
+}
+
 #[derive(Debug, Clone)]
 struct TextEvent {
     id: String,
@@ -472,6 +479,7 @@ struct TextEvent {
     initial_mechanism: Option<HiddenTextMechanism>,
     ordinary_show: bool,
     automatic_removal_allowed: bool,
+    diagonal: Option<DiagonalTextPaint>,
     actual_text: Option<String>,
     artifact: bool,
 }
@@ -521,6 +529,8 @@ struct PageScanner<'a> {
     page_image_bounds: Vec<Rect>,
     image_candidates: Vec<ImagePaintCandidate>,
     automatic_removal_allowed: bool,
+    purpose: ScanPurpose,
+    text_object_start: Option<usize>,
 }
 
 impl<'a> PageScanner<'a> {
@@ -560,6 +570,8 @@ impl<'a> PageScanner<'a> {
             page_image_bounds: Vec::new(),
             image_candidates: Vec::new(),
             automatic_removal_allowed: true,
+            purpose: ScanPurpose::Diagnostic,
+            text_object_start: None,
         }
     }
 
@@ -617,6 +629,47 @@ impl<'a> PageScanner<'a> {
         );
         let rect = self.combined_text_matrix().transform_rectangle(local)?;
         (rect.area().is_finite() && rect.area() > 1e-12).then_some(rect)
+    }
+
+    fn diagonal_paint(&self, ordinary_show: bool) -> Option<DiagonalTextPaint> {
+        if !matches!(self.purpose, ScanPurpose::Diagonal) {
+            return None;
+        }
+        let object_start = self.text_object_start?;
+        let mut paint = DiagonalTextPaint {
+            object_start,
+            strong: false,
+            repeat_eligible: false,
+        };
+        if !ordinary_show
+            || self.text.render_mode == 3
+            || self.optional_hidden()
+            || self.marked.iter().any(|state| state.actual_text.is_some())
+        {
+            return Some(paint);
+        }
+        let combined = self.combined_text_matrix();
+        let size = self.text.font_size.abs();
+        let effective_size = size * combined.c.hypot(combined.d);
+        let horizontal_scale = self.text.horizontal_scale / 100.0;
+        let x = combined.a * horizontal_scale;
+        let y = combined.b * horizontal_scale;
+        if !effective_size.is_finite() || !x.is_finite() || !y.is_finite() || x.hypot(y) <= 1.0e-12
+        {
+            return Some(paint);
+        }
+        let angle = y.atan2(x).to_degrees().rem_euclid(180.0);
+        let horizontal_distance = angle.min(180.0 - angle);
+        let axis_distance = horizontal_distance.min((90.0 - horizontal_distance).abs());
+        let diagonal = axis_distance + LARGE_DIAGONAL_TEXT_ANGLE_EPSILON_DEGREES
+            >= LARGE_DIAGONAL_TEXT_MIN_AXIS_ANGLE_DEGREES;
+        paint.strong = diagonal
+            && effective_size + LARGE_DIAGONAL_TEXT_SIZE_EPSILON_PT
+                >= LARGE_DIAGONAL_TEXT_STRONG_MIN_EFFECTIVE_SIZE_PT;
+        paint.repeat_eligible = diagonal
+            && effective_size + LARGE_DIAGONAL_TEXT_SIZE_EPSILON_PT
+                >= LARGE_DIAGONAL_TEXT_REPEAT_MIN_EFFECTIVE_SIZE_PT;
+        Some(paint)
     }
 
     fn show_text(&mut self, strings: &[Vec<u8>], tj_adjustments: &[f64], span_start: usize) {
@@ -690,6 +743,7 @@ impl<'a> PageScanner<'a> {
             initial_mechanism,
             ordinary_show,
             automatic_removal_allowed,
+            diagonal: self.diagonal_paint(ordinary_show),
             actual_text: self.marked_actual_text(),
             artifact: self.marked_artifact(),
         });
@@ -916,7 +970,9 @@ impl<'a> PageScanner<'a> {
             b"BT" => {
                 self.text.matrix = Matrix::default();
                 self.text.line_matrix = Matrix::default();
+                self.text_object_start = Some(span_start);
             }
+            b"ET" => self.text_object_start = None,
             b"Tf" => {
                 if self.operands.len() == 2
                     && let Some(font) = self.name_at(0)
@@ -1071,7 +1127,7 @@ impl<'a> PageScanner<'a> {
             b"W" | b"W*" => self.pending_clip = true,
             b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => self.finish_path(true),
             b"S" | b"s" | b"n" => self.finish_path(false),
-            b"Do" => self.draw_image(),
+            b"Do" if !matches!(self.purpose, ScanPurpose::Diagonal) => self.draw_image(),
             b"BMC" => self.begin_marked_content(false),
             b"BDC" => self.begin_marked_content(true),
             b"EMC" => {
@@ -1279,258 +1335,69 @@ const LARGE_DIAGONAL_TEXT_DENSE_PAGE_MIN_OCCURRENCES: usize = 8;
 const LARGE_DIAGONAL_TEXT_SIZE_EPSILON_PT: f64 = 0.01;
 const LARGE_DIAGONAL_TEXT_ANGLE_EPSILON_DEGREES: f64 = 0.01;
 
-#[derive(Debug, Clone)]
-struct LargeDiagonalTextObject {
-    start: usize,
-    saw_text: bool,
-    all_strong_qualify: bool,
-    all_repeat_qualify: bool,
-    payload: Vec<u8>,
-}
-
-#[derive(Debug, Clone)]
-struct LargeDiagonalTextCandidate {
-    range: (usize, usize),
+struct DiagonalCandidate<'a> {
+    object_start: usize,
+    shows: Vec<&'a TextEvent>,
+    payload: Vec<&'a [u8]>,
     strong: bool,
     repeat_eligible: bool,
-    payload: Vec<u8>,
 }
 
-#[derive(Debug, Default)]
-struct LargeDiagonalTextScanner {
-    graphics_ctm: Matrix,
-    graphics_stack: Vec<(Matrix, TextState)>,
-    text: TextState,
-    operands: Vec<OperandSpan>,
-    object: Option<LargeDiagonalTextObject>,
-    candidates: Vec<LargeDiagonalTextCandidate>,
-}
-
-impl LargeDiagonalTextScanner {
-    fn numbers(&self) -> Option<SmallVec<[f64; 6]>> {
-        let mut values = SmallVec::new();
-        for operand in &self.operands {
-            values.push(operand.object.number()?);
-        }
-        Some(values)
-    }
-
-    fn text_show_payload(&self, operator: &[u8]) -> Vec<u8> {
-        let mut payload = Vec::new();
-        let mut push = |bytes: Vec<u8>| {
-            if bytes.is_empty() {
-                return;
-            }
-            payload.push(0xff);
-            payload.extend_from_slice(&bytes);
-        };
-        match operator {
-            b"Tj" | b"'" => {
-                if let Some(bytes) = self
-                    .operands
-                    .first()
-                    .and_then(|operand| operand.object.as_string())
-                {
-                    push(bytes.to_vec());
-                }
-            }
-            b"TJ" => {
-                if let Some(array) = self
-                    .operands
-                    .first()
-                    .and_then(|operand| operand.object.as_array())
-                {
-                    for item in array {
-                        if let Some(bytes) = item.as_string() {
-                            push(bytes.to_vec());
-                        }
-                    }
-                }
-            }
-            b"\"" => {
-                if let Some(bytes) = self
-                    .operands
-                    .get(2)
-                    .and_then(|operand| operand.object.as_string())
-                {
-                    push(bytes.to_vec());
-                }
-            }
-            _ => {}
-        }
-        payload
-    }
-
-    fn show_metrics(&self) -> Option<(f64, f64)> {
-        let mut combined = self.graphics_ctm;
-        combined.concat(self.text.matrix);
-        let size = self.text.font_size.abs();
-        if !size.is_finite() || size <= 0.0 {
-            return None;
-        }
-        let effective_size = size * combined.c.hypot(combined.d);
-        let horizontal_scale_sign = if self.text.horizontal_scale.is_sign_negative() {
-            -1.0
-        } else {
-            1.0
-        };
-        let x = combined.a * horizontal_scale_sign;
-        let y = combined.b * horizontal_scale_sign;
-        if !effective_size.is_finite() || !x.is_finite() || !y.is_finite() || x.hypot(y) <= 1.0e-12
+fn diagonal_text_selection(events: &[TextEvent]) -> BTreeMap<usize, usize> {
+    let mut objects = BTreeMap::<usize, Vec<&TextEvent>>::new();
+    for event in events {
+        if let Some(paint) = event.diagonal
+            && !event.raw.is_empty()
         {
-            return None;
+            objects.entry(paint.object_start).or_default().push(event);
         }
-        let angle = y.atan2(x).to_degrees().rem_euclid(180.0);
-        let horizontal_distance = angle.min(180.0 - angle);
-        let axis_distance = horizontal_distance.min((90.0 - horizontal_distance).abs());
-        Some((effective_size, axis_distance))
     }
-
-    fn selected_ranges(&self) -> Vec<(usize, usize)> {
-        let mut repeated = HashMap::<&[u8], usize>::new();
-        for candidate in &self.candidates {
-            if candidate.repeat_eligible && !candidate.payload.is_empty() {
-                *repeated.entry(candidate.payload.as_slice()).or_default() += 1;
-            }
-        }
-        let medium_count = self
-            .candidates
-            .iter()
-            .filter(|candidate| candidate.repeat_eligible)
-            .count();
-        self.candidates
-            .iter()
-            .filter(|candidate| {
-                candidate.strong
-                    || (candidate.repeat_eligible
-                        && (medium_count >= LARGE_DIAGONAL_TEXT_DENSE_PAGE_MIN_OCCURRENCES
-                            || repeated
-                                .get(candidate.payload.as_slice())
-                                .copied()
-                                .unwrap_or_default()
-                                >= LARGE_DIAGONAL_TEXT_REPEAT_MIN_OCCURRENCES))
+    let candidates: Vec<_> = objects
+        .into_iter()
+        .filter_map(|(object_start, shows)| {
+            let strong = shows
+                .iter()
+                .all(|event| event.diagonal.is_some_and(|paint| paint.strong));
+            let repeat_eligible = shows
+                .iter()
+                .all(|event| event.diagonal.is_some_and(|paint| paint.repeat_eligible));
+            (strong || repeat_eligible).then(|| DiagonalCandidate {
+                object_start,
+                payload: shows.iter().map(|event| event.raw.as_slice()).collect(),
+                shows,
+                strong,
+                repeat_eligible,
             })
-            .map(|candidate| candidate.range)
-            .collect()
-    }
-
-    fn apply_operator(&mut self, operator: &[u8], span_start: usize, span_end: usize) {
-        match operator {
-            b"q" => self
-                .graphics_stack
-                .push((self.graphics_ctm, self.text.clone())),
-            b"Q" => {
-                if let Some((ctm, text)) = self.graphics_stack.pop() {
-                    self.graphics_ctm = ctm;
-                    self.text = text;
-                }
-            }
-            b"cm" => {
-                if let Some(values) = self.numbers().filter(|values| values.len() >= 6) {
-                    self.graphics_ctm.concat(Matrix::new(
-                        values[0], values[1], values[2], values[3], values[4], values[5],
-                    ));
-                }
-            }
-            b"BT" => {
-                self.text.matrix = Matrix::default();
-                self.text.line_matrix = Matrix::default();
-                self.object = Some(LargeDiagonalTextObject {
-                    start: span_start,
-                    saw_text: false,
-                    all_strong_qualify: true,
-                    all_repeat_qualify: true,
-                    payload: Vec::new(),
-                });
-            }
-            b"ET" => {
-                if let Some(object) = self.object.take()
-                    && object.saw_text
-                    && (object.all_strong_qualify || object.all_repeat_qualify)
-                {
-                    self.candidates.push(LargeDiagonalTextCandidate {
-                        range: (object.start, span_end),
-                        strong: object.all_strong_qualify,
-                        repeat_eligible: object.all_repeat_qualify,
-                        payload: object.payload,
-                    });
-                }
-            }
-            b"Tf" => {
-                if self.operands.len() >= 2
-                    && let Some(size) = self.operands[1].object.number()
-                {
-                    self.text.font_size = size;
-                }
-            }
-            b"Tz" => {
-                if let Some(scale) = self.numbers().and_then(|values| values.first().copied()) {
-                    self.text.horizontal_scale = scale;
-                }
-            }
-            b"Tm" => {
-                if let Some(values) = self.numbers().filter(|values| values.len() >= 6) {
-                    let matrix = Matrix::new(
-                        values[0], values[1], values[2], values[3], values[4], values[5],
-                    );
-                    self.text.matrix = matrix;
-                    self.text.line_matrix = matrix;
-                }
-            }
-            b"Td" | b"TD" => {
-                if let Some(values) = self.numbers().filter(|values| values.len() >= 2) {
-                    self.text.line_matrix.translate(values[0], values[1]);
-                    self.text.matrix = self.text.line_matrix;
-                }
-            }
-            b"T*" => self.text.matrix = self.text.line_matrix,
-            b"Tj" | b"TJ" | b"'" | b"\"" => {
-                let payload = self.text_show_payload(operator);
-                if payload.is_empty() {
-                    return;
-                }
-                let (strong, repeat_eligible) =
-                    self.show_metrics().map_or((false, false), |(size, axis)| {
-                        let diagonal = axis + LARGE_DIAGONAL_TEXT_ANGLE_EPSILON_DEGREES
-                            >= LARGE_DIAGONAL_TEXT_MIN_AXIS_ANGLE_DEGREES;
-                        (
-                            diagonal
-                                && size + LARGE_DIAGONAL_TEXT_SIZE_EPSILON_PT
-                                    >= LARGE_DIAGONAL_TEXT_STRONG_MIN_EFFECTIVE_SIZE_PT,
-                            diagonal
-                                && size + LARGE_DIAGONAL_TEXT_SIZE_EPSILON_PT
-                                    >= LARGE_DIAGONAL_TEXT_REPEAT_MIN_EFFECTIVE_SIZE_PT,
-                        )
-                    });
-                if let Some(object) = self.object.as_mut() {
-                    object.saw_text = true;
-                    object.all_strong_qualify &= strong;
-                    object.all_repeat_qualify &= repeat_eligible;
-                    object.payload.extend_from_slice(&payload);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl LargeDiagonalTextScanner {
-    fn instruction(&mut self, instruction: &hayro_syntax::content::Instruction<'_, '_>) {
-        if &instruction.operator[..] == b"BI" {
-            return;
-        }
-        read_instruction_operands(instruction, &mut self.operands);
-        let span = instruction.span();
-        self.apply_operator(&instruction.operator[..], span.start, span.end);
-        self.operands.clear();
-    }
-
-    fn scan(&mut self, input: &[u8]) -> Result<bool> {
-        crate::content_stream::visit_instructions(input, |instruction| {
-            self.instruction(instruction);
-            Ok(())
         })
+        .collect();
+    let mut repeated = HashMap::<&[&[u8]], usize>::new();
+    let mut medium_count = 0usize;
+    for candidate in &candidates {
+        if candidate.repeat_eligible {
+            medium_count = medium_count.saturating_add(1);
+            let count = repeated.entry(candidate.payload.as_slice()).or_default();
+            *count = count.saturating_add(1);
+        }
     }
+    candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.strong
+                || (candidate.repeat_eligible
+                    && (medium_count >= LARGE_DIAGONAL_TEXT_DENSE_PAGE_MIN_OCCURRENCES
+                        || repeated
+                            .get(candidate.payload.as_slice())
+                            .copied()
+                            .unwrap_or_default()
+                            >= LARGE_DIAGONAL_TEXT_REPEAT_MIN_OCCURRENCES))
+        })
+        .flat_map(|candidate| {
+            candidate
+                .shows
+                .iter()
+                .map(move |event| (event.span_start, candidate.object_start))
+        })
+        .collect()
 }
 
 struct OptionalContentState {
@@ -1605,10 +1472,6 @@ pub fn apply_hidden_text_policy(
     Ok(stats)
 }
 
-/// Remove self-contained large diagonal `BT..ET` text objects.
-///
-/// This is intentionally opt-in: it targets watermark/stamp-style text while
-/// preserving horizontal/vertical page text and mixed text objects.
 const fn pdf_token_delimiter(byte: u8) -> bool {
     matches!(
         byte,
@@ -1696,29 +1559,52 @@ fn may_contain_diagonal_text_transform(input: &[u8]) -> bool {
     false
 }
 
+fn diagonal_text_plan(
+    document: &EditDocument,
+    page: CowObjectHandle,
+    page_number: usize,
+    ocg: &OptionalContentState,
+    input: &[u8],
+) -> Result<TextEditPlan> {
+    let mut scanner = PageScanner::new(
+        page_number,
+        page_crop(document, page)?,
+        build_page_resources(document, page)?,
+        &ocg.off,
+        ocg.base_off,
+        &ocg.on,
+    );
+    scanner.purpose = ScanPurpose::Diagonal;
+    if scanner.scan(input)? {
+        return Ok(TextEditPlan::default());
+    }
+    plan_text_edits(input, &diagonal_text_selection(&scanner.text_events))
+}
+
+/// Select large diagonal text objects and remove their paint operands while
+/// retaining their persistent graphics/text state changes.
+///
+/// This is intentionally opt-in: it targets watermark/stamp-style text while
+/// preserving horizontal/vertical page text and mixed text objects.
 pub fn remove_large_diagonal_text(
     document: &mut EditDocument,
     pages: &[CowObjectHandle],
 ) -> Result<HiddenTextApplyStats> {
     let mut stats = HiddenTextApplyStats::default();
-    for &page in pages {
+    let ocg = optional_content_state(document)?;
+    for (index, &page) in pages.iter().enumerate() {
         let Some(decoded) = verified_page_content(document, page)? else {
             continue;
         };
         if !may_contain_diagonal_text_transform(&decoded) {
             continue;
         }
-        let mut scanner = LargeDiagonalTextScanner::default();
-        if scanner.scan(&decoded)? {
+        let plan = diagonal_text_plan(document, page, index + 1, &ocg, &decoded)?;
+        if plan.edits.is_empty() {
             continue;
         }
-        let mut ranges = scanner.selected_ranges();
-        if ranges.is_empty() {
-            continue;
-        }
-        ranges.sort_unstable();
-        stats.removed = stats.removed.saturating_add(ranges.len());
-        replace_page_content(document, page, remove_ranges(&decoded, &ranges))?;
+        stats.removed = stats.removed.saturating_add(plan.groups_removed);
+        replace_page_content(document, page, apply_content_edits(&decoded, plan.edits)?)?;
     }
     Ok(stats)
 }
@@ -1767,20 +1653,6 @@ pub fn prune_physically_hidden_text(
         result.rewritten_pages.insert(page);
     }
     Ok(result)
-}
-
-fn remove_ranges(input: &[u8], ranges: &[(usize, usize)]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(input.len());
-    let mut cursor = 0;
-    for &(start, end) in ranges {
-        let start = start.min(input.len()).max(cursor);
-        let end = end.min(input.len()).max(start);
-        output.extend_from_slice(&input[cursor..start]);
-        output.push(b' ');
-        cursor = end;
-    }
-    output.extend_from_slice(&input[cursor..]);
-    output
 }
 
 fn resolved_array(
@@ -2077,13 +1949,15 @@ struct TextPositionTrace {
 struct TextPositionUse {
     predecessors: SmallVec<[usize; 2]>,
     edit: Option<ContentEdit>,
+    group: Option<usize>,
+    observes_position: bool,
 }
 
 impl TextPositionTrace {
     fn record(
         &mut self,
         instruction: &hayro_syntax::content::Instruction<'_, '_>,
-        selected: &BTreeSet<usize>,
+        selected: &BTreeMap<usize, usize>,
     ) {
         let operator = &instruction.operator[..];
         let count = instruction.operands().len();
@@ -2138,39 +2012,59 @@ impl TextPositionTrace {
     fn show(
         &mut self,
         instruction: &hayro_syntax::content::Instruction<'_, '_>,
-        selected: &BTreeSet<usize>,
+        selected: &BTreeMap<usize, usize>,
     ) {
         use hayro_syntax::object::Object;
         let operator = &instruction.operator[..];
         let mut operands = instruction.operands();
         let count = operands.len();
         let quote = matches!(operator, b"'" | b"\"");
-        let valid = match operator {
-            b"Tj" | b"'" => count == 1 && matches!(operands.next(), Some(Object::String(_))),
-            b"TJ" => {
-                count == 1
-                    && matches!(operands.next(), Some(Object::Array(array)) if array.raw_iter().all(|item| matches!(item, HayroMaybeRef::NotRef(Object::String(_) | Object::Number(_)))))
-            }
+        let (valid, observes_position) = match operator {
+            b"Tj" | b"'" => match operands.next() {
+                Some(Object::String(string)) => (count == 1, !string.as_bytes().is_empty()),
+                _ => (false, true),
+            },
+            b"TJ" => match operands.next() {
+                Some(Object::Array(array)) if count == 1 => {
+                    let mut valid = true;
+                    let mut paints = false;
+                    for item in array.raw_iter() {
+                        match item {
+                            HayroMaybeRef::NotRef(Object::String(string)) => {
+                                paints |= !string.as_bytes().is_empty();
+                            }
+                            HayroMaybeRef::NotRef(Object::Number(_)) => {}
+                            _ => valid = false,
+                        }
+                    }
+                    (valid, paints)
+                }
+                _ => (false, true),
+            },
             b"\"" => {
-                count == 3
+                let valid = count == 3
                     && operands
                         .next()
                         .and_then(crate::content_stream::operand_number)
-                        .is_some()
+                        .is_some_and(f64::is_finite)
                     && operands
                         .next()
                         .and_then(crate::content_stream::operand_number)
-                        .is_some()
-                    && matches!(operands.next(), Some(Object::String(_)))
+                        .is_some_and(f64::is_finite);
+                match operands.next() {
+                    Some(Object::String(string)) => (valid, !string.as_bytes().is_empty()),
+                    _ => (false, true),
+                }
             }
-            _ => false,
+            _ => (false, true),
         };
         self.invalid |= !self.in_text || !valid;
         if quote && valid {
             self.current.clear();
         }
         let span = instruction.span();
-        let edit = if self.in_text && valid && selected.contains(&span.start) {
+        let group = selected.get(&span.start).copied();
+        let edit = if self.in_text && valid && group.is_some() {
             if quote {
                 instruction
                     .operand_spans()
@@ -2190,26 +2084,75 @@ impl TextPositionTrace {
         self.shows.push(TextPositionUse {
             predecessors: std::mem::take(&mut self.current),
             edit,
+            group,
+            observes_position,
         });
         self.current.push(index);
     }
 
-    fn finish(mut self) -> Vec<ContentEdit> {
+    fn finish(self) -> TextEditPlan {
         if self.invalid || self.in_text || !self.saved.is_empty() {
-            return Vec::new();
+            return TextEditPlan::default();
         }
-        let mut edits = Vec::new();
-        for (index, usage) in self.shows.into_iter().enumerate().rev() {
-            if !self.observed.contains(&index)
-                && let Some(edit) = usage.edit
-            {
-                edits.push(edit);
-            } else {
-                self.observed.extend(usage.predecessors);
+        let mut groups = BTreeMap::<usize, Vec<usize>>::new();
+        let mut required = vec![false; self.shows.len()];
+        let mut pending = self.observed.into_iter().collect::<Vec<_>>();
+        for (index, usage) in self.shows.iter().enumerate() {
+            if let Some(group) = usage.group {
+                groups.entry(group).or_default().push(index);
+            }
+            if usage.edit.is_none() && (usage.observes_position || usage.group.is_some()) {
+                pending.push(index);
             }
         }
-        edits
+        // Every live paint requires its producers. Requiring one member of
+        // a selected object requires all of its members, not just a suffix.
+        while let Some(index) = pending.pop() {
+            if required[index] {
+                continue;
+            }
+            required[index] = true;
+            let usage = &self.shows[index];
+            pending.extend(usage.predecessors.iter().copied());
+            if let Some(group) = usage.group
+                && let Some(members) = groups.remove(&group)
+            {
+                pending.extend(members);
+            }
+        }
+        let edits = self
+            .shows
+            .into_iter()
+            .zip(required)
+            .filter_map(|(usage, required)| if required { None } else { usage.edit })
+            .collect();
+        TextEditPlan {
+            edits,
+            groups_removed: groups.len(),
+        }
     }
+}
+
+#[derive(Default)]
+struct TextEditPlan {
+    edits: Vec<ContentEdit>,
+    groups_removed: usize,
+}
+
+fn plan_text_edits(input: &[u8], selected: &BTreeMap<usize, usize>) -> Result<TextEditPlan> {
+    if selected.is_empty() {
+        return Ok(TextEditPlan::default());
+    }
+    let mut trace = TextPositionTrace::default();
+    let incomplete = crate::content_stream::visit_instructions(input, |instruction| {
+        trace.record(instruction, selected);
+        Ok(())
+    })?;
+    Ok(if incomplete {
+        TextEditPlan::default()
+    } else {
+        trace.finish()
+    })
 }
 
 fn selected_text_edits(
@@ -2221,21 +2164,9 @@ fn selected_text_edits(
         .findings
         .into_iter()
         .filter(|finding| finding.ordinary_show && select(finding))
-        .map(|finding| finding.span_start)
-        .collect::<BTreeSet<_>>();
-    if selected.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut trace = TextPositionTrace::default();
-    let incomplete = crate::content_stream::visit_instructions(input, |instruction| {
-        trace.record(instruction, &selected);
-        Ok(())
-    })?;
-    Ok(if incomplete {
-        Vec::new()
-    } else {
-        trace.finish()
-    })
+        .map(|finding| (finding.span_start, finding.span_start))
+        .collect();
+    Ok(plan_text_edits(input, &selected)?.edits)
 }
 
 fn physical_hidden_edits(input: &[u8], scan: PageScan) -> Result<Vec<ContentEdit>> {
@@ -2265,6 +2196,7 @@ impl<'a> PhysicalHiddenTextScanner<'a> {
             shared_context.ocg.base_off,
             &shared_context.ocg.on,
         );
+        scanner.purpose = ScanPurpose::Physical;
         scanner.automatic_removal_allowed = page_allows_automatic_removal(document, page)?;
         Ok(Self { scanner })
     }
@@ -2288,6 +2220,7 @@ fn page_allows_automatic_removal(document: &EditDocument, page: CowObjectHandle)
 enum ScanPurpose {
     Diagnostic,
     Physical,
+    Diagonal,
 }
 
 fn scan_page(
@@ -2308,6 +2241,7 @@ fn scan_page(
         ocg.base_off,
         &ocg.on,
     );
+    scanner.purpose = purpose;
     scanner.automatic_removal_allowed = page_allows_automatic_removal(document, page)?;
     let complete = !scanner.scan(&content)?;
     if matches!(purpose, ScanPurpose::Diagnostic) {
@@ -2530,10 +2464,11 @@ mod tests {
         assert!(matches!(path, PathState::Rect(_)));
     }
 
-    fn large_diagonal_ranges(input: &[u8]) -> Vec<(usize, usize)> {
-        let mut scanner = LargeDiagonalTextScanner::default();
-        assert!(scanner.scan(input).is_ok());
-        scanner.selected_ranges()
+    fn large_diagonal_edits(input: &[u8]) -> Result<Vec<ContentEdit>> {
+        let document = hidden_text_fixture(input, b"", &[127; 4], b"")?;
+        let page = document.page_handles()?[0];
+        let ocg = optional_content_state(&document)?;
+        Ok(diagonal_text_plan(&document, page, 1, &ocg, input)?.edits)
     }
 
     #[test]
@@ -2557,27 +2492,26 @@ mod tests {
     }
 
     #[test]
-    fn large_diagonal_text_scanner_removes_watermark_like_text_object() {
+    fn large_diagonal_text_scanner_removes_watermark_like_text_object() -> Result<()> {
         let input =
             b"q 0.707106 0.707106 -0.707106 0.707106 0 0 cm BT /F1 48 Tf (PRELIMINARY) Tj ET Q";
-        let ranges = large_diagonal_ranges(input);
+        let ranges = large_diagonal_edits(input)?;
         assert_eq!(ranges.len(), 1);
-        assert_eq!(
-            &input[ranges[0].0..ranges[0].1],
-            b"BT /F1 48 Tf (PRELIMINARY) Tj ET"
-        );
+        assert_eq!(&input[ranges[0].start..ranges[0].end], b"(PRELIMINARY) Tj");
+        Ok(())
     }
 
     #[test]
-    fn large_diagonal_text_scanner_removes_repeated_medium_watermark() {
+    fn large_diagonal_text_scanner_removes_repeated_medium_watermark() -> Result<()> {
         let input = b"BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 0 0 Tm (user timestamp) Tj ET \
 BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 20 20 Tm (user timestamp) Tj ET \
 BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 40 40 Tm (user timestamp) Tj ET";
-        assert_eq!(large_diagonal_ranges(input).len(), 3);
+        assert_eq!(large_diagonal_edits(input)?.len(), 3);
+        Ok(())
     }
 
     #[test]
-    fn large_diagonal_text_scanner_removes_dense_medium_tiled_page() {
+    fn large_diagonal_text_scanner_removes_dense_medium_tiled_page() -> Result<()> {
         let input = b"BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 0 0 Tm (tile01) Tj ET \
 BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 10 10 Tm (tile02) Tj ET \
 BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 20 20 Tm (tile03) Tj ET \
@@ -2586,39 +2520,38 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 40 40 Tm (tile05) Tj ET \
 BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 50 50 Tm (tile06) Tj ET \
 BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 60 60 Tm (tile07) Tj ET \
 BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
-        assert_eq!(large_diagonal_ranges(input).len(), 8);
+        assert_eq!(large_diagonal_edits(input)?.len(), 8);
+        Ok(())
     }
 
     #[test]
-    fn large_diagonal_text_scanner_keeps_single_medium_diagonal_label() {
+    fn large_diagonal_text_scanner_keeps_single_medium_diagonal_label() -> Result<()> {
         let input = b"BT /F1 23.4 Tf 0.866025 0.5 -0.5 0.866025 0 0 Tm (C/NO:) Tj ET";
-        assert_eq!(large_diagonal_ranges(input), Vec::<(usize, usize)>::new());
+        assert_eq!(large_diagonal_edits(input)?, Vec::<ContentEdit>::new());
+        Ok(())
     }
 
     #[test]
-    fn large_diagonal_text_scanner_keeps_large_horizontal_and_vertical_text() {
+    fn large_diagonal_text_scanner_keeps_large_horizontal_and_vertical_text() -> Result<()> {
         let horizontal = b"BT /F1 72 Tf 1 0 0 1 0 0 Tm (TITLE) Tj ET";
         let vertical = b"BT /F1 72 Tf 0 1 -1 0 0 0 Tm (SIDE) Tj ET";
-        assert_eq!(
-            large_diagonal_ranges(horizontal),
-            Vec::<(usize, usize)>::new()
-        );
-        assert_eq!(
-            large_diagonal_ranges(vertical),
-            Vec::<(usize, usize)>::new()
-        );
+        assert_eq!(large_diagonal_edits(horizontal)?, Vec::<ContentEdit>::new());
+        assert_eq!(large_diagonal_edits(vertical)?, Vec::<ContentEdit>::new());
+        Ok(())
     }
 
     #[test]
-    fn large_diagonal_text_scanner_keeps_small_diagonal_text() {
+    fn large_diagonal_text_scanner_keeps_small_diagonal_text() -> Result<()> {
         let input = b"BT /F1 12 Tf 0.707106 0.707106 -0.707106 0.707106 0 0 Tm (label) Tj ET";
-        assert_eq!(large_diagonal_ranges(input), Vec::<(usize, usize)>::new());
+        assert_eq!(large_diagonal_edits(input)?, Vec::<ContentEdit>::new());
+        Ok(())
     }
 
     #[test]
-    fn large_diagonal_text_scanner_keeps_mixed_text_object() {
+    fn large_diagonal_text_scanner_keeps_mixed_text_object() -> Result<()> {
         let input = b"BT /F1 48 Tf 0.707106 0.707106 -0.707106 0.707106 0 0 Tm (DRAFT) Tj 1 0 0 1 0 0 Tm (keep) Tj ET";
-        assert_eq!(large_diagonal_ranges(input), Vec::<(usize, usize)>::new());
+        assert_eq!(large_diagonal_edits(input)?, Vec::<ContentEdit>::new());
+        Ok(())
     }
 
     #[test]
@@ -2640,11 +2573,23 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
     }
 
     #[test]
-    fn removes_non_overlapping_ranges_without_concatenating_tokens() {
+    fn checked_edits_preserve_token_boundaries_and_reject_overlap() -> Result<()> {
         assert_eq!(
-            remove_ranges(b"abc Tj 123 Tj xyz", &[(0, 6), (7, 13)]),
+            apply_content_edits(
+                b"abc Tj 123 Tj xyz",
+                vec![ContentEdit::remove(0, 6), ContentEdit::remove(7, 13)]
+            )?,
             b"    xyz"
         );
+        assert!(
+            apply_content_edits(
+                b"abcdef",
+                vec![ContentEdit::remove(0, 4), ContentEdit::remove(3, 5)]
+            )
+            .is_err()
+        );
+        assert!(apply_content_edits(b"abc", vec![ContentEdit::remove(0, 4)]).is_err());
+        Ok(())
     }
 
     fn event(
@@ -2665,6 +2610,7 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
             initial_mechanism: mechanism,
             ordinary_show: true,
             automatic_removal_allowed: true,
+            diagonal: None,
             actual_text: None,
             artifact: false,
         }
@@ -2714,7 +2660,7 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
         let mut pdf = ClassicPdfBuilder::new();
         pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
         pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
-        let mut page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> /XObject << /Im 6 0 R >> /ExtGState << /Zero << /ca 0 /CA 0 >> /Opaque << /ca 1 /CA 1 >> /AlmostZero << /ca 0.0001 /CA 0.0001 >> /AlmostOpaque << /ca 0.999 >> /Multiply << /BM /Multiply >> /Soft << /SMask << /S /Alpha /G 7 0 R >> >> /Overprint << /OP true >> >> >> ".to_vec();
+        let mut page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F 5 0 R /F1 5 0 R >> /XObject << /Im 6 0 R >> /ExtGState << /Zero << /ca 0 /CA 0 >> /Opaque << /ca 1 /CA 1 >> /AlmostZero << /ca 0.0001 /CA 0.0001 >> /AlmostOpaque << /ca 0.999 >> /Multiply << /BM /Multiply >> /Soft << /SMask << /S /Alpha /G 7 0 R >> >> /Overprint << /OP true >> >> >> ".to_vec();
         page.extend_from_slice(page_extra);
         page.extend_from_slice(b" >>");
         pdf.object(3, &page)?;
@@ -2839,6 +2785,63 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
                 .windows(6)
                 .any(|window| window == b"secret")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn diagonal_removal_preserves_persistent_text_state_and_quote_effects() -> Result<()> {
+        let input = b"BT /F 48 Tf 3 Tc 8 Tw 0 Tr 0.707106 0.707106 -0.707106 0.707106 0 0 Tm (DRAFT) Tj 2 4 (STAMP) \" ET BT 1 0 0 1 10 10 Tm (visible) Tj ET";
+        let mut document = hidden_text_fixture(input, b"", &[127; 4], b"")?;
+        let pages = document.page_handles()?;
+        let stats = remove_large_diagonal_text(&mut document, &pages)?;
+        assert_eq!(stats.removed, 1);
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        let rewritten = page_content(&output, output.page_handles()?[0])?;
+        assert_eq!(rewritten.as_slice(), b"BT /F 48 Tf 3 Tc 8 Tw 0 Tr 0.707106 0.707106 -0.707106 0.707106 0 0 Tm   2 4 () \" ET BT 1 0 0 1 10 10 Tm (visible) Tj ET");
+        Ok(())
+    }
+
+    #[test]
+    fn diagonal_removal_keeps_text_clipping_and_mixed_objects() -> Result<()> {
+        for input in [
+            b"BT /F 48 Tf 0.707106 0.707106 -0.707106 0.707106 0 0 Tm (DRAFT) Tj 4 Tr (clip) Tj ET 0 0 100 100 re f".as_slice(),
+            b"BT /F 48 Tf 0.707106 0.707106 -0.707106 0.707106 0 0 Tm (DRAFT) Tj 1 0 0 1 0 0 Tm (visible) Tj ET",
+            b"BT /Missing 48 Tf 0.707106 0.707106 -0.707106 0.707106 0 0 Tm (DRAFT) Tj ET",
+        ] {
+            let mut document = hidden_text_fixture(input, b"", &[127; 4], b"")?;
+            let pages = document.page_handles()?;
+            assert_eq!(remove_large_diagonal_text(&mut document, &pages)?.removed, 0);
+            assert_eq!(page_content(&document, pages[0])?.as_slice(), input);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_text_groups_propagate_liveness_to_independent_members() -> Result<()> {
+        let input = b"BT (a) Tj 1 0 0 1 0 0 Tm (b) Tj (visible) Tj ET";
+        let mut spans = Vec::new();
+        assert!(!crate::content_stream::visit_instructions(
+            input,
+            |instruction| {
+                if &instruction.operator[..] == b"Tj" {
+                    spans.push(instruction.span().start);
+                }
+                Ok(())
+            }
+        )?);
+        assert_eq!(spans.len(), 3);
+        let individual = plan_text_edits(
+            input,
+            &BTreeMap::from([(spans[0], spans[0]), (spans[1], spans[1])]),
+        )?;
+        assert_eq!(individual.groups_removed, 1);
+        assert_eq!(
+            apply_content_edits(input, individual.edits)?,
+            b"BT   1 0 0 1 0 0 Tm (b) Tj (visible) Tj ET"
+        );
+        let grouped = plan_text_edits(input, &BTreeMap::from([(spans[0], 0), (spans[1], 0)]))?;
+        assert_eq!(grouped.groups_removed, 0);
+        assert!(grouped.edits.is_empty());
         Ok(())
     }
 
