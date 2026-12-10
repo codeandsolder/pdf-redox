@@ -426,12 +426,11 @@ impl State {
         if self.tab == Tab::Objects
             && let Some(doc) = &self.docs[self.active.index()]
         {
-            self.object_rows.extend(
-                doc.objects
-                    .iter()
-                    .copied()
-                    .filter(|id| query.is_empty() || object_name(*id).contains(query)),
-            );
+            let reference_query = query.to_ascii_uppercase();
+            self.object_rows
+                .extend(doc.objects.iter().copied().filter(|id| {
+                    reference_query.is_empty() || object_name(*id).contains(&reference_query)
+                }));
         }
         if self.tab == Tab::Hidden {
             self.hidden_rows
@@ -1402,6 +1401,8 @@ mod tests {
             .ok_or("missing page reference")?;
 
         state.set_tab(Tab::Objects);
+        state.filter(object_name(catalog).to_ascii_lowercase());
+        assert_eq!(state.object_rows, [catalog]);
         state.filter(object_name(catalog));
         state.select_object_row(catalog);
         assert_eq!(state.object_rows, [catalog]);
