@@ -69,6 +69,8 @@ pub struct State {
     pub collapsed: BTreeSet<usize>,
     pub rows: Vec<(usize, usize)>,
     pub object_rows: Vec<ObjectId>,
+    pub hidden_rows: Vec<usize>,
+    pub report_rows: Vec<usize>,
     pub query: String,
     pub jump: Option<usize>,
     pub jump_revision: u64,
@@ -123,6 +125,8 @@ impl State {
             collapsed: BTreeSet::new(),
             rows: Vec::new(),
             object_rows: Vec::new(),
+            hidden_rows: Vec::new(),
+            report_rows: Vec::new(),
             query: String::new(),
             jump: None,
             jump_revision: 0,
@@ -251,6 +255,9 @@ impl State {
             self.pending_hidden = None;
             self.clear_selection();
             self.refresh();
+            if self.tab == Tab::Content {
+                self.browse_content(0);
+            }
             self.schedule();
         }
     }
@@ -268,8 +275,13 @@ impl State {
     pub fn refresh(&mut self) {
         self.rows.clear();
         self.object_rows.clear();
+        self.hidden_rows.clear();
+        self.report_rows.clear();
         let query = self.query.to_lowercase();
-        if let Some(page) = &self.pages[self.active.index()] {
+        let query = query.trim();
+        if self.tab == Tab::Paint
+            && let Some(page) = &self.pages[self.active.index()]
+        {
             let mut depths = Vec::with_capacity(page.inspection.nodes.len());
             let mut hidden = Vec::with_capacity(page.inspection.nodes.len());
             for (id, node) in page.inspection.nodes.iter().enumerate() {
@@ -283,19 +295,46 @@ impl State {
                     || (!query.is_empty()
                         && format!("{id} {:?} {}", node.kind, node.label)
                             .to_lowercase()
-                            .contains(&query))
+                            .contains(query))
                 {
                     self.rows.push((id, depth));
                 }
             }
         }
-        if let Some(doc) = &self.docs[self.active.index()] {
+        if self.tab == Tab::Objects
+            && let Some(doc) = &self.docs[self.active.index()]
+        {
             self.object_rows.extend(
                 doc.objects
                     .iter()
                     .copied()
-                    .filter(|id| query.is_empty() || object_name(*id).contains(&query)),
+                    .filter(|id| query.is_empty() || object_name(*id).contains(query)),
             );
+        }
+        if self.tab == Tab::Hidden {
+            self.hidden_rows
+                .extend(self.hidden.iter().enumerate().filter_map(|(i, finding)| {
+                    (query.is_empty()
+                        || format!(
+                            "page {} {:?} {:?} {:?} {} {} {}",
+                            finding.page_number,
+                            finding.category,
+                            finding.mechanism,
+                            finding.suggested_action,
+                            finding.text,
+                            finding.raw_hex,
+                            finding.id
+                        )
+                        .to_lowercase()
+                        .contains(query))
+                    .then_some(i)
+                }));
+        }
+        if self.tab == Tab::Report {
+            self.report_rows
+                .extend(self.report.iter().enumerate().filter_map(|(i, line)| {
+                    (query.is_empty() || line.to_lowercase().contains(query)).then_some(i)
+                }));
         }
         self.revision = self.revision.wrapping_add(1);
     }
@@ -322,12 +361,13 @@ impl State {
         let Some(node) = page.inspection.nodes.get(id) else {
             return;
         };
+        let mut parent = node.parent;
         self.selection = Some(id);
+        let changed_tab = self.tab != Tab::Paint;
         self.tab = Tab::Paint;
         self.object = None;
         self.details = None;
         if reveal {
-            let mut parent = node.parent;
             while let Some(p) = parent {
                 self.collapsed.remove(&p);
                 parent = page.inspection.nodes[p].parent;
@@ -336,6 +376,9 @@ impl State {
             self.refresh();
             self.jump = self.rows.iter().position(|(row, _)| *row == id);
             self.jump_revision = self.jump_revision.wrapping_add(1);
+        } else if changed_tab {
+            self.query.clear();
+            self.refresh();
         }
     }
 
@@ -366,10 +409,27 @@ impl State {
         else {
             return;
         };
-        self.content = Some(ContentView::new(stream, content.bytes.clone(), span));
+        let mut view = ContentView::new(stream, content.bytes.clone(), span);
+        view.hex = view.operators.is_empty() && !view.bytes.is_empty();
+        self.content = Some(view);
         self.set_tab(Tab::Content);
         self.jump = self.content.as_ref().and_then(ContentView::jump);
         self.jump_revision = self.jump_revision.wrapping_add(1);
+    }
+
+    pub fn browse_content(&mut self, stream: usize) {
+        if self.pages[self.active.index()]
+            .as_ref()
+            .is_none_or(|page| stream >= page.inspection.contents.len())
+        {
+            return;
+        }
+        let hex = self.content.as_ref().is_some_and(|content| content.hex);
+        self.selection = None;
+        self.show_content(stream, None);
+        if hex {
+            self.content_hex(true);
+        }
     }
 
     pub fn content_hex(&mut self, hex: bool) {
@@ -663,6 +723,9 @@ impl State {
                     if changed {
                         self.refresh();
                     }
+                    if self.tab == Tab::Content && self.content.is_none() {
+                        self.browse_content(0);
+                    }
                     self.apply_hidden_reveal();
                 }
             }
@@ -692,7 +755,7 @@ impl State {
                         self.hidden = findings;
                         self.hidden_scanned = true;
                         self.status = format!("{} hidden-text findings", self.hidden.len());
-                        self.revision = self.revision.wrapping_add(1);
+                        self.refresh();
                     }
                     Err(error) => self.status = error,
                 }
@@ -773,6 +836,28 @@ mod tests {
         assert_eq!(state.page_input, "3");
         state.go(1);
         assert_eq!(state.page_input, "2");
+        Ok(())
+    }
+
+    #[test]
+    fn report_filter_preserves_original_row_identity() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.report = vec![
+            "input_bytes".to_owned(),
+            "JPEG savings".to_owned(),
+            "jpeg count".to_owned(),
+        ];
+        state.set_tab(Tab::Report);
+        state.filter(" JPEG ".to_owned());
+        assert_eq!(state.report_rows, vec![1, 2]);
+        state.filter("unmatched".to_owned());
+        assert!(state.report_rows.is_empty());
+        state.set_tab(Tab::Paint);
+        state.set_tab(Tab::Report);
+        assert_eq!(state.report_rows, vec![0, 1, 2]);
         Ok(())
     }
 }

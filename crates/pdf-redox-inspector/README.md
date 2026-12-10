@@ -31,7 +31,10 @@ The inspector never overwrites an existing file.
 - Paint selection reveals the corresponding row and expands its ancestors.
   The COS tab lists indirect objects, lets you follow references, and shows
   dictionary and array entries without recursively traversing indirect cycles.
-- The Report tab contains the optimizer's structured report.
+- The Report tab contains the optimizer's structured report. Filter report lines
+  and hidden-text findings by text, categories or other displayed metadata.
+- Browse all interpreted decoded streams from the Source tab, with stream
+  identity, byte length, and navigation between streams.
 - Searchable configuration controls come from typed core `Config` declarations.
   Booleans, enum choices, numeric fields, optional PPI and category sets are
   edited directly. Hidden-text findings support per-occurrence keep/remove

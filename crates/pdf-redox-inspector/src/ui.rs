@@ -600,6 +600,9 @@ fn detail(s: &State) -> View {
 
 fn hidden_row(s: &mut State, index: usize) -> View {
     use pdf_redox::HiddenTextAction;
+    let Some(&index) = s.hidden_rows.get(index) else {
+        return label("").boxed();
+    };
     let Some(finding) = s.hidden.get(index) else {
         return label("").boxed();
     };
@@ -649,7 +652,39 @@ fn content_panel(s: &State) -> View {
         .as_ref()
         .map_or(0, crate::content_view::ContentView::len);
     let hex = s.content.as_ref().is_some_and(|content| content.hex);
+    let streams = s.pages[s.active.index()]
+        .as_ref()
+        .map_or(&[][..], |p| p.inspection.contents.as_slice());
+    let stream = s.content.as_ref().map_or(0, |content| content.stream);
+    let stream_info = streams.get(stream).map_or_else(
+        || "No decoded stream selected".to_owned(),
+        |content| {
+            format!(
+                "{:?} · {} · {} bytes",
+                content.source.kind,
+                content
+                    .source
+                    .object
+                    .map_or_else(|| "direct content".to_owned(), |id| object_name(id.into())),
+                content.bytes.len()
+            )
+        },
+    );
     flex_col((
+        flex_row((
+            text_button("Previous", move |s: &mut State| {
+                s.browse_content(stream.saturating_sub(1))
+            })
+            .disabled(stream == 0),
+            label(format!(
+                "Stream {} / {}",
+                if streams.is_empty() { 0 } else { stream + 1 },
+                streams.len()
+            )),
+            text_button("Next", move |s: &mut State| s.browse_content(stream + 1))
+                .disabled(stream + 1 >= streams.len()),
+        )),
+        prose(stream_info),
         checkbox("Hex bytes", hex, State::content_hex),
         text_button("Reveal selected paint", |s: &mut State| {
             if let Some(id) = s.selection {
@@ -687,11 +722,17 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
             .extent_revision(s.revision)
             .boxed(),
         Tab::Content => content_panel(s),
-        Tab::Hidden => virtual_scroll(s.hidden.len(), hidden_row)
+        Tab::Hidden => virtual_scroll(s.hidden_rows.len(), hidden_row)
             .extent_revision(s.revision)
             .boxed(),
-        Tab::Report => virtual_scroll(s.report.len(), |s: &mut State, i| {
-            prose(s.report.get(i).cloned().unwrap_or_default())
+        Tab::Report => virtual_scroll(s.report_rows.len(), |s: &mut State, i| {
+            prose(
+                s.report_rows
+                    .get(i)
+                    .and_then(|&row| s.report.get(row))
+                    .cloned()
+                    .unwrap_or_default(),
+            )
         })
         .extent_revision(s.revision)
         .boxed(),
@@ -708,6 +749,22 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
             .split_point(0.6)
             .boxed()
     };
+    let filter: View = if s.tab == Tab::Content {
+        label("Decoded page content").boxed()
+    } else {
+        let matches = match s.tab {
+            Tab::Paint => s.rows.len(),
+            Tab::Objects => s.object_rows.len(),
+            Tab::Hidden => s.hidden_rows.len(),
+            Tab::Report => s.report_rows.len(),
+            Tab::Content => 0,
+        };
+        flex_row((
+            text_input(s.query.clone(), State::filter).flex(1.0),
+            label(format!("{matches} rows")),
+        ))
+        .boxed()
+    };
     flex_col((
         label(format!("INSPECT · {:?}", s.active)),
         flex_row((
@@ -716,10 +773,10 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
             text_button("COS", |s: &mut State| s.set_tab(Tab::Objects))
                 .disabled(s.tab == Tab::Objects),
             text_button("Source", |s: &mut State| {
-                s.show_content(0, None);
+                s.browse_content(0);
             })
             .disabled(
-                s.tab == Tab::Content
+                (s.tab == Tab::Content && s.content.is_some())
                     || s.pages[s.active.index()]
                         .as_ref()
                         .is_none_or(|p| p.inspection.contents.is_empty()),
@@ -729,7 +786,7 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
             text_button("Hidden", State::review_hidden)
                 .disabled(s.tab == Tab::Hidden && s.hidden_scanned),
         )),
-        text_input(s.query.clone(), State::filter),
+        filter,
         flex_row((
             text_button("Catalog", move |s: &mut State| {
                 if let Some(id) = catalog {
