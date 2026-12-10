@@ -1,4 +1,7 @@
-use crate::stream_codec::{FlateBatchEncoder, set_plain_flate};
+use crate::source::CurrentValue;
+use crate::stream_codec::{
+    FilterPipeline, FlateBatchEncoder, InlineFilterConfiguration, set_plain_flate,
+};
 use crate::{ObjectHandle, Result};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
@@ -221,48 +224,24 @@ impl UnfilteredFlateCandidate {
 }
 
 fn collect_unfiltered_candidate(
-    document: &mut crate::EditDocument,
+    document: &crate::EditDocument,
     handle: ObjectHandle,
     level: crate::FlateLevel,
     reuse_cache: &mut FlateReuseCache,
 ) -> Result<Option<UnfilteredFlateCandidate>> {
-    let Some(object) = document.current_owned_object_cow(handle)? else {
+    let Some(stream) = document.current_value(handle)? else {
         return Ok(None);
     };
-    let crate::OwnedObject::Stream { dictionary, data } = object.as_ref() else {
+    let Some(pipeline) = safe_flate_pipeline(document, &stream)? else {
         return Ok(None);
     };
-    // External /F streams do not have their authoritative payload in the
-    // inline stream bytes. Never compress their fallback or strip filters.
-    if crate::stream_codec::has_external_file_stream_entries(dictionary)
-        || has_special_stream_type(document, dictionary)?
-    {
+    if !pipeline.is_unfiltered() {
+        // Even an empty encoded payload may belong to a nontrivial or
+        // malformed codec. Do not silently remove its filter dictionary.
         return Ok(None);
     }
-    let raw = data.bytes(document.source())?;
-    let has_filter = dictionary.get(b"Filter".as_slice()).is_some_and(|value| {
-        !matches!(
-            document.resolve_owned_value(value),
-            Ok(Some(crate::OwnedObject::Null) | None)
-        )
-    });
-    if raw.is_empty() {
-        drop(raw);
-        drop(object);
-        if has_filter {
-            let object = document.edit_handle(handle)?;
-            if let crate::OwnedObject::Stream { dictionary, data } = object {
-                dictionary.remove(b"Filter".as_slice());
-                dictionary.remove(b"DecodeParms".as_slice());
-                dictionary.remove(b"Length".as_slice());
-                *data = crate::StreamData::Owned(Vec::new().into());
-            }
-        }
-        return Ok(None);
-    }
-    if has_filter || raw.len() <= NEW_FLATE_FILTER_BYTES + MIN_ZLIB_WRAPPER_BYTES {
-        // Even the theoretical zero-byte DEFLATE payload cannot recover the
-        // added /Filter dictionary entry for a stream this small.
+    let raw = stream.stream_bytes(document.source())?;
+    if raw.len() <= NEW_FLATE_FILTER_BYTES + MIN_ZLIB_WRAPPER_BYTES {
         return Ok(None);
     }
 
@@ -276,9 +255,21 @@ fn collect_unfiltered_candidate(
     // If Hayro returned an owned buffer (e.g. decrypted bytes), preserve
     // that buffer for both compression passes instead of decrypting again.
     let raw = match raw {
-        std::borrow::Cow::Borrowed(_) => match data {
-            crate::StreamData::Source(id) => UnfilteredFlateInput::Source(*id),
-            crate::StreamData::Owned(_) => UnfilteredFlateInput::Overlay(handle),
+        std::borrow::Cow::Borrowed(_) => match &stream {
+            CurrentValue::Source(_, Some(id))
+            | CurrentValue::Owned(crate::OwnedObject::Stream {
+                data: crate::StreamData::Source(id),
+                ..
+            }) => UnfilteredFlateInput::Source(*id),
+            CurrentValue::Owned(crate::OwnedObject::Stream {
+                data: crate::StreamData::Owned(_),
+                ..
+            }) => UnfilteredFlateInput::Overlay(handle),
+            _ => {
+                return Err(crate::Error::Invalid(
+                    "unfiltered stream has no stable byte provenance".into(),
+                ));
+            }
         },
         std::borrow::Cow::Owned(bytes) => UnfilteredFlateInput::Decrypted(bytes),
     };
@@ -386,28 +377,28 @@ pub fn profitable_flate_recompression_len(
     crate::stream_codec::flate_capped_encoded_len(decoded, limit, level)
 }
 
-fn has_special_stream_type(
-    document: &crate::EditDocument,
-    dictionary: &crate::OwnedDictionary,
-) -> Result<bool> {
-    let Some(kind) = dictionary.get(b"Type".as_slice()) else {
-        return Ok(false);
+/// Flate admission is based on the complete validated current pipeline,
+/// never on key presence or a resolver that conflates cycles with null.
+fn safe_flate_pipeline<'a>(
+    document: &'a crate::EditDocument,
+    stream: &CurrentValue<'a>,
+) -> Result<Option<FilterPipeline<'a>>> {
+    if matches!(
+        stream
+            .resolved_entry(document, b"Type")?
+            .as_ref()
+            .and_then(CurrentValue::name),
+        Some(b"Metadata" | b"ObjStm" | b"XRef")
+    ) {
+        return Ok(None);
+    }
+    let Ok(config) = InlineFilterConfiguration::from_stream(stream) else {
+        return Ok(None);
     };
-    Ok(
-        matches!(document.resolve_owned_value(kind)?, Some(crate::OwnedObject::Name(name)) if matches!(name.as_slice(), b"Metadata" | b"ObjStm" | b"XRef")),
-    )
-}
-
-fn is_safe_lone_flate(
-    document: &crate::EditDocument,
-    dictionary: &crate::OwnedDictionary,
-) -> Result<bool> {
-    // Reuse the codec's definition of one Flate filter, including PDF's
-    // /Fl abbreviation, one-element filter arrays, and indirect names.
-    // An absent /Filter is eligible for initial compression, not recompression.
-    Ok(dictionary.contains_key(b"Filter".as_slice())
-        && crate::stream_codec::is_unfiltered_or_lone_flate(document, dictionary)?
-        && !has_special_stream_type(document, dictionary)?)
+    let Ok(Some(pipeline)) = config.pipeline(document) else {
+        return Ok(None);
+    };
+    Ok((pipeline.is_unfiltered() || pipeline.is_lone_flate()).then_some(pipeline))
 }
 
 struct FilteredFlateCandidate {
@@ -493,23 +484,25 @@ fn optimize_flate_streams_bounded(
     let mut staged_bytes = 0_usize;
     let mut stats = FlateOptimizationStats::default();
     for handle in document.reachable_streams()? {
-        let Some(object) = document.current_owned_object_cow(handle)? else {
+        let Some(stream) = document.current_value(handle)? else {
             continue;
         };
-        let crate::OwnedObject::Stream { dictionary, data } = object.as_ref() else {
+        let Some(pipeline) = safe_flate_pipeline(document, &stream)? else {
             continue;
         };
-        if !is_safe_lone_flate(document, dictionary)? {
+        if !pipeline.is_lone_flate() {
             continue;
         }
-        let raw_len = data.bytes(document.source())?.len();
-        drop(object);
+        let raw = stream.stream_bytes(document.source())?;
+        let raw_len = raw.len();
         if raw_len < MIN_FLATE_SAVINGS_BYTES + MIN_ZLIB_WRAPPER_BYTES {
-            // An RFC 1950 stream always needs at least six framing bytes.
-            // There is no possible encoding that clears the savings floor.
+            // A valid zlib stream cannot clear the required saving floor.
             continue;
         }
-        let Ok(decoded) = document.decoded_stream_data(handle) else {
+        let Ok(decoded) = pipeline
+            .decode(document, raw)
+            .map(std::borrow::Cow::into_owned)
+        else {
             continue;
         };
         let encoded = reuse_cache
@@ -579,12 +572,7 @@ fn flush_unfiltered_batch(
         }
         let object = document.edit_handle(candidate.handle)?;
         if let crate::OwnedObject::Stream { dictionary, data } = object {
-            dictionary.insert(
-                b"Filter".to_vec(),
-                crate::OwnedObject::Name(b"FlateDecode".to_vec()),
-            );
-            dictionary.remove(b"DecodeParms".as_slice());
-            dictionary.remove(b"Length".as_slice());
+            set_plain_flate(dictionary);
             *data = crate::StreamData::Owned(encoded.bytes.into());
             stats.streams_selected = stats.streams_selected.saturating_add(1);
             stats.estimated_savings_bytes = stats
@@ -716,7 +704,7 @@ mod tests {
     }
 
     fn assert_source_candidate_borrows(
-        document: &mut crate::EditDocument,
+        document: &crate::EditDocument,
         handle: ObjectHandle,
         level: crate::FlateLevel,
         expected_len: usize,
@@ -737,7 +725,7 @@ mod tests {
     }
 
     fn assert_overlay_candidate_borrows(
-        document: &mut crate::EditDocument,
+        document: &crate::EditDocument,
         handle: ObjectHandle,
         level: crate::FlateLevel,
     ) -> crate::Result<()> {
@@ -803,7 +791,7 @@ mod tests {
                     .into_iter()
                     .zip([compressible.len(), incompressible.len()])
                 {
-                    assert_source_candidate_borrows(&mut source, handle, level, expected_len)?;
+                    assert_source_candidate_borrows(&source, handle, level, expected_len)?;
 
                     // Store the unchanged source bytes as an owned COW payload
                     // to check both representations take the same encoder path.
@@ -819,7 +807,7 @@ mod tests {
                 }
 
                 for handle in handles {
-                    assert_overlay_candidate_borrows(&mut overlay, handle, level)?;
+                    assert_overlay_candidate_borrows(&overlay, handle, level)?;
                 }
 
                 let batcher = FlateBatchEncoder::new(
@@ -861,7 +849,7 @@ mod tests {
     fn newly_added_overlay_stream_borrows_payload_until_compression() -> crate::Result<()> {
         let source = vec![b'Q'; 2 * 1024 * 1024];
         let (mut document, handle) = external_stream_fixture(&[], false, &source)?;
-        assert_overlay_candidate_borrows(&mut document, handle, crate::FlateLevel::PROCESSING)?;
+        assert_overlay_candidate_borrows(&document, handle, crate::FlateLevel::PROCESSING)?;
         let stats = compress_unfiltered_streams(
             &mut document,
             crate::FlateLevel::PROCESSING,
@@ -890,7 +878,7 @@ mod tests {
             let (mut document, handle) = external_stream_fixture(&[], false, &source)?;
             let before = crate::writer::write_pdf(&document)?;
             let candidate = collect_unfiltered_candidate(
-                &mut document,
+                &document,
                 handle,
                 crate::FlateLevel::PROCESSING,
                 &mut FlateReuseCache::default(),
@@ -1030,7 +1018,7 @@ mod tests {
             let mut reuse = FlateReuseCache::default();
             assert!(
                 collect_unfiltered_candidate(
-                    &mut document,
+                    &document,
                     handle,
                     crate::FlateLevel::PROCESSING,
                     &mut reuse,
@@ -1084,8 +1072,7 @@ mod tests {
 
     #[test]
     fn empty_external_streams_preserve_their_filter_dictionary() -> crate::Result<()> {
-        // Empty ordinary Flate streams can drop their filters, but external
-        // streams cannot: their inline bytes are not the external payload.
+        // The empty inline fallback is not the external payload.
         let (mut document, handle) = external_stream_fixture(&[b"F"], true, b"")?;
         let before = document.current_owned_object(handle)?;
         let mut reuse = FlateReuseCache::default();
@@ -1097,6 +1084,66 @@ mod tests {
             &batcher,
         )?;
         assert_eq!(document.current_owned_object(handle)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn unfiltered_compression_preserves_invalid_filter_declarations() -> crate::Result<()> {
+        use crate::OwnedObject;
+        let payload = vec![b'X'; 8192];
+        for bytes in [payload.as_slice(), b"".as_slice()] {
+            let (mut document, handle) = external_stream_fixture(&[], false, bytes)?;
+            let alias = ObjectHandle::New(document.add_object(OwnedObject::Null));
+            *document.edit_handle(alias)? = OwnedObject::Reference(alias);
+            let batcher = FlateBatchEncoder::new(std::num::NonZeroUsize::MIN)?;
+            for filter in [
+                OwnedObject::Reference(alias),
+                OwnedObject::Name(b"UnknownFilter".to_vec()),
+                OwnedObject::array(vec![OwnedObject::Integer(1)]),
+                OwnedObject::Name(b"DCTDecode".to_vec()),
+            ] {
+                document
+                    .edit_handle(handle)?
+                    .as_dictionary_mut()
+                    .ok_or_else(|| {
+                        crate::Error::Invalid("missing fixture stream dictionary".into())
+                    })?
+                    .insert(b"Filter".to_vec(), filter);
+                let before = document.current_owned_object(handle)?;
+                let stats = compress_unfiltered_streams(
+                    &mut document,
+                    crate::FlateLevel::SIZE,
+                    &mut FlateReuseCache::default(),
+                    &batcher,
+                )?;
+                assert_eq!(stats.streams_selected, 0);
+                assert_eq!(document.current_owned_object(handle)?, before);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn logical_empty_filter_pipelines_are_compressed_losslessly() -> crate::Result<()> {
+        use crate::OwnedObject;
+        let payload = vec![b'Y'; 8192];
+        for filter in [OwnedObject::Null, OwnedObject::array(vec![])] {
+            let (mut document, handle) = external_stream_fixture(&[], false, &payload)?;
+            document
+                .edit_handle(handle)?
+                .as_dictionary_mut()
+                .ok_or_else(|| crate::Error::Invalid("missing fixture stream dictionary".into()))?
+                .insert(b"Filter".to_vec(), filter);
+            let batcher = FlateBatchEncoder::new(std::num::NonZeroUsize::MIN)?;
+            let stats = compress_unfiltered_streams(
+                &mut document,
+                crate::FlateLevel::SIZE,
+                &mut FlateReuseCache::default(),
+                &batcher,
+            )?;
+            assert_eq!(stats.streams_selected, 1);
+            assert_eq!(document.decoded_stream_data(handle)?, payload);
+        }
         Ok(())
     }
 
@@ -1457,11 +1504,12 @@ mod tests {
             let before = document
                 .current_owned_object(handle)?
                 .ok_or_else(|| crate::Error::Invalid("test stream missing".to_owned()))?;
-            let dictionary = before.as_dictionary().ok_or_else(|| {
-                crate::Error::Invalid("test stream missing dictionary".to_owned())
-            })?;
+            let stream = document
+                .current_value(handle)?
+                .ok_or_else(|| crate::Error::Invalid("test stream missing".into()))?;
             assert_eq!(
-                is_safe_lone_flate(&document, dictionary)?,
+                safe_flate_pipeline(&document, &stream)?
+                    .is_some_and(|pipeline| pipeline.is_lone_flate()),
                 expected_rewrite,
                 "eligibility case {case}"
             );
@@ -1581,7 +1629,7 @@ mod tests {
         reuse.insert(handle, crate::FlateLevel::PROCESSING, &raw, encoded.clone());
 
         let candidate = collect_unfiltered_candidate(
-            &mut cached,
+            &cached,
             handle,
             crate::FlateLevel::PROCESSING,
             &mut reuse,

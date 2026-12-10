@@ -955,8 +955,6 @@ mod tests {
     #[test]
     fn decoder_preserves_filter_slot_alignment_and_rejects_unknown_stages() -> Result<()> {
         use crate::test_support::ClassicPdfBuilder;
-        use std::fmt::Write as _;
-
         let mut pdf = ClassicPdfBuilder::new();
         pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
         pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
@@ -968,12 +966,13 @@ mod tests {
 
         // Two rows of three samples, encoded with the PNG Up filter.
         let encoded = encode_flate(&[2, 10, 20, 30, 2, 5, 6, 7], crate::FlateLevel::SIZE)?;
-        let mut ascii = String::new();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut ascii = Vec::with_capacity(encoded.len() * 2 + 1);
         for byte in encoded {
-            write!(&mut ascii, "{byte:02x}")?;
+            ascii.extend([HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]);
         }
-        ascii.push('>');
-        let ascii = ascii.as_bytes();
+        ascii.push(b'>');
+        let ascii = ascii.as_slice();
         let name = |value: &[u8]| OwnedObject::Name(value.to_vec());
         let params = OwnedObject::Dictionary(OwnedDictionary::from([
             (b"Predictor".to_vec(), OwnedObject::Integer(12)),

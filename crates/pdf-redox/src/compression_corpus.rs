@@ -1,6 +1,9 @@
 //! Extraction of real PDF stream payloads for Deflate benchmark corpora.
 
-use crate::{EditDocument, FlateLevel, ObjectHandle, OwnedDictionary, OwnedObject, Result};
+use crate::{
+    EditDocument, FlateLevel, ObjectHandle, Result, source::CurrentValue,
+    stream_codec::InlineFilterConfiguration,
+};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
@@ -70,78 +73,40 @@ pub struct CompressionSampleScanStats {
     pub candidates: usize,
 }
 
-fn resolved_name(
+fn sample_kind(
     document: &EditDocument,
-    dictionary: &OwnedDictionary,
-    key: &[u8],
-) -> Option<Vec<u8>> {
-    let value = dictionary.get(key)?;
-    match document.resolve_owned_value(value).ok().flatten()? {
-        OwnedObject::Name(name) => Some(name),
-        _ => None,
-    }
-}
-
-fn sample_kind(document: &EditDocument, dictionary: &OwnedDictionary) -> CompressionSampleKind {
-    let type_name = resolved_name(document, dictionary, b"Type");
-    let subtype = resolved_name(document, dictionary, b"Subtype");
-
-    if subtype.as_deref() == Some(b"Image") {
-        return CompressionSampleKind::Image;
-    }
-    if subtype.as_deref() == Some(b"Form") {
-        return CompressionSampleKind::Form;
-    }
-    if dictionary.contains_key(b"PatternType".as_slice()) {
-        return CompressionSampleKind::Pattern;
-    }
-    if matches!(
-        subtype.as_deref(),
-        Some(b"Type1C" | b"CIDFontType0C" | b"OpenType")
-    ) || dictionary.contains_key(b"Length1".as_slice())
-        || dictionary.contains_key(b"Length2".as_slice())
-        || dictionary.contains_key(b"Length3".as_slice())
+    stream: &CurrentValue<'_>,
+) -> Result<CompressionSampleKind> {
+    let type_value = stream.resolved_entry(document, b"Type")?;
+    let subtype_value = stream.resolved_entry(document, b"Subtype")?;
+    let type_name = type_value.as_ref().and_then(CurrentValue::name);
+    let subtype = subtype_value.as_ref().and_then(CurrentValue::name);
+    let has = |key| stream.dictionary_entry(key).is_some();
+    Ok(if subtype == Some(b"Image") {
+        CompressionSampleKind::Image
+    } else if subtype == Some(b"Form") {
+        CompressionSampleKind::Form
+    } else if has(b"PatternType".as_slice()) {
+        CompressionSampleKind::Pattern
+    } else if matches!(subtype, Some(b"Type1C" | b"CIDFontType0C" | b"OpenType"))
+        || has(b"Length1")
+        || has(b"Length2")
+        || has(b"Length3")
     {
-        return CompressionSampleKind::Font;
-    }
-    if dictionary.contains_key(b"N".as_slice())
-        && (dictionary.contains_key(b"Alternate".as_slice())
-            || dictionary.contains_key(b"Range".as_slice()))
-    {
-        return CompressionSampleKind::Icc;
-    }
-    if type_name.as_deref() == Some(b"Metadata") || subtype.as_deref() == Some(b"XML") {
-        return CompressionSampleKind::Metadata;
-    }
-    if type_name.as_deref() == Some(b"EmbeddedFile") {
-        return CompressionSampleKind::EmbeddedFile;
-    }
-    if type_name.as_deref() == Some(b"ObjStm") {
-        return CompressionSampleKind::ObjectStream;
-    }
-    if type_name.as_deref() == Some(b"XRef") {
-        return CompressionSampleKind::Xref;
-    }
-    CompressionSampleKind::Other
-}
-
-fn source_was_flate(document: &EditDocument, dictionary: &OwnedDictionary) -> bool {
-    let Some(filter) = dictionary.get(b"Filter".as_slice()) else {
-        return false;
-    };
-    let Ok(Some(filter)) = document.resolve_owned_value(filter) else {
-        return false;
-    };
-    match filter {
-        OwnedObject::Name(name) => matches!(name.as_slice(), b"FlateDecode" | b"Fl"),
-        OwnedObject::Array(values) if values.len() == 1 => values.first().is_some_and(|value| {
-            matches!(
-                document.resolve_owned_value(value),
-                Ok(Some(OwnedObject::Name(name))) if matches!(name.as_slice(), b"FlateDecode" | b"Fl")
-            )
-        }),
-        _ => false,
-    }
+        CompressionSampleKind::Font
+    } else if has(b"N") && (has(b"Alternate") || has(b"Range")) {
+        CompressionSampleKind::Icc
+    } else if type_name == Some(b"Metadata") || subtype == Some(b"XML") {
+        CompressionSampleKind::Metadata
+    } else if type_name == Some(b"EmbeddedFile") {
+        CompressionSampleKind::EmbeddedFile
+    } else if type_name == Some(b"ObjStm") {
+        CompressionSampleKind::ObjectStream
+    } else if type_name == Some(b"XRef") {
+        CompressionSampleKind::Xref
+    } else {
+        CompressionSampleKind::Other
+    })
 }
 
 // Convert all platform-sized counters without silently clamping values above 2^32.
@@ -215,17 +180,28 @@ pub fn visit_compression_sample_candidates(
     };
 
     for handle in handles {
-        let Some(OwnedObject::Stream { dictionary, data }) =
-            document.current_owned_object(handle)?
-        else {
+        let Some(stream) = document.current_value(handle)? else {
             continue;
         };
-        if !crate::stream_codec::is_unfiltered_or_lone_flate(&document, &dictionary)? {
+        let Ok(config) = InlineFilterConfiguration::from_stream(&stream) else {
+            stats.unsupported_filter_streams += 1;
+            continue;
+        };
+        let Ok(Some(pipeline)) = config.pipeline(&document) else {
+            stats.unsupported_filter_streams += 1;
+            continue;
+        };
+        let source_was_flate = pipeline.is_lone_flate();
+        if !source_was_flate && !pipeline.is_unfiltered() {
             stats.unsupported_filter_streams += 1;
             continue;
         }
-        let encoded_bytes = data.bytes(document.source())?.len();
-        let Ok(decoded) = document.decoded_stream_data(handle) else {
+        let encoded = stream.stream_bytes(document.source())?;
+        let encoded_bytes = encoded.len();
+        let Ok(decoded) = pipeline
+            .decode(&document, encoded)
+            .map(std::borrow::Cow::into_owned)
+        else {
             stats.decode_failures += 1;
             continue;
         };
@@ -240,8 +216,8 @@ pub fn visit_compression_sample_candidates(
 
         visitor(CompressionSampleCandidate {
             object: handle,
-            kind: sample_kind(&document, &dictionary),
-            source_was_flate: source_was_flate(&document, &dictionary),
+            kind: sample_kind(&document, &stream)?,
+            source_was_flate,
             encoded_bytes,
             decoded,
             decoded_sha256,
@@ -270,6 +246,44 @@ mod tests {
         let encoded = crate::stream_codec::encode_flate(&decoded, FlateLevel::PROCESSING)?;
         pdf.stream(4, b"/Filter /FlateDecode", &encoded)?;
         pdf.finish(1)
+    }
+
+    #[test]
+    fn extracts_only_validated_plain_deflate_inputs() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /Contents [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] >>",
+        )?;
+        pdf.stream(4, b"/Filter null", b"raw null")?;
+        pdf.stream(5, b"/Filter []", b"raw empty array")?;
+        pdf.stream(6, b"/Filter /UnknownFilter", b"unsupported")?;
+        pdf.stream(7, b"/Filter [/Fl] /DecodeParms [null null]", b"malformed")?;
+        let encoded = crate::stream_codec::encode_flate(b"valid flate", FlateLevel::SIZE)?;
+        pdf.stream(
+            8,
+            b"/Filter [/Fl] /DecodeParms [<< /Predictor 1 >>]",
+            &encoded,
+        )?;
+        let mut samples = Vec::new();
+        let stats = visit_compression_sample_candidates(pdf.finish(1)?, |sample| {
+            samples.push((sample.decoded, sample.source_was_flate));
+        })?;
+        samples.sort_unstable();
+        assert_eq!(stats.reachable_streams, 5);
+        assert_eq!(stats.unsupported_filter_streams, 2);
+        assert_eq!(stats.candidates, 3);
+        assert_eq!(
+            samples,
+            [
+                (b"raw empty array".to_vec(), false),
+                (b"raw null".to_vec(), false),
+                (b"valid flate".to_vec(), true),
+            ]
+        );
+        Ok(())
     }
 
     #[test]
