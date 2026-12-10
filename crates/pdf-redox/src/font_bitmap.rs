@@ -7,7 +7,6 @@
 
 use std::collections::BTreeSet;
 use write_fonts::{
-    FontBuilder,
     read::{FontRef, TableProvider},
     types::Tag,
 };
@@ -135,10 +134,8 @@ struct Strike {
 }
 impl Strike {
     fn glyph<'a>(&self, gid: u16, ebdt: &'a [u8]) -> Option<GlyphBitmap<'a>> {
-        self.subtables
-            .iter()
-            .find(|entry| gid >= entry.first && gid <= entry.last)?
-            .glyph(gid, ebdt)
+        let index = self.subtables.partition_point(|entry| entry.last < gid);
+        self.subtables.get(index)?.glyph(gid, ebdt)
     }
 }
 fn parse_variable_offsets(
@@ -189,7 +186,7 @@ fn parse_subtable(
     let fmt = u16_at(eblc, offset)?;
     let image_format = u16_at(eblc, offset + 2)?;
     let base = usize::try_from(u32_at(eblc, offset + 4)?).ok()?;
-    if first > last || !matches!(image_format, 1 | 2 | 5 | 6 | 7 | 8 | 9) {
+    if base < 4 || first > last || !matches!(image_format, 1 | 2 | 5 | 6 | 7 | 8 | 9) {
         return None;
     }
     // OpenType formats 3 and 4 are respectively obsolete and unsupported.
@@ -367,16 +364,35 @@ fn rebuild_strikes(
     ebdt: &[u8],
     strikes: &[Strike],
     live: &BTreeSet<u16>,
+    max_bytes: usize,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
+    let header_len = 8_usize.checked_add(strikes.len().checked_mul(48)?)?;
+    if header_len.checked_add(4)? > max_bytes {
+        return None;
+    }
     let mut new_eblc = eblc[..8].to_vec();
-    new_eblc.resize(8 + strikes.len().checked_mul(48)?, 0);
+    new_eblc.resize(header_len, 0);
     let mut new_ebdt = ebdt[..4].to_vec();
     for (strike_number, strike) in strikes.iter().enumerate() {
         let kept = required_bitmaps(strike, ebdt, live)?;
         let mut glyphs = Vec::new();
+        let mut projected = new_eblc.len().checked_add(new_ebdt.len())?;
         for gid in kept {
             if let Some(glyph) = strike.glyph(gid, ebdt) {
-                composite_components(glyph)?;
+                // Both singleton index formats have four-byte-aligned lengths.
+                // Bound the exact expanded size before copying bitmap payloads,
+                // including when many strikes alias the same original data.
+                let index_bytes = if glyph.shared_metrics.is_some() {
+                    20
+                } else {
+                    16
+                };
+                projected = projected
+                    .checked_add(8 + index_bytes)?
+                    .checked_add(glyph.bytes.len())?;
+                if projected > max_bytes {
+                    return None;
+                }
                 glyphs.push((gid, glyph));
             }
         }
@@ -431,6 +447,7 @@ pub fn subset_embedded_bitmaps(
     used_gids: &BTreeSet<u16>,
 ) -> Option<(Vec<u8>, usize)> {
     let font = FontRef::new(bytes).ok()?;
+    crate::font_subset::validated_tables(&font)?;
     let eblc = font.data_for_tag(EBLC)?;
     let eblc = eblc.as_bytes();
     let ebdt = font.data_for_tag(EBDT)?;
@@ -442,15 +459,10 @@ pub fn subset_embedded_bitmaps(
         return None;
     }
     let strikes = parse_strikes(eblc, ebdt, glyph_count)?;
-    let (new_eblc, new_ebdt) = rebuild_strikes(eblc, ebdt, &strikes, &live)?;
-    if new_eblc.len() + new_ebdt.len() >= eblc.len() + ebdt.len() {
-        return None;
-    }
-    let mut builder = FontBuilder::new();
-    builder.add_raw(EBLC, new_eblc);
-    builder.add_raw(EBDT, new_ebdt);
-    builder.copy_missing_tables(font);
-    let result = builder.build();
+    let max_bytes = eblc.len().checked_add(ebdt.len())?.checked_sub(1)?;
+    let (new_eblc, new_ebdt) = rebuild_strikes(eblc, ebdt, &strikes, &live, max_bytes)?;
+    let result =
+        crate::font_subset::replace_font_tables(bytes, [(EBLC, new_eblc), (EBDT, new_ebdt)])?;
     let output = FontRef::new(&result).ok()?;
     let out_eblc = output.data_for_tag(EBLC)?;
     let out_eblc = out_eblc.as_bytes();
@@ -482,6 +494,7 @@ pub fn subset_embedded_bitmaps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use write_fonts::FontBuilder;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -617,7 +630,7 @@ mod tests {
             let (eblc, ebdt) = fixture(index_fmt, image_fmt)?;
             let source = parse_strikes(&eblc, &ebdt, 4).ok_or("bitmap fixture or parse failed")?;
             let used = BTreeSet::from([2]);
-            let (new_eblc, new_ebdt) = rebuild_strikes(&eblc, &ebdt, &source, &used)
+            let (new_eblc, new_ebdt) = rebuild_strikes(&eblc, &ebdt, &source, &used, usize::MAX)
                 .ok_or("bitmap fixture or parse failed")?;
             let new =
                 parse_strikes(&new_eblc, &new_ebdt, 4).ok_or("bitmap fixture or parse failed")?;
@@ -669,7 +682,7 @@ mod tests {
             let original =
                 parse_strikes(&eblc, &ebdt, 4).ok_or("bitmap fixture or parse failed")?;
             let keep = BTreeSet::from([2]);
-            let (new_eblc, new_ebdt) = rebuild_strikes(&eblc, &ebdt, &original, &keep)
+            let (new_eblc, new_ebdt) = rebuild_strikes(&eblc, &ebdt, &original, &keep, usize::MAX)
                 .ok_or("bitmap fixture or parse failed")?;
             let result =
                 parse_strikes(&new_eblc, &new_ebdt, 4).ok_or("bitmap fixture or parse failed")?;
@@ -688,7 +701,7 @@ mod tests {
             let header = if fmt == 8 { 8 } else { 10 };
             ebdt[offset + header..offset + header + 2].copy_from_slice(&2u16.to_be_bytes());
             let source = parse_strikes(&eblc, &ebdt, 4).ok_or("bitmap fixture or parse failed")?;
-            assert!(rebuild_strikes(&eblc, &ebdt, &source, &keep).is_none());
+            assert!(rebuild_strikes(&eblc, &ebdt, &source, &keep, usize::MAX).is_none());
         }
         Ok(())
     }
@@ -705,8 +718,9 @@ mod tests {
             .ok_or("bitmap fixture or parse failed")?
             .shared_metrics
             .ok_or("bitmap fixture or parse failed")?;
-        let (new_eblc, new_ebdt) = rebuild_strikes(&eblc, &ebdt, &src, &BTreeSet::from([2]))
-            .ok_or("bitmap fixture or parse failed")?;
+        let (new_eblc, new_ebdt) =
+            rebuild_strikes(&eblc, &ebdt, &src, &BTreeSet::from([2]), usize::MAX)
+                .ok_or("bitmap fixture or parse failed")?;
         let dst = parse_strikes(&new_eblc, &new_ebdt, 4).ok_or("bitmap fixture or parse failed")?;
         let glyph = dst[0]
             .glyph(2, &new_ebdt)
@@ -714,6 +728,29 @@ mod tests {
         assert_eq!(glyph.bytes.len(), 0);
         assert_eq!(glyph.shared_metrics, Some(metrics));
         assert!(dst[0].glyph(1, &new_ebdt).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bitmap_reconstruction_rejects_malformed_unrelated_tables() -> TestResult {
+        let (eblc, ebdt) = fixture(1, 7)?;
+        let mut font = font_from_tables(eblc, ebdt);
+        let used = BTreeSet::from([2]);
+        assert!(subset_embedded_bitmaps(&font, &used).is_some());
+        // Append an unrelated table through the normal builder, then corrupt
+        // only its offset. The bitmap tables remain readable.
+        let mut builder = FontBuilder::new();
+        builder.copy_missing_tables(FontRef::new(&font)?);
+        builder.add_raw(Tag::new(b"name"), b"other table".as_slice());
+        font = builder.build();
+        let count = usize::from(u16_at(&font, 4).ok_or("table count")?);
+        let record = (0..count)
+            .map(|index| 12 + index * 16)
+            .find(|&offset| font.get(offset..offset + 4) == Some(b"name"))
+            .ok_or("name table")?;
+        assert!(subset_embedded_bitmaps(&font, &used).is_some());
+        put32(&mut font, record + 8, u32::MAX).ok_or("table offset")?;
+        assert!(subset_embedded_bitmaps(&font, &used).is_none());
         Ok(())
     }
 
