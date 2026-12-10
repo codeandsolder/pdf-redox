@@ -8,6 +8,7 @@ mod clock;
 mod compression_corpus;
 mod config;
 mod content;
+mod content_scopes;
 pub(crate) mod content_stream;
 mod cos_fingerprint;
 mod dead_paint;

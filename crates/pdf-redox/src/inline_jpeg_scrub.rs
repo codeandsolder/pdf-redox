@@ -3,11 +3,8 @@
 use crate::{
     EditDocument, ObjectHandle, OwnedDictionary, OwnedObject, Result, StreamData,
     content::decoded_content_value,
+    content_scopes::ContentScopes,
     content_stream::apply_replacements,
-    direct_object::{
-        DirectDictionaryView, DirectObjectTarget, DirectObjectVisitor, DirectPathStep,
-        DirectWalkControl, NameMapTargets, walk_direct_output_objects,
-    },
     jpeg::strip_jpeg_metadata,
     source::CurrentValue,
     stream_codec::{InlineFilterConfiguration, write_resolved_value},
@@ -247,225 +244,15 @@ fn scrub_content(
     Ok(Some((output, stats)))
 }
 
-/// A slot is the direct location of a semantic reference, while a target is
-/// the actual stream after resolving its aliases. Keep both: copying a stream
-/// must not redirect unrelated consumers of the original object.
-fn child(parent: &DirectObjectTarget, name: &[u8]) -> DirectObjectTarget {
-    let mut target = parent.clone();
-    target.path.push(DirectPathStep::DictKey(name.to_vec()));
-    target
-}
-
-type StreamSlots = BTreeMap<DirectObjectTarget, BTreeSet<DirectObjectTarget>>;
-
-#[derive(Default)]
-struct ContentInventory {
-    maps: NameMapTargets,
-    owners: BTreeSet<DirectObjectTarget>,
-}
-
-impl DirectObjectVisitor for ContentInventory {
-    fn visit_dictionary(
-        &mut self,
-        _document: &EditDocument,
-        root: ObjectHandle,
-        path: &[DirectPathStep],
-        dictionary: DirectDictionaryView<'_, '_>,
-    ) -> Result<DirectWalkControl> {
-        self.maps.record(root, path, dictionary);
-        if [b"Resources".as_slice(), b"DR", b"CharProcs", b"AP", b"G"]
-            .iter()
-            .any(|key| dictionary.raw_value(key).is_some())
-        {
-            self.owners.insert(DirectObjectTarget {
-                root,
-                path: path.to_vec(),
-            });
-        }
-        Ok(DirectWalkControl::Descend)
-    }
-
-    fn visit_source_stream_length(&self) -> bool {
-        false
-    }
-}
-
-#[derive(Clone, Copy)]
-enum StreamRole {
-    Form,
-    Pattern,
-    Content,
-}
-
-fn collect_stream(
-    document: &EditDocument,
-    slot: DirectObjectTarget,
-    role: StreamRole,
-    streams: &mut StreamSlots,
-) -> Result<()> {
-    let Some((target, value)) = slot.clone().resolve(document)? else {
-        return Ok(());
-    };
-    if !value.is_stream() {
-        return Ok(());
-    }
-    let eligible = match role {
-        StreamRole::Form => value.resolved_name_is(document, b"Subtype", b"Form")?,
-        StreamRole::Pattern => matches!(
-            value
-                .resolved_entry(document, b"PatternType")?
-                .and_then(|value| value.number()),
-            Some(crate::source::NumericValue::Integer(1))
-        ),
-        StreamRole::Content => true,
-    };
-    if eligible {
-        streams.entry(target).or_default().insert(slot);
-    }
-    Ok(())
-}
-
-fn collect_map_streams(
-    document: &EditDocument,
-    map: DirectObjectTarget,
-    role: StreamRole,
-    streams: &mut StreamSlots,
-) -> Result<()> {
-    let Some((map, value)) = map.resolve(document)? else {
-        return Ok(());
-    };
-    if let Some(entries) = value.dictionary_entries() {
-        for (name, _) in entries {
-            collect_stream(document, child(&map, name.as_ref()), role, streams)?;
-        }
-    }
-    Ok(())
-}
-
-fn collect_appearances(
-    document: &EditDocument,
-    owner: &DirectObjectTarget,
-    streams: &mut StreamSlots,
-) -> Result<()> {
-    let Some((map, value)) = child(owner, b"AP").resolve(document)? else {
-        return Ok(());
-    };
-    for key in [b"N".as_slice(), b"R", b"D"] {
-        if value.dictionary_entry(key).is_none() {
-            continue;
-        }
-        let slot = child(&map, key);
-        let Some((_, value)) = slot.clone().resolve(document)? else {
-            continue;
-        };
-        if value.is_stream() {
-            collect_stream(document, slot, StreamRole::Content, streams)?;
-        } else if value.is_dictionary() {
-            collect_map_streams(document, slot, StreamRole::Content, streams)?;
-        }
-    }
-    Ok(())
-}
-
-fn annotation_targets(
-    document: &EditDocument,
-    pages: &[DirectObjectTarget],
-) -> Result<BTreeSet<DirectObjectTarget>> {
-    let mut annotations = BTreeSet::new();
-    for page in pages {
-        let Some((array, value)) = child(page, b"Annots").resolve(document)? else {
-            continue;
-        };
-        if let Some(items) = value.array_items() {
-            for (index, _) in items.enumerate() {
-                let mut target = array.clone();
-                target.path.push(DirectPathStep::ArrayIndex(index));
-                if let Some((target, value)) = target.resolve(document)?
-                    && value.is_dictionary()
-                {
-                    annotations.insert(target);
-                }
-            }
-        }
-    }
-    Ok(annotations)
-}
-
-fn content_stream_slots(
-    document: &EditDocument,
-    pages: &[DirectObjectTarget],
-) -> Result<StreamSlots> {
-    let mut inventory = ContentInventory::default();
-    walk_direct_output_objects(document, &mut inventory)?;
-    let maps = inventory.maps.finish(document)?;
-    let annotations = annotation_targets(document, pages)?;
-    let mut streams = StreamSlots::new();
-    for owner in inventory.owners {
-        if maps.contains(&owner) {
-            continue;
-        }
-        let Some(value) = owner.current(document)? else {
-            continue;
-        };
-        for key in [b"Resources".as_slice(), b"DR"] {
-            if value.dictionary_entry(key).is_none() {
-                continue;
-            }
-            let Some((resources, _)) = child(&owner, key).resolve(document)? else {
-                continue;
-            };
-            for (key, role) in [
-                (b"XObject".as_slice(), StreamRole::Form),
-                (b"Pattern".as_slice(), StreamRole::Pattern),
-            ] {
-                collect_map_streams(document, child(&resources, key), role, &mut streams)?;
-            }
-        }
-        if value.resolved_name_is(document, b"Subtype", b"Type3")? {
-            collect_map_streams(
-                document,
-                child(&owner, b"CharProcs"),
-                StreamRole::Content,
-                &mut streams,
-            )?;
-        }
-        if value.dictionary_entry(b"AP").is_some()
-            && (annotations.contains(&owner)
-                || value.resolved_name_is(document, b"Type", b"Annot")?
-                || value.resolved_name_is(document, b"Subtype", b"Widget")?)
-        {
-            collect_appearances(document, &owner, &mut streams)?;
-        }
-        if value.resolved_name_is(document, b"S", b"Alpha")?
-            || value.resolved_name_is(document, b"S", b"Luminosity")?
-        {
-            collect_stream(
-                document,
-                child(&owner, b"G"),
-                StreamRole::Content,
-                &mut streams,
-            )?;
-        }
-    }
-    Ok(streams)
-}
-
-struct StreamRewrite {
-    target: DirectObjectTarget,
-    slots: BTreeSet<DirectObjectTarget>,
-    object: OwnedObject,
-    stats: InlineJpegStats,
-}
-
-/// Plan before mutating, then allocate one replacement per shared stream.
-/// Redirect slots in copied enclosing streams rather than in their old
-/// dictionaries, preserving unrelated consumers of the original stream.
+/// Rewrite only content reached through semantic page/resource/appearance
+/// bindings. The graph copies changed streams and their affected ancestors.
 pub fn scrub_inline_jpegs(
     document: &mut EditDocument,
     aggressive: bool,
 ) -> Result<InlineJpegStats> {
     let mut stats = InlineJpegStats::default();
-    let (page_targets, _) = crate::preservation::preservation_page_tree_targets(document)?;
+    let (page_targets, page_tree_nodes) =
+        crate::preservation::preservation_page_tree_targets(document)?;
     let mut pages = Vec::new();
     for page in &page_targets {
         let Some(value) = page.current(document)? else {
@@ -481,8 +268,9 @@ pub fn scrub_inline_jpegs(
             pages.push((page.clone(), output, delta));
         }
     }
-    let mut plans = Vec::new();
-    for (target, slots) in content_stream_slots(document, &page_targets)? {
+    let scopes = ContentScopes::collect(document, &page_targets, &page_tree_nodes)?;
+    let mut replacements = BTreeMap::new();
+    for target in scopes.streams() {
         let Some(value) = target.current(document)? else {
             continue;
         };
@@ -497,38 +285,16 @@ pub fn scrub_inline_jpegs(
         };
         dictionary.remove(b"Filter".as_slice());
         dictionary.remove(b"DecodeParms".as_slice());
-        plans.push(StreamRewrite {
-            target,
-            slots,
-            stats: delta,
-            object: OwnedObject::Stream {
+        replacements.insert(
+            target.clone(),
+            OwnedObject::Stream {
                 dictionary,
                 data: StreamData::Owned(output.into()),
             },
-        });
+        );
+        stats.add(delta);
     }
-
-    let mut copies = BTreeMap::new();
-    let mut redirects = Vec::new();
-    for plan in plans {
-        let replacement = ObjectHandle::New(document.add_object(plan.object));
-        if plan.target.path.is_empty() {
-            copies.insert(plan.target.root, replacement);
-        }
-        redirects.extend(plan.slots.into_iter().map(|slot| (slot, replacement)));
-        stats.add(plan.stats);
-    }
-    for (mut slot, replacement) in redirects {
-        if let Some(&copy) = copies.get(&slot.root) {
-            slot.root = copy;
-        }
-        let Some(value) = slot.edit(document)? else {
-            return Err(crate::Error::Invalid(
-                "inline JPEG content binding disappeared".into(),
-            ));
-        };
-        *value = OwnedObject::Reference(replacement);
-    }
+    scopes.replace_streams(document, replacements)?;
     for (page, output, delta) in pages {
         let stream = ObjectHandle::New(document.add_object(OwnedObject::Stream {
             dictionary: OwnedDictionary::new(),
@@ -760,7 +526,10 @@ mod tests {
     fn shared_semantic_streams_are_scrubbed_without_mutating_other_consumers() -> Result<()> {
         let content = inline(b"/F /DCT", JPEG);
         let mut pdf = ClassicPdfBuilder::new();
-        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R /Private 6 0 R >>")?;
+        pdf.object(
+            1,
+            b"<< /Type /Catalog /Pages 2 0 R /Private 6 0 R /PrivateResources 5 0 R >>",
+        )?;
         pdf.object(2, b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>")?;
         pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources 5 0 R /Contents [7 0 R 8 0 R] /Annots [9 0 R] >>")?;
         pdf.object(4, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources 5 0 R /Contents 7 0 R >>")?;
@@ -793,9 +562,21 @@ mod tests {
             .current_value(ObjectHandle::Existing(ObjectId::new(6, 0)))?
             .ok_or_else(|| Error::Invalid("private stream missing".into()))?;
         assert_eq!(document.content_snapshot(&original)?.as_slice(), content);
+        let private_resources = document
+            .current_value(ObjectHandle::Existing(ObjectId::new(5, 0)))?
+            .ok_or_else(|| Error::Invalid("private resource map missing".into()))?;
+        let original_binding = private_resources
+            .resolved_entry(&document, b"XObject")?
+            .and_then(|map| map.dictionary_entry(b"F"))
+            .and_then(|value| value.reference());
+        assert_eq!(
+            original_binding,
+            Some(ObjectHandle::Existing(ObjectId::new(6, 0)))
+        );
         let mut rewritten = EditDocument::from_bytes(document.write_compact()?)?;
-        let (pages, _) = crate::preservation::preservation_page_tree_targets(&rewritten)?;
-        for (target, _) in content_stream_slots(&rewritten, &pages)? {
+        let (pages, nodes) = crate::preservation::preservation_page_tree_targets(&rewritten)?;
+        let scopes = ContentScopes::collect(&rewritten, &pages, &nodes)?;
+        for target in scopes.streams() {
             let stream = target
                 .current(&rewritten)?
                 .ok_or_else(|| Error::Invalid("content stream missing".into()))?;
