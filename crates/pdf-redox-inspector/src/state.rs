@@ -984,13 +984,13 @@ mod tests {
         let (requests, _rx) = tokio::sync::mpsc::unbounded_channel();
         let (_, replies) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::new(runtime.handle().clone(), requests, replies);
-        state.report = Some(ReportView::new(&pdf_redox::OptimizationReport {
-            jpeg_entropy_streams_considered: 12,
-            jpeg_entropy_streams_optimized: 5,
-            ..pdf_redox::OptimizationReport::default()
-        })?);
+        let fixture = crate::worker::tests::fixture()?;
+        let (_, mut report) = pdf_redox::optimize_pdf(&fixture, &pdf_redox::Config::default())?;
+        report.jpeg_entropy_streams_considered = 12;
+        report.jpeg_entropy_streams_optimized = 5;
+        state.report = Some(ReportView::new(&report)?);
         state.set_tab(Tab::Report);
-        state.filter(" JPEG ".to_owned());
+        state.filter(" JPEG_ENTROPY_STREAMS ".to_owned());
         let report = state.report.as_ref().ok_or("report missing")?;
         let visible = state
             .report_rows

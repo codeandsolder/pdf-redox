@@ -22,7 +22,7 @@ pub enum AnnotationPolicy {
 crate::config_schema::config_struct! {
     group "Preservation";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "public preservation switches are independent serialized policy fields"
@@ -146,13 +146,12 @@ impl Default for PreservationConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", tag = "mode")]
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 /// Raster-image optimization policy for the selected output profile.
 pub enum ImagePolicy {
-    #[default]
     /// Preserve eligible raster payloads without lossy transcoding or downsampling.
+    #[default]
     Preserve,
     /// Permit size-gated lossy image transcoding while retaining the configured resolution policy.
     Perceptual {
@@ -178,7 +177,7 @@ crate::config_schema::config_struct! {
     group "Raster layout";
 /// Structural raster-layout normalization independent of codec/downsampling policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "public raster-layout switches are independent serialized policy fields"
@@ -281,6 +280,7 @@ pub enum PrivacyLevel {
 crate::config_schema::config_struct! {
     group "Privacy";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "public privacy switches are independent serialized policy fields"
@@ -323,6 +323,7 @@ crate::config_schema::config_struct! {
 /// User-selectable handling for text that is present in PDF content streams
 /// but not visible in the default page appearance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct HiddenTextPolicy {
     /// Remove every finding in these semantic categories unless an explicit
     /// per-finding override says to keep it.
@@ -531,19 +532,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn removed_config_fields_are_rejected() {
-        for stale in [
-            r#"{"keep_unused_resources":[]}"#,
-            r#"{"deduplicate_metadata_streams":false}"#,
-            r#"{"deduplicate_inline_images":false}"#,
-            r#"{"generate_object_streams":false}"#,
-            r#"{"normalize_content_streams":true}"#,
-            r#"{"flate_policy":{"mode":"preserve"}}"#,
-            r#"{"prune_resources":false}"#,
-            r#"{"inline_image_min_duplicate_payload_bytes":4096}"#,
-        ] {
-            assert!(serde_json::from_str::<Config>(stale).is_err());
+    fn unknown_policy_fields_are_rejected_in_otherwise_valid_configuration()
+    -> Result<(), serde_json::Error> {
+        let baseline = serde_json::to_value(Config::default())?;
+        assert_eq!(
+            serde_json::from_value::<Config>(baseline.clone())?,
+            Config::default()
+        );
+        for field in ["preservation", "raster_layout", "privacy", "hidden_text"] {
+            let mut input = baseline.clone();
+            input[field]["misspelled_policy_switch"] = serde_json::Value::Bool(true);
+            assert!(
+                serde_json::from_value::<Config>(input).is_err(),
+                "unexpected field accepted in {field}"
+            );
         }
+        for policy in [
+            serde_json::json!({"preserve": {"unexpected": true}}),
+            serde_json::json!({"perceptual": {
+                "jpeg_quality": 85, "min_savings_percent": 20,
+                "preserve_resolution": true, "unexpected": true
+            }}),
+            serde_json::json!({"print": {
+                "jpeg_quality": 85, "target_ppi": 300,
+                "min_savings_percent": 20, "unexpected": true
+            }}),
+        ] {
+            let mut input = baseline.clone();
+            input["image_policy"] = policy;
+            assert!(serde_json::from_value::<Config>(input).is_err());
+        }
+        for policy in [
+            ImagePolicy::Preserve,
+            ImagePolicy::Perceptual {
+                jpeg_quality: 85,
+                min_savings_percent: 20,
+                preserve_resolution: true,
+            },
+            ImagePolicy::Print {
+                jpeg_quality: 85,
+                target_ppi: 300,
+                min_savings_percent: 20,
+            },
+        ] {
+            assert_eq!(
+                serde_json::from_value::<ImagePolicy>(serde_json::to_value(&policy)?)?,
+                policy
+            );
+        }
+        for field in [
+            "keep_unused_resources",
+            "deduplicate_metadata_streams",
+            "deduplicate_inline_images",
+            "generate_object_streams",
+            "normalize_content_streams",
+            "flate_policy",
+            "prune_resources",
+            "inline_image_min_duplicate_payload_bytes",
+        ] {
+            let mut input = baseline.clone();
+            input[field] = serde_json::Value::Bool(true);
+            assert!(serde_json::from_value::<Config>(input).is_err(), "{field}");
+        }
+        Ok(())
     }
 
     #[test]

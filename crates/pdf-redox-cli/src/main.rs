@@ -363,7 +363,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             eprintln!(
                 "{} -> {} bytes ({:+.2}%)",
-                report.before.input_bytes, report.after_bytes, -report.saved_percent
+                report.before.report().input_bytes,
+                report.after_bytes,
+                -report.saved_percent
             );
         }
     } else {
@@ -373,7 +375,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             eprintln!(
                 "{} -> {} bytes ({:+.2}%)",
-                report.before.input_bytes, report.after_bytes, -report.saved_percent
+                report.before.report().input_bytes,
+                report.after_bytes,
+                -report.saved_percent
             );
             eprintln!("wrote {}", out_path.display());
         }

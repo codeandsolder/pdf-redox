@@ -195,25 +195,6 @@ impl SourcePdf {
         Ok(is_stream)
     }
 
-    pub(crate) fn object_with_references(
-        &self,
-        id: ObjectId,
-    ) -> Result<(Object<'_>, Vec<ObjectId>)> {
-        let object = self.object(id)?;
-        self.cache_source_stream_kind(id, &object);
-        let cached_references = self.direct_reference_cache.borrow().get(&id).cloned();
-        let references = cached_references.unwrap_or_else(|| {
-            let mut references = BTreeSet::new();
-            collect_hayro_references(&object, &mut references);
-            let references = references.into_iter().collect::<Vec<_>>();
-            self.direct_reference_cache
-                .borrow_mut()
-                .insert(id, references.clone());
-            references
-        });
-        Ok((object, references))
-    }
-
     pub(crate) fn contains_object(&self, id: ObjectId) -> bool {
         self.pdf.xref().get::<Object<'_>>(id.into()).is_some()
     }
@@ -2817,8 +2798,8 @@ mod tests {
         let stream = ObjectId::new(4, 0);
         let dictionary = ObjectId::new(1, 0);
 
-        let _ = source.object_with_references(stream)?;
-        let _ = source.object_with_references(dictionary)?;
+        let _ = source.references(stream)?;
+        let _ = source.references(dictionary)?;
         assert!(source.source_object_is_stream(stream)?);
         assert!(!source.source_object_is_stream(dictionary)?);
         Ok(())
@@ -2966,8 +2947,6 @@ mod tests {
         assert!(matches!(source.object(stream_id)?, Object::Stream(_)));
         assert_eq!(source.references(stream_id)?, expected);
         assert_eq!(source.references(array_id)?, expected);
-        let (_, first) = source.object_with_references(array_id)?;
-        assert_eq!(first, expected);
         assert_eq!(source.references(array_id)?, expected);
         // Source graph walking must not resolve or traverse either reference:
         // direct adjacency is separate from transitive reachability.

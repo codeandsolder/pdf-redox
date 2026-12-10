@@ -295,7 +295,20 @@ mod tests {
                 ("General", "raster_layout") => Some("Raster layout"),
                 ("General", "privacy") => Some("Privacy"),
                 ("General", "hidden_text") => Some("Hidden text"),
-                ("General", "image_policy") => Some("Image policy"),
+                ("General", "image_policy") => {
+                    // Externally tagged enum: the variant itself is the mode,
+                    // while its payload contains the active editable fields.
+                    keys.insert(("Image policy".to_owned(), "mode".to_owned()));
+                    if let Some(variants) = value.as_object() {
+                        assert_eq!(variants.len(), 1);
+                        for payload in variants.values() {
+                            serialized_leaves(payload, "Image policy", keys);
+                        }
+                    } else {
+                        assert!(value.is_string());
+                    }
+                    continue;
+                }
                 _ => None,
             };
             if let Some(nested) = nested {

@@ -5,6 +5,7 @@ use crate::{
         resource_xobject_bindings,
     },
     paper_indexed,
+    source::{CurrentChildKey, CurrentChildren, CurrentValue, NumericValue},
     stream_codec::{decode_image_stream, decode_stream, encode_flate, is_unfiltered_or_lone_flate},
 };
 use fast_image_resize::{
@@ -17,7 +18,7 @@ use libjpeg_turbo_rs::{
     },
     read_coefficients,
 };
-use num_traits::ToPrimitive;
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 const LOCAL_PALETTE_LAYER_OVERHEAD_BYTES: usize = 512;
@@ -279,82 +280,107 @@ fn dimension(
     dictionary: &OwnedDictionary,
     key: &[u8],
 ) -> Result<Option<u32>> {
-    let Some(value) = resolved_number(document, dictionary.get(key))? else {
+    let Some(value) = dictionary.get(key) else {
         return Ok(None);
     };
-    if value.is_nan() {
-        return Ok(Some(0));
-    }
-    Ok(value.clamp(0.0, f64::from(u32::MAX)).to_u32())
-}
-
-fn direct_resource_owner(object: &OwnedObject) -> bool {
-    let Some(dictionary) = object.as_dictionary() else {
-        return false;
+    let Some(value) = document.resolve_current_value(CurrentValue::Owned(value))? else {
+        return Ok(None);
     };
-    matches!(
-        dictionary.get(b"Type".as_slice()),
-        Some(OwnedObject::Name(name)) if matches!(name.as_slice(), b"Page" | b"Pages")
-    ) || matches!(
-        dictionary.get(b"Subtype".as_slice()),
-        Some(OwnedObject::Name(name)) if name.as_slice() == b"Form"
-    )
+    Ok(match value.number() {
+        Some(NumericValue::Integer(value)) => u32::try_from(value).ok().filter(|value| *value != 0),
+        _ => None,
+    })
 }
 
-fn collect_resource_references(resources: &OwnedDictionary, out: &mut HashSet<ObjectHandle>) {
-    for (key, value) in resources {
-        if key.as_slice() == b"XObject"
-            && let OwnedObject::Dictionary(xobjects) = value
-        {
-            for entry in xobjects.values() {
-                if !matches!(entry, OwnedObject::Reference(_)) {
-                    collect_non_xobject_references(entry, false, out);
-                }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BindingScope {
+    ResourceOwner,
+    Resources,
+    XObjects,
+    XObjectEntry,
+    Other,
+}
+
+impl BindingScope {
+    fn child(self, key: CurrentChildKey<'_>) -> Self {
+        match (self, key) {
+            (Self::ResourceOwner, CurrentChildKey::Dictionary(name))
+                if name.as_ref() == b"Resources" =>
+            {
+                Self::Resources
             }
+            (Self::Resources, CurrentChildKey::Dictionary(name)) if name.as_ref() == b"XObject" => {
+                Self::XObjects
+            }
+            (Self::XObjects, CurrentChildKey::Dictionary(_)) => Self::XObjectEntry,
+            _ => Self::Other,
+        }
+    }
+
+    fn container(self, document: &EditDocument, object: &CurrentValue<'_>) -> Result<Self> {
+        if matches!(self, Self::Resources | Self::XObjects) && object.is_dictionary() {
+            return Ok(self);
+        }
+        let resource_owner = (object.is_dictionary()
+            && matches!(
+                object
+                    .resolved_entry(document, b"Type")?
+                    .as_ref()
+                    .and_then(CurrentValue::name),
+                Some(b"Page" | b"Pages")
+            ))
+            || (object.is_stream() && object.resolved_name_is(document, b"Subtype", b"Form")?);
+        Ok(if resource_owner {
+            Self::ResourceOwner
+        } else {
+            Self::Other
+        })
+    }
+}
+
+/// Follow all incoming graph roles, including aliases. A shared dictionary
+/// reached both as a resource map and through another semantic property is
+/// visited in both roles; one non-binding use is sufficient to block an
+/// image-to-Form replacement. The finite role state space also bounds cycles.
+fn non_xobject_reference_targets(document: &EditDocument) -> Result<HashSet<ObjectHandle>> {
+    let roots = document.output_roots();
+    let mut unsafe_targets = roots.iter().copied().collect::<HashSet<_>>();
+    let mut pending = roots
+        .into_iter()
+        .map(|handle| (handle, BindingScope::Other))
+        .collect::<Vec<_>>();
+    let mut seen = HashSet::new();
+    while let Some((handle, scope)) = pending.pop() {
+        if !seen.insert((handle, scope)) {
             continue;
         }
-        collect_non_xobject_references(value, false, out);
-    }
-}
-
-fn collect_non_xobject_references(
-    value: &OwnedObject,
-    allow_direct_resources: bool,
-    out: &mut HashSet<ObjectHandle>,
-) {
-    match value {
-        OwnedObject::Reference(handle) => {
-            out.insert(*handle);
-        }
-        OwnedObject::Array(values) => {
-            for value in values {
-                collect_non_xobject_references(value, false, out);
-            }
-        }
-        OwnedObject::Dictionary(dictionary) | OwnedObject::Stream { dictionary, .. } => {
-            for (key, value) in dictionary {
-                if allow_direct_resources
-                    && key.as_slice() == b"Resources"
-                    && let OwnedObject::Dictionary(resources) = value
-                {
-                    collect_resource_references(resources, out);
-                    continue;
-                }
-                collect_non_xobject_references(value, false, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn non_xobject_reference_targets(document: &EditDocument) -> Result<HashSet<ObjectHandle>> {
-    let mut unsafe_targets = document.output_roots().into_iter().collect::<HashSet<_>>();
-    for handle in document.reachable_output_objects()? {
-        let Some(object) = document.current_owned_object_cow(handle)? else {
+        let Some(object) = document.current_value(handle)? else {
             continue;
         };
-        let allow_direct_resources = direct_resource_owner(&object);
-        collect_non_xobject_references(&object, allow_direct_resources, &mut unsafe_targets);
+        let mut frames = SmallVec::<[(CurrentChildren<'_>, BindingScope); 4]>::new();
+        let mut next = Some((object, scope));
+        loop {
+            if let Some((value, scope)) = next.take() {
+                if let Some(target) = value.reference() {
+                    if scope != BindingScope::XObjectEntry {
+                        unsafe_targets.insert(target);
+                    }
+                    if !seen.contains(&(target, scope)) {
+                        pending.push((target, scope));
+                    }
+                } else if let Some(children) = value.children(true) {
+                    frames.push((children, scope.container(document, &value)?));
+                }
+            }
+            let Some((children, scope)) = frames.last_mut() else {
+                break;
+            };
+            if let Some((key, child)) = children.next() {
+                next = Some((child, scope.child(key)));
+            } else {
+                frames.pop();
+            }
+        }
     }
     Ok(unsafe_targets)
 }
@@ -439,7 +465,11 @@ fn indexed_rgb_base_color_space(
 }
 
 fn source_filter(document: &EditDocument, dictionary: &OwnedDictionary) -> Result<Option<Vec<u8>>> {
-    resolved_name(document, dictionary.get(b"Filter".as_slice()))
+    let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)
+    else {
+        return Ok(None);
+    };
+    config.single_filter_name(document)
 }
 
 fn indexed_color_space(base_color_space: OwnedObject, palette: &[u8]) -> Result<OwnedObject> {
@@ -1116,6 +1146,19 @@ fn decoded_pixels(
     let OwnedObject::Stream { dictionary, data } = image else {
         return Ok(None);
     };
+    let Some(expected) = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|pixels| pixels.checked_mul(components))
+        .filter(|&bytes| {
+            bytes != 0
+                && hayro_syntax::Limits::DEFAULT
+                    .max_decoded_stream_size
+                    .permits(bytes)
+        })
+    else {
+        return Ok(None);
+    };
     let encoded = data.bytes(document.source())?;
     let components_u8 = u8::try_from(components)
         .map_err(|_| Error::Invalid("image component count exceeds u8".to_owned()))?;
@@ -1130,11 +1173,7 @@ fn decoded_pixels(
     ) else {
         return Ok(None);
     };
-    let expected = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        .and_then(|pixels| pixels.checked_mul(components));
-    Ok((expected == Some(decoded.len())).then_some(decoded))
+    Ok((expected == decoded.len()).then_some(decoded))
 }
 
 fn direct_jpeg_is_strictly_finer_than_target(
@@ -1181,15 +1220,52 @@ fn direct_jpeg_is_strictly_finer_than_target(
     strictly_finer
 }
 
-const fn meets_image_optimization_size(
+fn meets_image_optimization_size(
     width: u32,
     height: u32,
     options: ImageOptimizationOptions,
 ) -> bool {
-    let area = width.wrapping_mul(height);
+    let area = u64::from(width) * u64::from(height);
     (options.min_width == 0 || width > options.min_width)
         && (options.min_height == 0 || height > options.min_height)
-        && (options.min_area == 0 || area > options.min_area)
+        && (options.min_area == 0 || area > u64::from(options.min_area))
+}
+
+/// A wrapped JPEG must pass exactly the same quantization and color
+/// interpretation checks as a JPEG stored without an outer codec.
+fn transcode_source_safe(
+    document: &EditDocument,
+    dictionary: &OwnedDictionary,
+    source_bytes: std::borrow::Cow<'_, [u8]>,
+    device_color: bool,
+    components: usize,
+    jpeg_quality: u8,
+) -> Result<bool> {
+    let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)
+    else {
+        return Ok(false);
+    };
+    let Some(pipeline) = config.pipeline(document)? else {
+        return Ok(false);
+    };
+    if pipeline.contains_dct() {
+        let Ok(Some(jpeg)) = pipeline.dct_payload(document, source_bytes) else {
+            return Ok(false);
+        };
+        if !device_color || jpeg.has_parameters() {
+            return Ok(false);
+        }
+        for key in [b"Decode".as_slice(), b"Mask".as_slice()] {
+            if resolved_non_null(document, dictionary.get(key))? {
+                return Ok(false);
+            }
+        }
+        if !direct_jpeg_is_strictly_finer_than_target(jpeg.bytes.as_ref(), components, jpeg_quality)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn transcode_image(
@@ -1222,31 +1298,20 @@ fn transcode_image(
     }
     let source_filter = source_filter(document, dictionary)?;
     let source_bytes = data.bytes(document.source())?;
-    if matches!(source_filter.as_deref(), Some(b"DCTDecode" | b"DCT")) {
-        if device_color_info.is_none() {
-            return Ok(None);
-        }
-        for key in [
-            b"DecodeParms".as_slice(),
-            b"Decode".as_slice(),
-            b"Mask".as_slice(),
-        ] {
-            if resolved_non_null(document, dictionary.get(key))? {
-                return Ok(None);
-            }
-        }
-        if !direct_jpeg_is_strictly_finer_than_target(
-            source_bytes.as_ref(),
-            components,
-            options.jpeg_quality,
-        ) {
-            return Ok(None);
-        }
+    let original = u64::try_from(source_bytes.len()).unwrap_or(u64::MAX);
+    if !transcode_source_safe(
+        document,
+        dictionary,
+        source_bytes,
+        device_color_info.is_some(),
+        components,
+        options.jpeg_quality,
+    )? {
+        return Ok(None);
     }
     let Some(decoded) = decoded_pixels(document, image, width, height, components)? else {
         return Ok(None);
     };
-    let original = u64::try_from(source_bytes.len()).unwrap_or(u64::MAX);
     if device_color_info.is_some()
         && let Some(candidate) =
             jpeg_transcode_candidate(&decoded, width, height, components, original, options)?
@@ -1969,6 +2034,194 @@ mod tests {
     }
 
     #[test]
+    fn singleton_dct_filter_preserves_pdf_specific_decoded_samples() -> Result<()> {
+        let jpeg = rgb_jpeg(100)?;
+        let mut document = EditDocument::from_bytes(direct_jpeg_pdf(&jpeg, b"")?)?;
+        let Some(&handle) = document.reachable_streams_with_subtype(b"Image")?.first() else {
+            return Err(Error::Invalid("image fixture is unreachable".into()));
+        };
+        let OwnedObject::Stream { dictionary, .. } = document.edit_handle(handle)? else {
+            return Err(Error::Invalid("image fixture is not a stream".into()));
+        };
+        dictionary.insert(
+            b"Filter".to_vec(),
+            OwnedObject::array(vec![OwnedObject::Name(b"DCT".to_vec())]),
+        );
+        dictionary.insert(
+            b"DecodeParms".to_vec(),
+            OwnedObject::array(vec![OwnedObject::Dictionary(OwnedDictionary::from([(
+                b"ColorTransform".to_vec(),
+                OwnedObject::Integer(0),
+            )]))]),
+        );
+        let params = hayro_syntax::object::stream::ImageDecodeParams {
+            width: 64,
+            height: 64,
+            bpc: Some(8),
+            num_components: Some(3),
+            ..Default::default()
+        };
+        let decode = |data: &[u8]| {
+            hayro_syntax::object::stream::decode_standalone_image_stream(
+                b"<< /Filter [/DCT] /DecodeParms [<< /ColorTransform 0 >>] >>",
+                data,
+                &params,
+            )
+            .map_err(|error| Error::Invalid(format!("fixture JPEG decode failed: {error:?}")))
+        };
+        let expected = decode(&jpeg)?;
+        let before = crate::writer::write_pdf(&document)?;
+        let mut document = EditDocument::from_bytes(before)?;
+        let stats = crate::jpeg_optimize::optimize_jpeg_entropy(&mut document, 1, 0)?;
+        assert_eq!(stats.streams_considered, 1);
+        assert_eq!(stats.streams_optimized, 1);
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        let Some(&image) = output.reachable_streams_with_subtype(b"Image")?.first() else {
+            return Err(Error::Invalid("optimized image is unreachable".into()));
+        };
+        let Some(OwnedObject::Stream { dictionary, data }) = output.current_owned_object(image)?
+        else {
+            return Err(Error::Invalid("optimized image is not a stream".into()));
+        };
+        let raw = data.bytes(output.source())?;
+        assert!(raw.len() < jpeg.len());
+        assert_eq!(decode(raw.as_ref())?, expected);
+        assert_eq!(
+            source_filter(&output, &dictionary)?.as_deref(),
+            Some(b"DCT".as_slice())
+        );
+        Ok(())
+    }
+
+    fn wrapped_jpeg_pdf(jpeg: &[u8], color_transform: bool) -> Result<Vec<u8>> {
+        use crate::test_support::ClassicPdfBuilder;
+        use std::io::Write as _;
+        let compressed = encode_flate(jpeg, crate::FlateLevel::PROCESSING)?;
+        let mut encoded = Vec::new();
+        for byte in compressed {
+            write!(&mut encoded, "{byte:02x}")?;
+        }
+        encoded.push(b'>');
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 64] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>")?;
+        pdf.stream(4, b"", b"q 64 0 0 64 0 0 cm /Im0 Do Q")?;
+        pdf.stream(5, b"/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter 6 0 R /DecodeParms 7 0 R", &encoded)?;
+        pdf.object(6, b"[/AHx /Fl 8 0 R]")?;
+        pdf.object(7, b"[null << /Predictor 1 >> 9 0 R]")?;
+        pdf.object(8, b"/DCT")?;
+        pdf.object(
+            9,
+            if color_transform {
+                b"<< /ColorTransform 0 >>"
+            } else {
+                b"null"
+            },
+        )?;
+        pdf.finish(1)
+    }
+
+    fn fixture_image(document: &EditDocument) -> Result<OwnedObject> {
+        let handle = document
+            .reachable_streams_with_subtype(b"Image")?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Invalid("fixture image missing".into()))?;
+        document
+            .current_owned_object(handle)?
+            .ok_or_else(|| Error::Invalid("fixture image object missing".into()))
+    }
+
+    fn fixture_samples(document: &EditDocument) -> Result<Vec<u8>> {
+        let image = fixture_image(document)?;
+        decoded_pixels(document, &image, 64, 64, 3)?
+            .ok_or_else(|| Error::Invalid("fixture image samples missing".into()))
+    }
+
+    #[test]
+    fn wrapped_jpeg_quality_gate_cannot_be_bypassed() -> Result<()> {
+        let document = EditDocument::from_bytes(wrapped_jpeg_pdf(&rgb_jpeg(85)?, false)?)?;
+        let image = fixture_image(&document)?;
+        let options = ImageOptimizationOptions {
+            min_width: 0,
+            min_height: 0,
+            min_area: 0,
+            jpeg_quality: 85,
+            min_savings_bytes: 1,
+            min_savings_percent: 0,
+            ..ImageOptimizationOptions::default()
+        };
+        assert!(transcode_image(&document, &image, options, crate::FlateLevel::SIZE)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_jpeg_scrub_and_entropy_preserve_pdf_samples_and_terminal_parameters() -> Result<()> {
+        let jpeg = rgb_jpeg(100)?;
+        let comment = [0xff, 0xfe, 0, 5, b'x', b'y', b'z'];
+        let decorated = [&jpeg[..2], &comment, &jpeg[2..]].concat();
+        let input = wrapped_jpeg_pdf(&decorated, true)?;
+        let original = EditDocument::from_bytes(input.clone())?;
+        let expected = fixture_samples(&original)?;
+        let report = crate::analyze_pdf_preflight(&input)?.into_report();
+        assert_eq!(
+            report
+                .risks
+                .iter()
+                .find(|risk| risk.kind == crate::RiskKind::JpegMetadata)
+                .map(|risk| risk.count),
+            Some(1)
+        );
+
+        for scrub in [false, true] {
+            let mut document = EditDocument::from_bytes(input.clone())?;
+            if scrub {
+                let stats = crate::scrub::scrub_edit_document_cos_privacy(
+                    &mut document,
+                    &crate::PrivacyConfig {
+                        strip_jpeg_metadata: true,
+                        ..crate::PrivacyConfig::default()
+                    },
+                )?;
+                assert_eq!(stats.jpeg_metadata_bytes_removed, comment.len());
+            } else {
+                let stats = crate::jpeg_optimize::optimize_jpeg_entropy(&mut document, 1, 0)?;
+                assert_eq!(stats.streams_optimized, 1);
+            }
+            let output = EditDocument::from_bytes(document.write_compact()?)?;
+            let OwnedObject::Stream { dictionary, data } = fixture_image(&output)? else {
+                return Err(Error::Invalid("fixture image is not a stream".into()));
+            };
+            assert_eq!(
+                source_filter(&output, &dictionary)?.as_deref(),
+                Some(b"DCTDecode".as_slice())
+            );
+            let parameters = crate::content::resolved_dictionary(
+                &output,
+                dictionary.get(b"DecodeParms".as_slice()),
+            )?
+            .ok_or_else(|| Error::Invalid("terminal parameters lost".into()))?;
+            assert_eq!(
+                parameters.get(b"ColorTransform".as_slice()),
+                Some(&OwnedObject::Integer(0))
+            );
+            assert_eq!(fixture_samples(&output)?, expected);
+            let bytes = data.bytes(output.source())?;
+            let metadata = crate::jpeg::jpeg_metadata(bytes.as_ref())
+                .ok_or_else(|| Error::Invalid("JPEG marker parse failed".into()))?;
+            assert_eq!(
+                metadata.segments.iter().any(|marker| marker.code == 0xfe),
+                !scrub
+            );
+            if scrub {
+                assert_eq!(bytes.as_ref(), jpeg);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn direct_jpeg_quality_gate_is_monotone_and_idempotent() -> Result<()> {
         let q100 = rgb_jpeg(100)?;
         let q90 = rgb_jpeg(90)?;
@@ -2278,6 +2531,66 @@ mod tests {
     }
 
     #[test]
+    fn raster_dimensions_and_admission_use_exact_positive_integer_arithmetic() -> Result<()> {
+        let mut document = EditDocument::from_bytes(direct_jpeg_pdf(&rgb_jpeg(85)?, b"")?)?;
+        let image = document
+            .reachable_streams_with_subtype(b"Image")?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Invalid("image missing".into()))?;
+        for invalid in [
+            OwnedObject::Integer(-1),
+            OwnedObject::Integer(0),
+            OwnedObject::Integer(i64::MAX),
+            OwnedObject::Real(64.5),
+        ] {
+            let object = document.edit_handle(image)?;
+            let dictionary = object
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("image dictionary missing".into()))?;
+            dictionary.insert(b"Width".to_vec(), invalid);
+            let image = fixture_image(&document)?;
+            let dictionary = image
+                .as_dictionary()
+                .ok_or_else(|| Error::Invalid("image dictionary missing".into()))?;
+            assert_eq!(dimension(&document, dictionary, b"Width")?, None);
+        }
+        let options = ImageOptimizationOptions {
+            min_width: 0,
+            min_height: 0,
+            min_area: u32::MAX,
+            ..ImageOptimizationOptions::default()
+        };
+        assert!(meets_image_optimization_size(65_536, 65_536, options));
+        assert!(!meets_image_optimization_size(65_535, 65_537, options));
+        Ok(())
+    }
+
+    #[test]
+    fn layered_reference_guard_handles_deep_direct_edges_without_materializing_the_graph()
+    -> Result<()> {
+        let mut document = EditDocument::from_bytes(direct_jpeg_pdf(&rgb_jpeg(85)?, b"")?)?;
+        let image = document
+            .reachable_streams_with_subtype(b"Image")?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Invalid("image missing".into()))?;
+        assert!(!non_xobject_reference_targets(&document)?.contains(&image));
+        let page = document.page_handles()?[0];
+        let mut nested = OwnedObject::Reference(image);
+        for _ in 0..20_000 {
+            nested = OwnedObject::array(vec![nested]);
+        }
+        document
+            .edit_handle(page)?
+            .as_dictionary_mut()
+            .ok_or_else(|| Error::Invalid("page dictionary missing".into()))?
+            .insert(b"Private".to_vec(), nested);
+        assert!(non_xobject_reference_targets(&document)?.contains(&image));
+        Ok(())
+    }
+
+    #[test]
     fn layered_indexed_reference_guard_allows_plain_xobject_binding() -> Result<()> {
         let jpeg = rgb_jpeg(85)?;
         let document = EditDocument::from_bytes(direct_jpeg_pdf(&jpeg, b"")?)?;
@@ -2310,9 +2623,10 @@ mod tests {
     }
 
     #[test]
-    fn layered_indexed_reference_guard_fails_closed_on_indirect_xobject_map() -> Result<()> {
+    fn layered_indexed_reference_guard_follows_indirect_maps_and_rejects_mixed_roles() -> Result<()>
+    {
         let jpeg = rgb_jpeg(85)?;
-        let document = EditDocument::from_bytes(indirect_xobject_map_pdf(&jpeg)?)?;
+        let mut document = EditDocument::from_bytes(indirect_xobject_map_pdf(&jpeg)?)?;
         let images = document.reachable_streams_with_subtype(b"Image")?;
         let Some(&image) = images.first() else {
             return Err(Error::Invalid("test image is unreachable".to_owned()));
@@ -2321,7 +2635,20 @@ mod tests {
         let bindings = image_binding_counts(&document, &pages)?;
         let unsafe_targets = non_xobject_reference_targets(&document)?;
         assert!(bindings.get(&image).copied().unwrap_or(0) > 0);
-        assert!(unsafe_targets.contains(&image));
+        assert!(!unsafe_targets.contains(&image));
+
+        // A second incoming edge outside a resource owner changes the proof.
+        // The same indirect dictionary must be inspected in its other role.
+        let catalog = document.source().catalog_id();
+        document
+            .edit_object(catalog)?
+            .as_dictionary_mut()
+            .ok_or_else(|| Error::Invalid("catalog dictionary missing".into()))?
+            .insert(
+                b"Private".to_vec(),
+                OwnedObject::Reference(ObjectHandle::Existing(crate::ObjectId::new(7, 0))),
+            );
+        assert!(non_xobject_reference_targets(&document)?.contains(&image));
         Ok(())
     }
 

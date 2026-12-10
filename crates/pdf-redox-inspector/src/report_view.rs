@@ -114,7 +114,7 @@ impl ReportView {
             .map(str::to_owned)
             .collect();
         Ok(Self {
-            input_bytes: report.before.input_bytes,
+            input_bytes: report.before.report().input_bytes,
             output_bytes: report.after_bytes,
             saved_bytes: report.saved_bytes,
             saved_percent: report.saved_percent,
@@ -173,19 +173,19 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn report_projection_preserves_nested_paths_and_signed_values() -> Result<(), serde_json::Error>
-    {
-        let report = OptimizationReport {
-            after_bytes: 150,
-            saved_bytes: -50,
-            saved_percent: -50.0,
-            privacy_items_removed: BTreeMap::from([("a/b~c".to_owned(), 3)]),
-            notes: vec![
-                "first diagnostic".to_owned(),
-                "second diagnostic".to_owned(),
-            ],
-            ..OptimizationReport::default()
-        };
+    fn report_projection_preserves_nested_paths_and_signed_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = crate::worker::tests::fixture()?;
+        let (_, mut report) = pdf_redox::optimize_pdf(&fixture, &pdf_redox::Config::default())?;
+        report.after_bytes = fixture.len() + 50;
+        report.saved_bytes = -50;
+        report.saved_percent = -50.0;
+        report.privacy_items_removed = BTreeMap::from([("a/b~c".to_owned(), 3)]);
+        report.jpeg_metadata_bytes_removed = 0;
+        report.notes = vec![
+            "first diagnostic".to_owned(),
+            "second diagnostic".to_owned(),
+        ];
         let report = ReportView::new(&report)?;
         let indexes = report.filter(ReportMode::Metrics, "", false);
         let visible = indexes
@@ -222,15 +222,14 @@ mod tests {
 
     #[test]
     fn stages_are_ranked_by_measured_cost_not_summed_as_elapsed_time()
-    -> Result<(), serde_json::Error> {
-        let report = OptimizationReport {
-            stage_timings_ms: BTreeMap::from([
-                ("parse".to_owned(), 10.0),
-                ("flate".to_owned(), 100.0),
-                ("serialize".to_owned(), 50.0),
-            ]),
-            ..OptimizationReport::default()
-        };
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = crate::worker::tests::fixture()?;
+        let (_, mut report) = pdf_redox::optimize_pdf(&fixture, &pdf_redox::Config::default())?;
+        report.stage_timings_ms = BTreeMap::from([
+            ("parse".to_owned(), 10.0),
+            ("flate".to_owned(), 100.0),
+            ("serialize".to_owned(), 50.0),
+        ]);
         let report = ReportView::new(&report)?;
         assert_eq!(
             report

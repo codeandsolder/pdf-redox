@@ -164,125 +164,176 @@ fn hash_cos_header<'a>(
     }
 }
 
-enum FingerprintVisit<'a, S> {
-    Leaf,
-    Descend(FingerprintFrame<'a>, S),
-    Reject,
-}
-
-/// The cursor walk is common to all policies. The state is monomorphized:
-/// ordinary fingerprints need only root-vs-nested, resolving fingerprints
-/// track the bounded semantic depth through direct nodes and references.
-fn walk_fingerprint<'a, S: Copy, E>(
-    hasher: &mut Sha256,
-    root: &CurrentValue<'a>,
-    state: S,
-    mut visit: impl FnMut(
-        &mut Sha256,
-        &CurrentValue<'a>,
-        S,
-    ) -> std::result::Result<FingerprintVisit<'a, S>, E>,
-) -> std::result::Result<bool, E> {
-    let mut frames = SmallVec::<[(FingerprintFrame<'a>, S); 4]>::new();
-    let mut next = visit(hasher, root, state)?;
-    loop {
-        match next {
-            FingerprintVisit::Leaf => {}
-            FingerprintVisit::Descend(frame, state) => frames.push((frame, state)),
-            FingerprintVisit::Reject => return Ok(false),
-        }
-        loop {
-            let Some((frame, state)) = frames.last_mut() else {
-                return Ok(true);
-            };
-            if let Some(value) = frame.next_value(hasher) {
-                next = visit(hasher, &value, *state)?;
-                break;
-            }
-            frames.pop();
-        }
-    }
-}
-
 pub fn hash_cos_value(
     hasher: &mut Sha256,
     root: &CurrentValue<'_>,
     references: FingerprintReferences<'_>,
 ) {
-    match walk_fingerprint::<_, std::convert::Infallible>(
-        hasher,
-        root,
-        true,
-        |hasher, value, is_root| {
-            Ok(
-                hash_cos_header(hasher, value, references, is_root).map_or_else(
-                    || FingerprintVisit::Leaf,
-                    |frame| FingerprintVisit::Descend(frame, false),
-                ),
-            )
-        },
-    ) {
-        Ok(true) => {}
-        Ok(false) => unreachable!("exact COS encoding cannot reject a value"),
-        Err(never) => match never {},
+    let mut frames = SmallVec::<[FingerprintFrame<'_>; 4]>::new();
+    if let Some(frame) = hash_cos_header(hasher, root, references, true) {
+        frames.push(frame);
+    }
+    while let Some(frame) = frames.last_mut() {
+        let Some(value) = frame.next_value(hasher) else {
+            frames.pop();
+            continue;
+        };
+        if let Some(child) = hash_cos_header(hasher, &value, references, false) {
+            frames.push(child);
+        }
     }
 }
 
-const MAX_RESOLVED_COS_DEPTH: usize = 128;
+type ResolvedDigest = [u8; 32];
+
 const COS_RESOLVED_REFERENCE: [u8; 1] = [0x72];
 
-fn hash_resolved_value<'a>(
-    document: &'a EditDocument,
-    hasher: &mut Sha256,
-    root: &CurrentValue<'a>,
-    depth: usize,
-) -> Result<bool> {
-    walk_fingerprint(hasher, root, depth, |hasher, value, mut depth| {
-        if depth > MAX_RESOLVED_COS_DEPTH {
-            return Ok(FingerprintVisit::Reject);
+fn indirect_digest(digest: ResolvedDigest) -> ResolvedDigest {
+    let mut hasher = Sha256::new();
+    hasher.update(COS_RESOLVED_REFERENCE);
+    hasher.update(digest);
+    hasher.finalize().into()
+}
+
+struct ResolvedFrame<'a> {
+    children: CurrentChildren<'a>,
+    hasher: Sha256,
+    alias_start: usize,
+}
+
+/// Memoize the terminal digest, not a fully expanded encoding of the
+/// referenced graph. Alias chains are semantically one reference. Active
+/// handles remain active until their entire subtree has been consumed.
+#[derive(Default)]
+struct ResolvedFingerprints {
+    complete: HashMap<CowObjectHandle, ResolvedDigest>,
+    active: HashSet<CowObjectHandle>,
+    aliases: SmallVec<[CowObjectHandle; 4]>,
+}
+
+impl ResolvedFingerprints {
+    fn finish(&mut self, start: usize, digest: ResolvedDigest) -> ResolvedDigest {
+        if start == self.aliases.len() {
+            return digest;
         }
-        // Preserve the semantic distinction between a direct value and a
-        // reference to that value. A complete indirect chain emits one tag.
-        let resolved = if let Some(handle) = value.reference() {
-            let Some(indirect) = document.current_value(handle)? else {
-                return Ok(FingerprintVisit::Reject);
-            };
-            let Some(resolved) = document.resolve_current_value(indirect)? else {
-                return Ok(FingerprintVisit::Reject);
-            };
-            hasher.update(COS_RESOLVED_REFERENCE);
-            depth += 1;
-            Some(resolved)
-        } else {
-            None
-        };
-        let value = resolved.as_ref().unwrap_or(value);
-        if depth > MAX_RESOLVED_COS_DEPTH || value.is_stream() {
-            return Ok(FingerprintVisit::Reject);
+        for handle in self.aliases.drain(start..) {
+            self.active.remove(&handle);
+            self.complete.insert(handle, digest);
         }
-        Ok(
-            hash_cos_header(hasher, value, FingerprintReferences::Exact, false).map_or_else(
-                || FingerprintVisit::Leaf,
-                |frame| FingerprintVisit::Descend(frame, depth + 1),
-            ),
-        )
-    })
+        indirect_digest(digest)
+    }
+
+    fn digest<'a>(
+        &mut self,
+        document: &'a EditDocument,
+        root: CurrentValue<'a>,
+    ) -> Result<Option<ResolvedDigest>> {
+        let mut frames = SmallVec::<[ResolvedFrame<'a>; 4]>::new();
+        let mut next = Some(root);
+        let mut completed = None;
+        loop {
+            if let Some(mut value) = next.take() {
+                let start = self.aliases.len();
+                let mut cached = None;
+                while let Some(handle) = value.reference() {
+                    if let Some(&digest) = self.complete.get(&handle) {
+                        cached = Some(digest);
+                        break;
+                    }
+                    if !self.active.insert(handle) {
+                        return Ok(None);
+                    }
+                    self.aliases.push(handle);
+                    let Some(resolved) = document.current_value(handle)? else {
+                        return Ok(None);
+                    };
+                    value = resolved;
+                }
+                if let Some(digest) = cached {
+                    // Even when the first alias was already memoized, this
+                    // occurrence still carries an indirect-reference tag.
+                    completed = Some(if start == self.aliases.len() {
+                        indirect_digest(digest)
+                    } else {
+                        self.finish(start, digest)
+                    });
+                } else {
+                    let mut hasher = Sha256::new();
+                    if let Some(children) = value.children(true) {
+                        if value.is_stream() {
+                            if [b"F".as_slice(), b"FFilter", b"FDecodeParms"]
+                                .iter()
+                                .any(|key| value.dictionary_entry(key).is_some())
+                            {
+                                return Ok(None);
+                            }
+                            hasher.update([0x08]);
+                            hash_len_prefixed(
+                                &mut hasher,
+                                value.stream_bytes(document.source())?.as_ref(),
+                            );
+                        } else {
+                            hasher.update([if value.is_dictionary() { 0x07 } else { 0x06 }]);
+                        }
+                        frames.push(ResolvedFrame {
+                            children,
+                            hasher,
+                            alias_start: start,
+                        });
+                    } else {
+                        let _ = hash_cos_header(
+                            &mut hasher,
+                            &value,
+                            FingerprintReferences::Exact,
+                            false,
+                        );
+                        completed = Some(self.finish(start, hasher.finalize().into()));
+                    }
+                }
+            }
+
+            if let Some(digest) = completed.take() {
+                let Some(frame) = frames.last_mut() else {
+                    return Ok(Some(digest));
+                };
+                frame.hasher.update(digest);
+            }
+            let Some(frame) = frames.last_mut() else {
+                unreachable!("uncompleted fingerprint must have a container");
+            };
+            if let Some((key, child)) = frame.children.next() {
+                if let CurrentChildKey::Dictionary(name) = key {
+                    hash_dictionary_key(&mut frame.hasher, name.as_ref());
+                }
+                next = Some(child);
+            } else {
+                let Some(mut frame) = frames.pop() else {
+                    unreachable!("active fingerprint frame");
+                };
+                frame.hasher.update(COS_END);
+                completed = Some(self.finish(frame.alias_start, frame.hasher.finalize().into()));
+            }
+        }
+    }
 }
 
 /// Hash a detached dictionary by resolving its references against the current
-/// graph. Missing references, nested streams and over-depth graphs cannot
-/// establish this stronger semantic equivalence. Never clone the dictionary.
+/// graph. Acyclic shared subgraphs are hashed once; cycles, missing objects
+/// and external-file streams cannot establish semantic equivalence.
+/// Embedded streams include their actual bytes and resolved dictionary.
 pub fn hash_resolved_owned_dictionary(
     document: &EditDocument,
     hasher: &mut Sha256,
     dictionary: &OwnedDictionary,
 ) -> Result<bool> {
+    let mut resolver = ResolvedFingerprints::default();
     hasher.update([0x07]);
     for (key, value) in dictionary {
         hash_dictionary_key(hasher, key);
-        if !hash_resolved_value(document, hasher, &CurrentValue::Owned(value), 1)? {
+        let Some(digest) = resolver.digest(document, CurrentValue::Owned(value))? else {
             return Ok(false);
-        }
+        };
+        hasher.update(digest);
     }
     hasher.update(COS_END);
     Ok(true)
@@ -463,7 +514,34 @@ mod tests {
     }
 
     #[test]
-    fn resolving_fingerprints_preserve_reference_semantics_and_bounds() -> Result<()> {
+    fn resolved_fingerprint_handles_deep_shared_dags_without_expanding_them() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [] /Count 0 >>")?;
+        for base in [10, 110] {
+            for id in base..base + 80 {
+                let next = id + 1;
+                pdf.object(id, format!("[{next} 0 R {next} 0 R]").as_bytes())?;
+            }
+            pdf.object(base + 80, b"42")?;
+        }
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let dictionary = |id| {
+            OwnedDictionary::from([(
+                b"Graph".to_vec(),
+                OwnedObject::Reference(CowObjectHandle::Existing(ObjectId::new(id, 0))),
+            )])
+        };
+        let left = resolved_digest(&document, &dictionary(10))?;
+        assert!(left.is_some());
+        assert_eq!(left, resolved_digest(&document, &dictionary(110))?);
+        *document.edit_object(ObjectId::new(190, 0))? = OwnedObject::Integer(43);
+        assert_ne!(left, resolved_digest(&document, &dictionary(110))?);
+        Ok(())
+    }
+
+    #[test]
+    fn resolving_fingerprints_preserve_reference_semantics_and_reject_cycles() -> Result<()> {
         let mut pdf = ClassicPdfBuilder::new();
         pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
         pdf.object(2, b"<< /Type /Pages /Kids [] /Count 0 >>")?;
@@ -471,6 +549,12 @@ mod tests {
         pdf.object(4, b"<< /Value [1 /RGB] >>")?;
         pdf.stream(5, b"", b"stream")?;
         pdf.object(6, b"<< /Cycle 6 0 R >>")?;
+        pdf.stream(7, b"", b"stream")?;
+        pdf.stream(8, b"", b"different")?;
+        pdf.object(9, b"null")?;
+        pdf.object(10, b"[11 0 R]")?;
+        pdf.object(11, b"null")?;
+        pdf.stream(12, b"/F (external)", b"stream")?;
         let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
         let handle = |id| CowObjectHandle::Existing(ObjectId::new(id, 0));
         let reference = |id| OwnedObject::Reference(handle(id));
@@ -491,9 +575,20 @@ mod tests {
             )?
             .is_some()
         );
-        for id in [5, 6, 99] {
+        for id in [6, 99] {
             assert!(resolved_digest(&document, &dict(reference(id)))?.is_none());
         }
+        // Source indirect objects cannot contain a bare reference as their
+        // object body. Exercise alias chains in the editable COS graph.
+        *document.edit_handle(handle(9))? = reference(3);
+        *document.edit_handle(handle(11))? = reference(10);
+        assert_eq!(original, resolved_digest(&document, &dict(reference(9)))?);
+        assert!(resolved_digest(&document, &dict(reference(10)))?.is_none());
+        assert!(resolved_digest(&document, &dict(reference(12)))?.is_none());
+        let stream = resolved_digest(&document, &dict(reference(5)))?;
+        assert!(stream.is_some());
+        assert_eq!(stream, resolved_digest(&document, &dict(reference(7)))?);
+        assert_ne!(stream, resolved_digest(&document, &dict(reference(8)))?);
         *document.edit_handle(handle(4))? = OwnedObject::Integer(42);
         assert_ne!(original, resolved_digest(&document, &b)?);
         let nested = |depth| {
@@ -503,8 +598,7 @@ mod tests {
             }
             dict(value)
         };
-        assert!(resolved_digest(&document, &nested(MAX_RESOLVED_COS_DEPTH - 1))?.is_some());
-        assert!(resolved_digest(&document, &nested(MAX_RESOLVED_COS_DEPTH))?.is_none());
+        assert!(resolved_digest(&document, &nested(20_000))?.is_some());
         Ok(())
     }
 }

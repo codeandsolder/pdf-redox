@@ -70,67 +70,106 @@ fn direct_resource_names(
     Ok(names)
 }
 
-fn expand_filter_name(value: &mut OwnedObject) {
-    let OwnedObject::Name(name) = value else {
-        if let OwnedObject::Array(values) = value {
-            values.iter_mut().for_each(expand_filter_name);
+fn normalize_filter(value: &mut OwnedObject) -> bool {
+    fn normalize_name(value: &mut OwnedObject) -> bool {
+        let OwnedObject::Name(name) = value else {
+            return false;
+        };
+        let Some(canonical) =
+            crate::stream_codec::canonical_filter_name(name).filter(|name| *name != b"Crypt")
+        else {
+            return false;
+        };
+        *name = canonical.to_vec();
+        true
+    }
+    match value {
+        OwnedObject::Array(values) => values.iter_mut().all(normalize_name),
+        _ => normalize_name(value),
+    }
+}
+
+fn canonical_device_color(name: &[u8]) -> Option<&'static [u8]> {
+    Some(match name {
+        b"G" | b"DeviceGray" => b"DeviceGray",
+        b"RGB" | b"DeviceRGB" => b"DeviceRGB",
+        b"CMYK" | b"DeviceCMYK" => b"DeviceCMYK",
+        _ => return None,
+    })
+}
+
+/// Normalize only the slots containing color-space definitions. Names in a
+/// Separation or `DeviceN` colorant list, for example, are not abbreviations.
+fn normalize_color_space(mut value: &mut OwnedObject) -> bool {
+    loop {
+        match value {
+            OwnedObject::Name(name) => {
+                let Some(canonical) = canonical_device_color(name) else {
+                    return false;
+                };
+                *name = canonical.to_vec();
+                return true;
+            }
+            // Indirect nested definitions retain their original explicit
+            // reference; the semantic fingerprint resolves their graph.
+            OwnedObject::Reference(_) => return true,
+            OwnedObject::Array(values) => {
+                let len = values.len();
+                let Some(OwnedObject::Name(kind)) = values.first_mut() else {
+                    return false;
+                };
+                let base = match kind.as_slice() {
+                    b"I" | b"Indexed" if len == 4 => {
+                        *kind = b"Indexed".to_vec();
+                        1
+                    }
+                    b"Separation" if len == 4 => 2,
+                    b"DeviceN" if matches!(len, 4 | 5) => 2,
+                    b"ICCBased" | b"CalGray" | b"CalRGB" | b"Lab" if len == 2 => return true,
+                    _ => return false,
+                };
+                value = &mut values[base];
+            }
+            _ => return false,
         }
-        return;
-    };
-    let expanded = match name.as_slice() {
-        b"AHx" => Some(b"ASCIIHexDecode".as_slice()),
-        b"A85" => Some(b"ASCII85Decode".as_slice()),
-        b"LZW" => Some(b"LZWDecode".as_slice()),
-        b"Fl" => Some(b"FlateDecode".as_slice()),
-        b"RL" => Some(b"RunLengthDecode".as_slice()),
-        b"CCF" => Some(b"CCITTFaxDecode".as_slice()),
-        b"DCT" => Some(b"DCTDecode".as_slice()),
-        _ => None,
-    };
-    if let Some(expanded) = expanded {
-        *name = expanded.to_vec();
     }
 }
 
 fn converted_color_space(
     document: &EditDocument,
     resources: &OwnedDictionary,
-    value: OwnedObject,
-) -> Result<(OwnedObject, bool)> {
-    let OwnedObject::Name(name) = &value else {
-        return Ok((value, true));
-    };
-    let builtin = match name.as_slice() {
-        b"G" => Some(b"DeviceGray".as_slice()),
-        b"RGB" => Some(b"DeviceRGB".as_slice()),
-        b"CMYK" => Some(b"DeviceCMYK".as_slice()),
-        b"I" => Some(b"Indexed".as_slice()),
-        _ => None,
-    };
-    if let Some(name) = builtin {
-        return Ok((OwnedObject::Name(name.to_vec()), true));
+    mut value: OwnedObject,
+) -> Result<Option<OwnedObject>> {
+    if let OwnedObject::Name(name) = &value
+        && canonical_device_color(name).is_none()
+    {
+        let Some(color_spaces) = resources.get(b"ColorSpace".as_slice()) else {
+            return Ok(None);
+        };
+        let Some(color_spaces) = document.resolve_owned_value_cow(color_spaces)? else {
+            return Ok(None);
+        };
+        let OwnedObject::Dictionary(color_spaces) = color_spaces.as_ref() else {
+            return Ok(None);
+        };
+        let Some(definition) = color_spaces.get(name.as_slice()) else {
+            return Ok(None);
+        };
+        let Some(definition) = document.resolve_owned_value_cow(definition)? else {
+            return Ok(None);
+        };
+        value = definition.into_owned();
     }
-    let Some(color_spaces) = resources.get(b"ColorSpace".as_slice()) else {
-        return Ok((value, false));
-    };
-    let Some(OwnedObject::Dictionary(color_spaces)) = document.resolve_owned_value(color_spaces)?
-    else {
-        return Ok((value, false));
-    };
-    let Some(resolved) = color_spaces.get(name.as_slice()) else {
-        return Ok((value, false));
-    };
-    Ok((resolved.clone(), true))
+    Ok(normalize_color_space(&mut value).then_some(value))
 }
 
 fn converted_inline_dictionary(
     document: &EditDocument,
     resources: &OwnedDictionary,
     dictionary: &hayro_syntax::object::Dict<'_>,
-) -> Result<(OwnedDictionary, bool)> {
+) -> Result<Option<OwnedDictionary>> {
     let source = crate::source::owned_stream_dictionary(dictionary);
     let mut out = OwnedDictionary::new();
-    let mut color_space_resolved = true;
     for (key, mut value) in source {
         let target = match key.as_slice() {
             b"BPC" => b"BitsPerComponent".as_slice(),
@@ -144,12 +183,19 @@ fn converted_inline_dictionary(
             b"W" => b"Width".as_slice(),
             _ => key.as_slice(),
         };
-        if target == b"Filter" {
-            expand_filter_name(&mut value);
-        } else if target == b"ColorSpace" {
-            let (resolved, complete) = converted_color_space(document, resources, value)?;
+        // Abbreviation collisions have potentially type-dependent precedence
+        // in consumers. Do not select one arbitrarily during conversion.
+        if out.contains_key(target) {
+            return Ok(None);
+        }
+        if target == b"Filter" && !normalize_filter(&mut value) {
+            return Ok(None);
+        }
+        if target == b"ColorSpace" {
+            let Some(resolved) = converted_color_space(document, resources, value)? else {
+                return Ok(None);
+            };
             value = resolved;
-            color_space_resolved &= complete;
         }
         if target != b"Length" {
             out.insert(target.to_vec(), value);
@@ -157,7 +203,7 @@ fn converted_inline_dictionary(
     }
     out.insert(b"Type".to_vec(), OwnedObject::Name(b"XObject".to_vec()));
     out.insert(b"Subtype".to_vec(), OwnedObject::Name(b"Image".to_vec()));
-    Ok((out, color_space_resolved))
+    Ok(Some(out))
 }
 
 fn semantic_fingerprint(
@@ -200,11 +246,10 @@ fn inspect_inline_images(
             continue;
         };
         let data = stream.raw_data();
-        let (dictionary, color_space_resolved) =
-            converted_inline_dictionary(document, resources, stream.dict())?;
-        if !color_space_resolved {
+        let Some(dictionary) = converted_inline_dictionary(document, resources, stream.dict())?
+        else {
             continue;
-        }
+        };
         if let Some(fingerprint) = semantic_fingerprint(document, &dictionary, data.as_ref())? {
             let entry = counts.entry(fingerprint).or_insert((0usize, data.len()));
             entry.0 = entry.0.saturating_add(1);
@@ -246,14 +291,11 @@ fn rewrite_inline_images(
             continue;
         };
         let data = stream.raw_data();
-        let (dictionary, color_space_resolved) =
-            converted_inline_dictionary(document, resources, stream.dict())?;
-        let fingerprint = if selected.is_none() || color_space_resolved {
-            semantic_fingerprint(document, &dictionary, data.as_ref())?
-        } else {
-            None
+        let Some(dictionary) = converted_inline_dictionary(document, resources, stream.dict())?
+        else {
+            continue;
         };
-        let Some(fingerprint) = fingerprint else {
+        let Some(fingerprint) = semantic_fingerprint(document, &dictionary, data.as_ref())? else {
             continue;
         };
         if selected.is_some_and(|selected| !selected.contains(&fingerprint)) {
@@ -766,6 +808,128 @@ mod tests {
         assert_eq!(result.stats.occurrences_externalized, 2);
         assert_eq!(result.stats.xobjects_created, 1);
         assert_eq!(result.rewritten_pages, BTreeSet::from([pages[0]]));
+        Ok(())
+    }
+
+    fn inline_color_fixture() -> Result<Vec<u8>> {
+        use crate::test_support::ClassicPdfBuilder;
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(
+            2,
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] /Count 6 >>",
+        )?;
+        for (page, color, resources, components) in [
+            (3, "/G", "<< >>", 1),
+            (
+                4,
+                "/DeviceGray",
+                "<< /ColorSpace << /DeviceGray /DeviceRGB >> >>",
+                1,
+            ),
+            (
+                5,
+                "/ProfileA",
+                "<< /ColorSpace << /ProfileA 30 0 R >> >>",
+                3,
+            ),
+            (
+                6,
+                "/ProfileB",
+                "<< /ColorSpace << /ProfileB [/ICCBased 32 0 R] >> >>",
+                3,
+            ),
+            (
+                7,
+                "/ProfileC",
+                "<< /ColorSpace << /ProfileC [/ICCBased 33 0 R] >> >>",
+                3,
+            ),
+            (8, "/Unbound", "<< >>", 3),
+        ] {
+            let contents = page + 10;
+            pdf.object(page, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Resources {resources} /Contents {contents} 0 R >>").as_bytes())?;
+            let mut inline =
+                format!("q 40 0 0 40 0 0 cm BI /W 40 /H 40 /CS {color} /BPC 8 ID\n").into_bytes();
+            inline.extend(std::iter::repeat_n(0x7f, 1600 * components));
+            inline.extend_from_slice(b"\nEI Q\n");
+            pdf.stream(contents, b"", &inline)?;
+        }
+        pdf.object(30, b"[/ICCBased 31 0 R]")?;
+        // ICC stream identity is opaque here: do not merge distinct profiles
+        // merely because the image samples and alternate spaces agree.
+        pdf.stream(31, b"/N 3 /Alternate /DeviceRGB", b"profile one")?;
+        pdf.stream(32, b"/Alternate /DeviceRGB /N 3", b"profile one")?;
+        pdf.stream(33, b"/N 3 /Alternate /DeviceRGB", b"profile two")?;
+        pdf.finish(1)
+    }
+
+    #[test]
+    fn inline_externalization_shares_only_equivalent_color_definitions() -> Result<()> {
+        use crate::content::page_xobject_bindings;
+        let mut document = EditDocument::from_bytes(inline_color_fixture()?)?;
+        let pages = document.page_handles()?;
+        let stats = externalize_duplicate_inline_images(&mut document, &pages)?;
+        assert_eq!(stats.stats.occurrences_externalized, 4);
+        assert_eq!(stats.stats.xobjects_created, 2);
+        // Unbound names must not be externalized even in the raster staging path.
+        let staged =
+            externalize_fragmented_inline_target(&mut document, ContentTarget::Page(pages[5]), 1)?;
+        assert!(staged.staging.is_none());
+        let output = EditDocument::from_bytes(document.write_compact()?)?;
+        let pages = output.page_handles()?;
+        let bindings = pages
+            .iter()
+            .map(|&page| {
+                Ok(page_xobject_bindings(&output, page)?
+                    .handles
+                    .into_values()
+                    .next())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert!(bindings[0].is_some());
+        assert_eq!(bindings[0], bindings[1]);
+        assert!(bindings[2].is_some());
+        assert_eq!(bindings[2], bindings[3]);
+        assert_ne!(bindings[0], bindings[2]);
+        assert_eq!(&bindings[4..], &[None, None]);
+        let gray = bindings[0].ok_or_else(|| crate::Error::Invalid("gray image missing".into()))?;
+        let image = output
+            .current_value(gray)?
+            .ok_or_else(|| crate::Error::Invalid("gray object missing".into()))?;
+        assert!(image.resolved_name_is(&output, b"ColorSpace", b"DeviceGray")?);
+        let icc = bindings[2].ok_or_else(|| crate::Error::Invalid("ICC image missing".into()))?;
+        let image = output
+            .current_value(icc)?
+            .ok_or_else(|| crate::Error::Invalid("ICC image object missing".into()))?;
+        let colorspace = image
+            .resolved_entry(&output, b"ColorSpace")?
+            .ok_or_else(|| crate::Error::Invalid("ICC color space missing".into()))?;
+        let mut array = colorspace
+            .array_items()
+            .ok_or_else(|| crate::Error::Invalid("ICC color space is not an array".into()))?;
+        assert!(array.next().is_some_and(|kind| kind.is_name(b"ICCBased")));
+        let profile = array
+            .next()
+            .and_then(|value| value.reference())
+            .ok_or_else(|| crate::Error::Invalid("ICC reference missing".into()))?;
+        let profile = output
+            .current_value(profile)?
+            .ok_or_else(|| crate::Error::Invalid("ICC stream missing".into()))?;
+        assert_eq!(
+            profile.stream_bytes(output.source())?.as_ref(),
+            b"profile one"
+        );
+        assert!(
+            page_content(&output, pages[4])?
+                .windows(2)
+                .any(|bytes| bytes == b"BI")
+        );
+        assert!(
+            page_content(&output, pages[5])?
+                .windows(2)
+                .any(|bytes| bytes == b"BI")
+        );
         Ok(())
     }
 

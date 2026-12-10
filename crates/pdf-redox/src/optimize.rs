@@ -1,6 +1,7 @@
 use crate::clock::Instant;
 use crate::{
     Config, EditDocument, GlyphCatalog, ImagePolicy, OptimizationReport, PdfAnalysis, Result,
+    VerifiedAnalysis,
     analyze::{OptimizationAnalysis, analyze_document_for_optimization},
     content::{PageRewriteResult, normalize_page_contents},
     dead_paint::{DeadPaintStats, eliminate_dead_image_paints},
@@ -589,17 +590,17 @@ pub fn optimize_pdf_with_glyph_catalog(
     Ok((output, report, catalog))
 }
 
-/// A freshly analyzed document carries source-local handles; a cached public
-/// report cannot, so optimizations requiring those handles must rescan.
+/// A freshly analyzed document carries source-local handles; cached analysis
+/// evidence does not, so optimizations requiring those handles must rescan.
 /// Keeping the two states distinct prevents accidentally treating cached
 /// reports as complete source inventories.
 enum PreparedAnalysis {
     Fresh(OptimizationAnalysis),
-    Cached(PdfAnalysis),
+    Cached(VerifiedAnalysis),
 }
 
 impl PreparedAnalysis {
-    fn into_parts(self) -> (PdfAnalysis, Option<Vec<crate::ObjectHandle>>) {
+    fn into_parts(self) -> (VerifiedAnalysis, Option<Vec<crate::ObjectHandle>>) {
         match self {
             Self::Fresh(analysis) => (
                 analysis.report,
@@ -621,7 +622,7 @@ fn optimize_pdf_impl(
         EditDocument::from_bytes(input.to_vec())
     })?;
     let analysis = timed(&mut timings, "analysis", || {
-        analyze_document_for_optimization(input, &document)
+        analyze_document_for_optimization(&document)
     })?;
     optimize_pdf_with_document(
         document,
@@ -632,7 +633,14 @@ fn optimize_pdf_impl(
     )
 }
 
-/// Optimize `input` using a previously computed analysis of these exact bytes.
+/// Optimize `input` using immutable in-process analysis evidence of these exact bytes.
+/// Diagnostic reports cannot be supplied in place of verified evidence.
+///
+/// ```compile_fail
+/// use pdf_redox::{Config, PdfAnalysis, optimize_pdf_with_analysis};
+/// let report = PdfAnalysis::default();
+/// let _ = optimize_pdf_with_analysis(b"%PDF-1.4", &Config::default(), &report);
+/// ```
 ///
 /// # Errors
 ///
@@ -641,7 +649,7 @@ fn optimize_pdf_impl(
 pub fn optimize_pdf_with_analysis(
     input: &[u8],
     cfg: &Config,
-    analysis: &PdfAnalysis,
+    analysis: &VerifiedAnalysis,
 ) -> Result<(Vec<u8>, OptimizationReport)> {
     validate_config(cfg)?;
     if !analysis.matches_input(input) {
@@ -1129,7 +1137,8 @@ fn optimize_pdf_with_document(
     mut timings: BTreeMap<String, f64>,
     catalog: Option<&mut GlyphCatalog>,
 ) -> Result<(Vec<u8>, OptimizationReport)> {
-    let (before, ext_gstate_handles) = analysis.into_parts();
+    let (evidence, ext_gstate_handles) = analysis.into_parts();
+    let before = evidence.report();
     let ext_gstate_dictionary_handles = ext_gstate_handles.as_deref();
     let flate_level = cfg.optimization_goal.flate_level();
     let preservation_fast_path = preservation_uses_fast_path(&cfg.preservation);
@@ -1207,7 +1216,7 @@ fn optimize_pdf_with_document(
         &mut document,
         FontDedupContext {
             cfg,
-            before: &before,
+            before,
             pages: &stable_pages,
             preservation: &preservation,
             scrub: &scrub,
@@ -1433,7 +1442,7 @@ fn optimize_pdf_with_document(
         flate_reuse_cache,
         FinalizationContext {
             cfg,
-            before: &before,
+            before,
             pages: &stable_pages,
             raster_evidence: &raster_evidence,
             generated_page_xobjects: &vector_compaction.generated_page_xobjects,
@@ -1491,7 +1500,7 @@ fn optimize_pdf_with_document(
         unfiltered_flate,
         font_cid_cmap_strip,
     };
-    let report = run_stats.into_report(&document, cfg, before, output.len(), timings);
+    let report = run_stats.into_report(&document, cfg, evidence, output.len(), timings);
     Ok((output, report))
 }
 
@@ -1551,11 +1560,9 @@ mod tests {
                 extgstate_converges_after_font_dedup_fixture()?,
             ),
         ] {
-            let analysis = analyze_document_for_optimization(
-                &input,
-                &EditDocument::from_bytes(input.clone())?,
-            )?
-            .report;
+            let analysis =
+                analyze_document_for_optimization(&EditDocument::from_bytes(input.clone())?)?
+                    .report;
             for goal in [
                 crate::OptimizationGoal::Size,
                 crate::OptimizationGoal::Processing,
@@ -1637,8 +1644,7 @@ mod tests {
     fn finalization_preserves_stage_timing_contract_in_both_goals() -> Result<()> {
         let input = duplicate_extgstate_fixture()?;
         let analysis =
-            analyze_document_for_optimization(&input, &EditDocument::from_bytes(input.clone())?)?
-                .report;
+            analyze_document_for_optimization(&EditDocument::from_bytes(input.clone())?)?.report;
         for goal in [
             crate::OptimizationGoal::Size,
             crate::OptimizationGoal::Processing,
@@ -2124,7 +2130,7 @@ mod tests {
         assert_eq!(report.form_metadata_payload_groups_factored, 1);
         assert_eq!(report.form_metadata_payload_wrappers_rewritten, 1);
         assert!(report.form_metadata_payload_duplicate_raw_bytes_factored >= 4096);
-        let analysis = crate::analyze_pdf_preflight(&output)?;
+        let analysis = crate::analyze_pdf_preflight(&output)?.into_report();
         assert_eq!(analysis.authoring_metadata_key_count, 2);
         Ok(())
     }
@@ -2318,7 +2324,7 @@ mod tests {
             report.preservation.dropped_authoring_keys.get("/PieceInfo"),
             Some(&1)
         );
-        let analysis = crate::analyze_pdf_preflight(&output)?;
+        let analysis = crate::analyze_pdf_preflight(&output)?.into_report();
         assert!(
             !analysis
                 .risks
@@ -2367,7 +2373,7 @@ mod tests {
         assert_eq!(source.page_count(), 1);
 
         let (output, report) = optimize_pdf(&input, &Config::optimize_only())?;
-        assert_eq!(report.before.page_count, 1);
+        assert_eq!(report.before.report().page_count, 1);
         let rewritten = SourcePdf::from_bytes(output)?;
         assert_eq!(rewritten.page_count(), 1);
         Ok(())
@@ -2377,10 +2383,10 @@ mod tests {
     fn complete_preservation_inventory_keeps_cleanup_for_present_keys() -> Result<()> {
         let input = practical_cleanup_fixture()?;
         let document = EditDocument::from_bytes(input.clone())?;
-        let analysis = analyze_document_for_optimization(&input, &document)?.report;
-        assert!(analysis.preservation_key_inventory_complete);
-        assert!(analysis.piece_info_key_count > 0);
-        assert!(analysis.authoring_metadata_key_count > 0);
+        let analysis = analyze_document_for_optimization(&document)?.report;
+        assert!(analysis.report().preservation_key_inventory_complete);
+        assert!(analysis.report().piece_info_key_count > 0);
+        assert!(analysis.report().authoring_metadata_key_count > 0);
 
         let mut config = Config::optimize_only();
         config.preservation = crate::PreservationConfig::known_functional();
@@ -2393,24 +2399,26 @@ mod tests {
             report.preservation.dropped_authoring_keys.get("/Metadata"),
             Some(&1)
         );
-        let preflight = crate::analyze_pdf_preflight(&output)?;
+        let preflight = crate::analyze_pdf_preflight(&output)?.into_report();
         assert_eq!(preflight.piece_info_key_count, 0);
         assert_eq!(preflight.authoring_metadata_key_count, 0);
         Ok(())
     }
 
     #[test]
-    fn incomplete_cached_preservation_inventory_falls_back_to_full_cleanup() -> Result<()> {
+    fn editing_detached_analysis_cannot_suppress_preservation_cleanup() -> Result<()> {
         let input = practical_cleanup_fixture()?;
-        let document = EditDocument::from_bytes(input.clone())?;
-        let mut analysis = analyze_document_for_optimization(&input, &document)?.report;
-        analysis.preservation_key_inventory_complete = false;
-        analysis.piece_info_key_count = 0;
-        analysis.authoring_metadata_key_count = 0;
+        let evidence = crate::analyze_pdf_preflight(&input)?;
+        let mut detached = evidence.clone().into_report();
+        detached.piece_info_key_count = 0;
+        detached.authoring_metadata_key_count = 0;
+        detached.risks.clear();
+        assert_eq!(detached.piece_info_key_count, 0);
+        assert!(evidence.report().piece_info_key_count > 0);
 
         let mut config = Config::optimize_only();
         config.preservation = crate::PreservationConfig::known_functional();
-        let (output, report) = optimize_pdf_with_analysis(&input, &config, &analysis)?;
+        let (output, report) = optimize_pdf_with_analysis(&input, &config, &evidence)?;
         assert_eq!(
             report.preservation.dropped_authoring_keys.get("/PieceInfo"),
             Some(&1)
@@ -2419,9 +2427,9 @@ mod tests {
             report.preservation.dropped_authoring_keys.get("/Metadata"),
             Some(&1)
         );
-        let preflight = crate::analyze_pdf_preflight(&output)?;
-        assert_eq!(preflight.piece_info_key_count, 0);
-        assert_eq!(preflight.authoring_metadata_key_count, 0);
+        let output_analysis = crate::analyze_pdf_preflight(&output)?.into_report();
+        assert_eq!(output_analysis.piece_info_key_count, 0);
+        assert_eq!(output_analysis.authoring_metadata_key_count, 0);
         Ok(())
     }
 
@@ -2442,7 +2450,7 @@ mod tests {
     fn cached_analysis_api_without_extgstate_handles_falls_back_to_full_dedup() -> Result<()> {
         let input = duplicate_extgstate_fixture()?;
         let document = EditDocument::from_bytes(input.clone())?;
-        let analysis = analyze_document_for_optimization(&input, &document)?;
+        let analysis = analyze_document_for_optimization(&document)?;
         assert_eq!(analysis.ext_gstate_dictionary_handles.len(), 2);
 
         let cfg = Config::optimize_only();
@@ -2459,64 +2467,50 @@ mod tests {
     }
 
     #[test]
-    fn old_cached_font_dictionary_inventory_falls_back_to_exact_dedup() -> Result<()> {
-        let input = duplicate_font_dictionary_fixture()?;
-        let document = EditDocument::from_bytes(input.clone())?;
-        let mut analysis = analyze_document_for_optimization(&input, &document)?.report;
-        assert_eq!(analysis.font_dictionary_fingerprint_inventory_version, 1);
-        assert_eq!(analysis.font_dictionary_duplicate_fingerprint_groups, 1);
-        analysis.font_dictionary_fingerprint_inventory_version = 0;
-        analysis.font_dictionary_duplicate_fingerprint_groups = 0;
-
-        let (_, report) = optimize_pdf_with_analysis(&input, &Config::optimize_only(), &analysis)?;
-        assert_eq!(report.font_duplicate_dictionaries_detected, 1);
-        assert_eq!(report.font_dictionary_references_canonicalized, 1);
+    fn complete_and_preflight_evidence_preserve_exact_deduplication() -> Result<()> {
+        for input in [
+            duplicate_font_dictionary_fixture()?,
+            duplicate_to_unicode_fixture()?,
+        ] {
+            let cfg = Config::optimize_only();
+            let (fresh, fresh_report) = optimize_pdf(&input, &cfg)?;
+            for evidence in [
+                crate::analyze_pdf(&input)?,
+                crate::analyze_pdf_preflight(&input)?,
+            ] {
+                let (cached, report) = optimize_pdf_with_analysis(&input, &cfg, &evidence)?;
+                assert_eq!(cached, fresh);
+                assert_eq!(
+                    report.font_dictionary_references_canonicalized,
+                    fresh_report.font_dictionary_references_canonicalized
+                );
+                assert_eq!(
+                    report.to_unicode_references_canonicalized,
+                    fresh_report.to_unicode_references_canonicalized
+                );
+            }
+        }
         Ok(())
     }
 
     #[test]
-    fn old_cached_to_unicode_inventory_falls_back_to_exact_dedup() -> Result<()> {
-        let input = duplicate_to_unicode_fixture()?;
-        let document = EditDocument::from_bytes(input.clone())?;
-        let mut analysis = analyze_document_for_optimization(&input, &document)?.report;
-        assert_eq!(analysis.to_unicode_raw_payload_inventory_version, 1);
-        assert_eq!(analysis.to_unicode_raw_duplicate_payload_groups, 1);
-        analysis.to_unicode_raw_payload_inventory_version = 0;
-        analysis.to_unicode_raw_duplicate_payload_groups = 0;
-
-        let (_, report) = optimize_pdf_with_analysis(&input, &Config::optimize_only(), &analysis)?;
-        assert_eq!(report.to_unicode_duplicate_streams_detected, 1);
-        assert_eq!(report.to_unicode_references_canonicalized, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn matching_cached_analysis_is_reused() -> Result<()> {
+    fn cached_optimization_reuses_complete_analysis_without_reanalyzing() -> Result<()> {
         let input = corrupt_xref_with_compressed_page_tree_fixture()?;
-        let mut analysis =
-            analyze_document_for_optimization(&input, &EditDocument::from_bytes(input.clone())?)?
-                .report;
-        analysis.warnings.push("cached-analysis-marker".to_owned());
-        let (_, report) = optimize_pdf_with_analysis(&input, &Config::optimize_only(), &analysis)?;
-        assert!(
-            report
-                .before
-                .warnings
-                .iter()
-                .any(|warning| warning == "cached-analysis-marker")
-        );
+        let evidence = crate::analyze_pdf(&input)?;
+        let (_, report) = optimize_pdf_with_analysis(&input, &Config::optimize_only(), &evidence)?;
+        assert!(report.before.report().analysis_complete);
+        assert!(!report.stage_timings_ms.contains_key("analysis"));
         Ok(())
     }
 
     #[test]
     fn stale_cached_analysis_is_rejected() -> Result<()> {
         let input = corrupt_xref_with_compressed_page_tree_fixture()?;
-        let mut analysis =
-            analyze_document_for_optimization(&input, &EditDocument::from_bytes(input.clone())?)?
-                .report;
-        analysis.input_sha256 = "00".repeat(32);
+        let mut other = input.clone();
+        other.push(b' ');
+        let analysis = crate::analyze_pdf(&input)?;
         assert!(matches!(
-            optimize_pdf_with_analysis(&input, &Config::optimize_only(), &analysis),
+            optimize_pdf_with_analysis(&other, &Config::optimize_only(), &analysis),
             Err(crate::Error::AnalysisInputMismatch)
         ));
         Ok(())

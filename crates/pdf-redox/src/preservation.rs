@@ -1,6 +1,6 @@
 use crate::direct_object::{
     DirectDictionaryView, DirectObjectTarget, DirectObjectVisitor, DirectPathStep,
-    DirectWalkControl, value_at_direct_path, walk_direct_output_objects,
+    DirectWalkControl, NameMapTargets, value_at_direct_path, walk_direct_output_objects,
 };
 use crate::geometry::{Matrix, Rect, Rectangle};
 use crate::{
@@ -331,6 +331,57 @@ fn filter_annotations(
     Ok(kept_total)
 }
 
+fn is_file_attachment_annotation(document: &EditDocument, value: CurrentValue<'_>) -> Result<bool> {
+    let Some(annotation) = document.resolve_current_value(value)? else {
+        return Ok(false);
+    };
+    if annotation.resolved_name_is(document, b"Subtype", b"FileAttachment")? {
+        return Ok(true);
+    }
+    // A popup attached to a removed FileAttachment would otherwise become
+    // an orphan and keep the attachment annotation reachable.
+    if annotation.resolved_name_is(document, b"Subtype", b"Popup")?
+        && let Some(parent) = annotation.resolved_entry(document, b"Parent")?
+    {
+        return parent.resolved_name_is(document, b"Subtype", b"FileAttachment");
+    }
+    Ok(false)
+}
+
+/// Remove file-attachment annotations and their popups, retaining every
+/// other annotation in its original order. Only materialize changed pages.
+pub fn drop_file_attachment_annotations(document: &mut EditDocument) -> Result<usize> {
+    let (pages, _) = preservation_page_tree_targets(document)?;
+    let mut count = 0;
+    for page in pages {
+        let Some(AnnotationEntries::Array(items)) = page_annotation_entries(document, &page)?
+        else {
+            continue;
+        };
+        let mut removed = BTreeSet::new();
+        for (index, item) in items.enumerate() {
+            if is_file_attachment_annotation(document, item)? {
+                removed.insert(index);
+            }
+        }
+        if removed.is_empty() {
+            continue;
+        }
+        let Some(AnnotationEntries::Array(items)) = page_annotation_entries(document, &page)?
+        else {
+            continue;
+        };
+        let kept = items
+            .enumerate()
+            .filter(|(index, _)| !removed.contains(index))
+            .map(|(_, item)| item.into_cow().into_owned())
+            .collect();
+        replace_page_annotations(document, &page, kept)?;
+        count += removed.len();
+    }
+    Ok(count)
+}
+
 fn link_visual_shell(dictionary: &OwnedDictionary) -> OwnedObject {
     const LINK_VISUAL_KEYS: &[&[u8]] = &[
         b"Rect",
@@ -419,6 +470,7 @@ const fn keep_catalog_key(key: &[u8], policy: &PreservationConfig) -> bool {
 
 struct AuthoringRemovalVisitor {
     key: &'static [u8],
+    maps: NameMapTargets,
     removals: BTreeMap<DirectObjectTarget, BTreeSet<Vec<u8>>>,
 }
 
@@ -430,6 +482,7 @@ impl DirectObjectVisitor for AuthoringRemovalVisitor {
         path: &[DirectPathStep],
         dictionary: DirectDictionaryView<'_, '_>,
     ) -> Result<DirectWalkControl> {
+        self.maps.record(root, path, dictionary);
         let remove_key = dictionary.raw_value(self.key).is_some();
         let remove_modified = self.key == b"Metadata"
             && path.is_empty()
@@ -456,10 +509,6 @@ impl DirectObjectVisitor for AuthoringRemovalVisitor {
     fn visit_source_stream_length(&self) -> bool {
         false
     }
-
-    fn descend_dictionary_value(&self, key: &[u8]) -> bool {
-        key != self.key
-    }
 }
 
 fn drop_authoring_key(
@@ -467,14 +516,17 @@ fn drop_authoring_key(
     key: &'static [u8],
     stats: &mut PreservationStats,
 ) -> Result<()> {
-    // Discover against the original reachable graph before editing. A removed
-    // direct subtree is skipped, but independently reachable indirect targets
-    // remain separate roots, preserving the existing removal counts.
+    // Discover against the original reachable graph before editing. Name
+    // maps retain their arbitrary identifiers even when these coincide with
+    // standard metadata property names.
     let mut visitor = AuthoringRemovalVisitor {
         key,
+        maps: NameMapTargets::default(),
         removals: BTreeMap::new(),
     };
     walk_direct_output_objects(document, &mut visitor)?;
+    let maps = visitor.maps.finish(document)?;
+    visitor.removals.retain(|target, _| !maps.contains(target));
     apply_authoring_removals(document, visitor.removals, stats)
 }
 
