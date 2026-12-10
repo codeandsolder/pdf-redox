@@ -2841,7 +2841,7 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
         );
         let grouped = plan_text_edits(input, &BTreeMap::from([(spans[0], 0), (spans[1], 0)]))?;
         assert_eq!(grouped.groups_removed, 0);
-        assert!(grouped.edits.is_empty());
+        assert_eq!(grouped.edits, []);
         Ok(())
     }
 
