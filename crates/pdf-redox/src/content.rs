@@ -401,12 +401,7 @@ pub fn resolved_dictionary(
     document: &EditDocument,
     value: Option<&OwnedObject>,
 ) -> Result<Option<OwnedDictionary>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    Ok(document
-        .resolve_owned_value_cow(value)?
-        .and_then(crate::source::into_owned_dictionary))
+    resolved_current_dictionary(document, value.map(CurrentValue::Owned))
 }
 
 /// Return decoded page contents only if a /Contents entry is present.

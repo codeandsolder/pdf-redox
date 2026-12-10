@@ -304,18 +304,20 @@ fn form_contains_only_opaque_image(
     else {
         return Ok(false);
     };
-    let xobjects =
-        resolved_dictionary(document, resources.get(b"XObject".as_slice()))?.unwrap_or_default();
+    let bindings = crate::content::owned_resource_xobject_bindings(document, &resources)?;
+    if !bindings.complete {
+        return Ok(false);
+    }
     let Some(content) = crate::content::verified_form_content(document, handle)? else {
         return Ok(false);
     };
     let Some(draw) = single_image_form_draw(&content) else {
         return Ok(false);
     };
-    let Some(OwnedObject::Reference(next)) = xobjects.get(&draw) else {
+    let Some(&next) = bindings.handles.get(&draw) else {
         return Ok(false);
     };
-    is_proven_opaque_drawable(document, *next, active, depth + 1)
+    is_proven_opaque_drawable(document, next, active, depth + 1)
 }
 
 /// A Form with a single image/Form paint has no other drawing side effects.

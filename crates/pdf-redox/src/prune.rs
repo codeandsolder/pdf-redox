@@ -764,6 +764,49 @@ mod resource_retention_tests {
     }
 
     #[test]
+    fn pruning_preserves_streams_masquerading_as_resource_maps() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject 5 0 R /ExtGState << /Unused 7 0 R >> >> >>")?;
+        pdf.stream(4, b"", b"q Q")?;
+        // A stream has dictionary properties, but is not a resource dictionary.
+        pdf.stream(5, b"/Im 6 0 R", b"private opaque bytes")?;
+        pdf.stream(
+            6,
+            b"/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &[127],
+        )?;
+        pdf.object(7, b"<< /Type /ExtGState /ca 1 >>")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let pages = document.page_handles()?;
+        let stats = prune_resources(&mut document, &pages)?;
+        assert_eq!(stats.ext_gstates, 1);
+        assert_eq!(stats.xobjects, 0);
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        let resources = page_resources(&output, output.page_handles()?[0])?
+            .ok_or_else(|| crate::Error::Invalid("resources missing".into()))?;
+        let stream = resources
+            .get(b"XObject".as_slice())
+            .ok_or_else(|| crate::Error::Invalid("malformed map was removed".into()))?;
+        let Some(OwnedObject::Stream { dictionary, data }) = output.resolve_owned_value(stream)?
+        else {
+            return Err(crate::Error::Invalid(
+                "malformed map was converted into a dictionary".into(),
+            ));
+        };
+        assert!(dictionary.contains_key(b"Im".as_slice()));
+        assert_eq!(
+            data.bytes(output.source())?.as_ref(),
+            b"private opaque bytes"
+        );
+        assert!(
+            !crate::content::page_xobject_bindings(&output, output.page_handles()?[0])?.complete
+        );
+        Ok(())
+    }
+
+    #[test]
     fn pruning_retains_mask_bindings_used_only_by_shading_patterns() -> Result<()> {
         let mut document = EditDocument::from_bytes(borrowed_scope_fixture(false, true)?)?;
         let pages = document.page_handles()?;
