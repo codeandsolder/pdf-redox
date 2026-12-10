@@ -36,6 +36,36 @@ pub enum ComparisonMode {
     Difference,
 }
 
+/// Document-scoped history of visited indirect objects. Repeated selection
+/// does not duplicate entries, and a new branch discards the forward path.
+#[derive(Default)]
+struct ObjectHistory {
+    entries: Vec<ObjectId>,
+    cursor: usize,
+}
+
+impl ObjectHistory {
+    fn current(&self) -> Option<ObjectId> {
+        self.entries.get(self.cursor).copied()
+    }
+
+    fn visit(&mut self, id: ObjectId) {
+        if self.current() != Some(id) {
+            self.entries.truncate(self.cursor.saturating_add(1));
+            self.entries.push(id);
+            self.cursor = self.entries.len() - 1;
+        }
+    }
+
+    const fn can_back(&self) -> bool {
+        self.cursor > 0
+    }
+
+    const fn can_forward(&self) -> bool {
+        self.cursor + 1 < self.entries.len()
+    }
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Independent user-controlled display switches are orthogonal."
@@ -76,6 +106,9 @@ pub struct State {
     pub tab: Tab,
     pub selection: Option<usize>,
     pub object: Option<ObjectId>,
+    object_history: [ObjectHistory; 2],
+    object_ticket: u64,
+    pub object_error: Option<String>,
     pub details: Option<CosInspection>,
     pub content: Option<ContentView>,
     pub collapsed: BTreeSet<usize>,
@@ -135,6 +168,9 @@ impl State {
             tab: Tab::Paint,
             selection: None,
             object: None,
+            object_history: std::array::from_fn(|_| ObjectHistory::default()),
+            object_ticket: 0,
+            object_error: None,
             details: None,
             content: None,
             collapsed: BTreeSet::new(),
@@ -311,7 +347,7 @@ impl State {
         if page < self.count() && page != self.page {
             self.page = page;
             self.page_input = (page + 1).to_string();
-            self.invalidate();
+            self.invalidate_page();
             self.schedule();
         }
     }
@@ -321,6 +357,9 @@ impl State {
             self.active = side;
             self.clear_selection();
             self.refresh();
+            if self.tab == Tab::Objects {
+                self.restore_object();
+            }
             if self.tab == Tab::Content {
                 self.browse_content(0);
             }
@@ -335,14 +374,24 @@ impl State {
         self.pending_hidden = None;
     }
 
-    fn clear_selection(&mut self) {
+    fn clear_page_selection(&mut self) {
         self.supersede_selection();
         self.selection = None;
-        self.object = None;
-        self.details = None;
         self.content = None;
         self.collapsed.clear();
         self.jump = None;
+    }
+
+    fn clear_object_selection(&mut self) {
+        self.object_ticket = self.object_ticket.wrapping_add(1);
+        self.object = None;
+        self.details = None;
+        self.object_error = None;
+    }
+
+    fn clear_selection(&mut self) {
+        self.clear_page_selection();
+        self.clear_object_selection();
     }
 
     pub fn refresh(&mut self) {
@@ -448,8 +497,7 @@ impl State {
         self.selection = Some(id);
         let changed_tab = self.tab != Tab::Paint;
         self.tab = Tab::Paint;
-        self.object = None;
-        self.details = None;
+        // A selected COS object is independent of page paint selection.
         if reveal {
             while let Some(p) = parent {
                 self.collapsed.remove(&p);
@@ -466,15 +514,67 @@ impl State {
     }
 
     pub fn select_object(&mut self, id: ObjectId) {
+        self.object_history[self.active.index()].visit(id);
+        self.display_object(id, true);
+    }
+
+    pub fn select_object_row(&mut self, id: ObjectId) {
+        self.object_history[self.active.index()].visit(id);
+        self.display_object(id, false);
+    }
+
+    pub const fn can_previous_object(&self) -> bool {
+        self.object_history[self.active.index()].can_back()
+    }
+
+    pub const fn can_next_object(&self) -> bool {
+        self.object_history[self.active.index()].can_forward()
+    }
+
+    pub fn previous_object(&mut self) {
+        let history = &mut self.object_history[self.active.index()];
+        if history.can_back() {
+            history.cursor -= 1;
+            self.restore_object();
+        }
+    }
+
+    pub fn next_object(&mut self) {
+        let history = &mut self.object_history[self.active.index()];
+        if history.can_forward() {
+            history.cursor += 1;
+            self.restore_object();
+        }
+    }
+
+    fn restore_object(&mut self) {
+        if let Some(id) = self.object_history[self.active.index()].current() {
+            self.display_object(id, true);
+        }
+    }
+
+    fn display_object(&mut self, id: ObjectId, reveal: bool) {
         self.supersede_selection();
         self.tab = Tab::Objects;
         self.object = Some(id);
         self.details = None;
-        self.query.clear();
+        self.object_error = None;
+        self.object_ticket = self.object_ticket.wrapping_add(1);
+        if reveal {
+            self.query.clear();
+        }
         self.refresh();
-        self.jump = self.object_rows.iter().position(|row| *row == id);
-        self.jump_revision = self.jump_revision.wrapping_add(1);
-        self.send(Request::Object(self.active, id));
+        self.jump = if reveal {
+            self.object_rows.iter().position(|row| *row == id)
+        } else {
+            None
+        };
+        if reveal {
+            self.jump_revision = self.jump_revision.wrapping_add(1);
+        }
+        if !self.send(Request::Object(self.object_ticket, self.active, id)) {
+            self.object_error = Some(self.status.clone());
+        }
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
@@ -483,6 +583,9 @@ impl State {
         self.query.clear();
         self.jump = None;
         self.refresh();
+        if tab == Tab::Objects && self.object.is_none() {
+            self.restore_object();
+        }
     }
 
     pub fn show_content(&mut self, stream: usize, span: Option<std::ops::Range<usize>>) {
@@ -758,12 +861,20 @@ impl State {
         }
     }
 
-    fn invalidate(&mut self) {
+    fn invalidate_page(&mut self) {
         self.pages = [None, None];
         self.difference = None;
         self.rendered = None;
-        self.clear_selection();
+        self.clear_page_selection();
         self.refresh();
+    }
+
+    fn invalidate(&mut self) {
+        self.clear_object_selection();
+        self.invalidate_page();
+        if self.tab == Tab::Objects {
+            self.restore_object();
+        }
     }
 
     fn clamp_page(&mut self) {
@@ -780,6 +891,7 @@ impl State {
     fn opened(&mut self, side: Side, info: DocumentInfo) {
         self.busy = false;
         if side == Side::Before {
+            self.object_history = std::array::from_fn(|_| ObjectHistory::default());
             self.docs[1] = None;
             self.hidden.clear();
             self.hidden_scanned = false;
@@ -795,6 +907,7 @@ impl State {
         if let Some(path) = &info.path {
             self.open_path = path.to_string_lossy().into_owned();
         }
+        self.object_history[side.index()] = ObjectHistory::default();
         self.docs[side.index()] = Some(info);
         self.active = side;
         self.clamp_page();
@@ -813,6 +926,7 @@ impl State {
             Reply::Opened(side, info) => self.opened(side, info),
             Reply::Optimized(info, report) => {
                 self.busy = false;
+                self.object_history[Side::After.index()] = ObjectHistory::default();
                 self.docs[1] = Some(info);
                 self.clamp_page();
                 self.report = match report {
@@ -868,11 +982,11 @@ impl State {
                     }
                 }
             }
-            Reply::Object(side, id, result) => {
-                if side == self.active && Some(id) == self.object {
+            Reply::Object(ticket, side, id, result) => {
+                if ticket == self.object_ticket && side == self.active && Some(id) == self.object {
                     match result {
                         Ok(details) => self.details = Some(details),
-                        Err(error) => self.status = error,
+                        Err(error) => self.object_error = Some(error),
                     }
                 }
             }
@@ -1248,6 +1362,148 @@ mod tests {
         assert!(state.tab == Tab::Report);
         assert!(state.selection.is_none());
         assert!(state.content.is_none());
+        Ok(())
+    }
+
+    fn next_object_request(
+        requests: &mut UnboundedReceiver<Request>,
+    ) -> Result<(u64, Side, ObjectId), tokio::sync::mpsc::error::TryRecvError> {
+        loop {
+            if let Request::Object(ticket, side, id) = requests.try_recv()? {
+                return Ok((ticket, side, id));
+            }
+        }
+    }
+
+    #[test]
+    fn cos_reference_history_preserves_filters_and_branches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let source = pdf_redox::SourcePdf::from_bytes(crate::worker::tests::fixture()?)?;
+        let mut info = document("fixture.pdf", 2);
+        info.objects = source.object_ids();
+        info.objects.sort_unstable();
+        state.docs[0] = Some(info);
+        let catalog = source.catalog_id();
+        let catalog_details = source.inspect_object(catalog)?;
+        let pages = catalog_details
+            .entries
+            .iter()
+            .find_map(|entry| (entry.key == "/Pages").then_some(entry.reference).flatten())
+            .ok_or("missing Pages reference")?;
+        let page = source
+            .inspect_object(pages)?
+            .entries
+            .iter()
+            .find_map(|entry| (entry.key == "[0]").then_some(entry.reference).flatten())
+            .ok_or("missing page reference")?;
+
+        state.set_tab(Tab::Objects);
+        state.filter(object_name(catalog));
+        state.select_object_row(catalog);
+        assert_eq!(state.object_rows, [catalog]);
+        assert_eq!(state.query, object_name(catalog));
+        let (ticket, side, id) = next_object_request(&mut rx)?;
+        assert_eq!(id, catalog);
+        state.receive(Reply::Object(ticket, side, id, Ok(catalog_details)));
+        state.go(1);
+        assert_eq!(state.object, Some(catalog));
+        assert_eq!(state.query, object_name(catalog));
+        assert!(state.details.is_some());
+        // Page navigation must not reload the same COS object.
+        assert!(next_object_request(&mut rx).is_err());
+
+        state.select_object(pages);
+        state.select_object(page);
+        assert!(state.can_previous_object());
+        assert!(!state.can_next_object());
+        state.previous_object();
+        assert_eq!(state.object, Some(pages));
+        state.previous_object();
+        assert_eq!(state.object, Some(catalog));
+        assert!(!state.can_previous_object());
+        state.next_object();
+        assert_eq!(state.object, Some(pages));
+        assert!(state.can_next_object());
+        state.select_object(pages);
+        assert!(state.can_next_object());
+        state.select_object(catalog);
+        assert!(!state.can_next_object());
+        state.previous_object();
+        assert_eq!(state.object, Some(pages));
+        Ok(())
+    }
+
+    #[test]
+    fn cos_history_and_pending_replies_are_isolated_by_document()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let source = pdf_redox::SourcePdf::from_bytes(crate::worker::tests::fixture()?)?;
+        let catalog = source.catalog_id();
+        let pages = ObjectId::new(2, 0);
+        state.docs = [
+            Some(document("original.pdf", 1)),
+            Some(document("comparison.pdf", 1)),
+        ];
+        state.select_object(catalog);
+        state.select_object(pages);
+        state.set_side(Side::After);
+        assert!(state.object.is_none());
+        assert!(!state.can_previous_object());
+        state.select_object(catalog);
+        let (first_ticket, first_side, first_id) = next_object_request(&mut rx)?;
+        assert_eq!(first_side, Side::Before);
+        assert_eq!(first_id, catalog);
+        let _ = next_object_request(&mut rx)?;
+        let (old_ticket, side, id) = next_object_request(&mut rx)?;
+        assert_eq!(side, Side::After);
+        state.receive(Reply::Opened(Side::After, document("replacement.pdf", 1)));
+        assert!(state.object.is_none());
+        assert!(!state.can_previous_object());
+        state.select_object(catalog);
+        let (ticket, new_side, new_id) = next_object_request(&mut rx)?;
+        assert_eq!(new_side, Side::After);
+        assert_eq!(new_id, catalog);
+        state.receive(Reply::Object(
+            old_ticket,
+            side,
+            id,
+            Err("stale reply".to_owned()),
+        ));
+        assert!(state.object_error.is_none());
+        state.receive(Reply::Object(
+            ticket,
+            new_side,
+            new_id,
+            Ok(source.inspect_object(catalog)?),
+        ));
+        assert_eq!(
+            state.details.as_ref().map(|details| details.id),
+            Some(catalog)
+        );
+        state.set_side(Side::Before);
+        assert_eq!(state.object, Some(pages));
+        assert!(state.can_previous_object());
+        state.receive(Reply::Object(
+            first_ticket,
+            first_side,
+            first_id,
+            Ok(source.inspect_object(catalog)?),
+        ));
+        assert!(state.details.is_none());
+        state.previous_object();
+        assert_eq!(state.object, Some(catalog));
+        state.receive(Reply::Opened(Side::Before, document("new-original.pdf", 1)));
+        assert!(state.object.is_none());
+        assert!(!state.can_previous_object());
+        state.set_side(Side::After);
+        assert!(state.object.is_none());
         Ok(())
     }
 }

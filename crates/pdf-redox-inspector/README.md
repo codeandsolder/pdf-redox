@@ -44,6 +44,10 @@ The inspector never overwrites an existing file.
 - Paint selection reveals the corresponding row and expands its ancestors.
   The COS tab lists indirect objects, lets you follow references, and shows
   dictionary and array entries without recursively traversing indirect cycles.
+  Back and Forward retain the reference trail independently for each document;
+  branching after Back discards the forward path. Selecting a filtered row
+  preserves the filter. COS inspection is independent of page navigation,
+  and replacing a document clears only the applicable object history.
 - The Report tab shows exact input/output sizes and signed size change, a
   searchable schema-driven metric explorer, ranked stage timings, and full
   JSON. Metrics retain unambiguous JSON Pointer paths, including nested

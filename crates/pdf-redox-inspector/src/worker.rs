@@ -91,7 +91,7 @@ pub enum Request {
     Open(Side, PathBuf),
     Optimize(Box<Config>),
     Render(RenderKey),
-    Object(Side, ObjectId),
+    Object(u64, Side, ObjectId),
     Pick(PickRequest),
     Hidden,
     Save(PathBuf),
@@ -102,7 +102,7 @@ pub enum Reply {
     Opened(Side, DocumentInfo),
     Optimized(DocumentInfo, Result<Box<ReportView>, String>),
     Rendered(RenderKey, Box<RenderResult>),
-    Object(Side, ObjectId, Result<CosInspection, String>),
+    Object(u64, Side, ObjectId, Result<CosInspection, String>),
     Picked(u64, Side, usize, Result<Option<usize>, String>),
     Hidden(Result<Vec<HiddenTextFinding>, String>),
     Saved(PathBuf),
@@ -692,12 +692,12 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
                 let result = render_documents(&mut documents, &key);
                 Reply::Rendered(key, Box::new(result))
             }
-            Request::Object(side, id) => {
+            Request::Object(ticket, side, id) => {
                 let result = documents[side.index()]
                     .as_ref()
                     .ok_or_else(|| "Document not loaded".to_owned())
                     .and_then(|doc| doc.source.inspect_object(id).map_err(|e| e.to_string()));
-                Reply::Object(side, id, result)
+                Reply::Object(ticket, side, id, result)
             }
             Request::Pick(request) => {
                 let result = documents[request.side.index()]

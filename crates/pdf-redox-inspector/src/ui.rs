@@ -567,7 +567,7 @@ fn object_row(s: &mut State, index: usize) -> View {
             if s.object == Some(id) { "●" } else { "○" },
             object_name(id)
         ),
-        move |s: &mut State| s.select_object(id),
+        move |s: &mut State| s.select_object_row(id),
     )
     .boxed()
 }
@@ -606,7 +606,13 @@ fn detail(s: &State) -> View {
             ))
             .boxed();
         }
-        return label("Select a COS object").boxed();
+        return if let Some(error) = &s.object_error {
+            prose(format!("Object inspection failed: {error}")).boxed()
+        } else if let Some(id) = s.object {
+            prose(format!("Loading {}…", object_name(id))).boxed()
+        } else {
+            label("Select a COS object").boxed()
+        };
     }
     let Some(node) = s.pages[s.active.index()]
         .as_ref()
@@ -926,6 +932,18 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
         ))
         .boxed()
     };
+    let object_navigation = (s.tab == Tab::Objects).then(|| {
+        flex_row((
+            text_button("Back", State::previous_object)
+                .disabled(!s.can_previous_object())
+                .flex(1.0),
+            text_button("Forward", State::next_object)
+                .disabled(!s.can_next_object())
+                .flex(1.0),
+        ))
+        .gap(4.px())
+        .boxed()
+    });
     flex_col((
         label(format!("INSPECT · {:?}", s.active)),
         flex_row((
@@ -971,6 +989,7 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
             })
             .disabled(dictionary_id.is_none()),
         )),
+        object_navigation,
         content.flex(1.0),
     ))
     .padding(6.px())
