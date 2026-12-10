@@ -27,6 +27,7 @@ pub(crate) mod hidden_text;
 mod icc_alternate;
 pub(crate) mod images;
 mod inline_images;
+mod inline_jpeg_scrub;
 mod jpeg;
 mod jpeg_optimize;
 mod microstroke;

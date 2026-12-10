@@ -202,7 +202,7 @@ fn check_filter_expansion(output: &[u8]) -> Result<()> {
     }
 }
 
-fn write_resolved_value<'a>(
+pub fn write_resolved_value<'a>(
     document: &'a EditDocument,
     value: CurrentValue<'a>,
     output: &mut Vec<u8>,
