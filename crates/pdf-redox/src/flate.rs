@@ -373,6 +373,19 @@ fn minimum_flate_savings(raw_len: usize) -> usize {
     MIN_FLATE_SAVINGS_BYTES.max(proportional)
 }
 
+/// Measure the same normalized Flate payload that the later recompression
+/// phase could select. The existing relative/absolute saving floor applies.
+pub fn profitable_flate_recompression_len(
+    decoded: &[u8],
+    raw_len: usize,
+    level: crate::FlateLevel,
+) -> Result<Option<usize>> {
+    let Some(limit) = raw_len.checked_sub(minimum_flate_savings(raw_len)) else {
+        return Ok(None);
+    };
+    crate::stream_codec::flate_capped_encoded_len(decoded, limit, level)
+}
+
 fn has_special_stream_type(
     document: &crate::EditDocument,
     dictionary: &crate::OwnedDictionary,

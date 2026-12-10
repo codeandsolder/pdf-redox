@@ -135,6 +135,27 @@ impl<'a> FilterPipeline<'a> {
         Ok(Some(output))
     }
 
+    pub fn is_unfiltered(&self) -> bool {
+        self.stages.is_empty()
+    }
+
+    pub fn is_lone_flate(&self) -> bool {
+        matches!(self.stages.as_slice(), [stage] if stage.name == b"FlateDecode")
+    }
+
+    pub fn decode<'b>(
+        self,
+        document: &EditDocument,
+        encoded: Cow<'b, [u8]>,
+    ) -> Result<Cow<'b, [u8]>> {
+        let Some(filter_dictionary) = self.serialize(document)? else {
+            return Ok(encoded);
+        };
+        hayro_syntax::object::stream::decode_standalone_stream(&filter_dictionary, encoded.as_ref())
+            .map(Cow::Owned)
+            .map_err(|error| Error::Invalid(format!("failed to decode stream filters: {error:?}")))
+    }
+
     pub fn contains_dct(&self) -> bool {
         self.stages.iter().any(|stage| stage.name == b"DCTDecode")
     }
@@ -540,11 +561,13 @@ impl<'a> InlineFilterConfiguration<'a> {
     }
 
     pub fn decode(self, document: &EditDocument, encoded: Cow<'_, [u8]>) -> Result<Vec<u8>> {
-        let Some(filter_dictionary) = self.serialize(document)? else {
-            return Ok(encoded.into_owned());
-        };
-        hayro_syntax::object::stream::decode_standalone_stream(&filter_dictionary, encoded.as_ref())
-            .map_err(|error| Error::Invalid(format!("failed to decode stream filters: {error:?}")))
+        Ok(self
+            .pipeline(document)?
+            .ok_or_else(|| {
+                Error::Invalid("invalid or unsupported stream filter pipeline".to_owned())
+            })?
+            .decode(document, encoded)?
+            .into_owned())
     }
 }
 

@@ -1,6 +1,4 @@
-use crate::stream_codec::{
-    decode_stream, encode_flate, is_unfiltered_or_lone_flate, set_plain_flate,
-};
+use crate::stream_codec::{InlineFilterConfiguration, set_plain_flate};
 use crate::{
     EditDocument, Error, ObjectHandle as CowObjectHandle, OwnedDictionary, OwnedObject, Result,
     StreamData,
@@ -9,11 +7,16 @@ use crate::{
         DirectDictionaryView, DirectObjectVisitor, DirectPathStep, DirectWalkControl,
         walk_direct_output_objects,
     },
-    flate::{NEW_FLATE_FILTER_BYTES, profitable_unfiltered_encoding},
+    flate::{
+        NEW_FLATE_FILTER_BYTES, profitable_flate_recompression_len, profitable_unfiltered_encoding,
+    },
     source::CurrentValue,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct FontProgramUsage {
@@ -440,17 +443,26 @@ enum FontStreamEncoding {
 }
 
 impl FontStreamEncoding {
-    fn from_dictionary(dictionary: &OwnedDictionary) -> Self {
-        match dictionary.get(b"Filter".as_slice()) {
-            None => Self::Unfiltered,
-            // A direct name's spelling is emitted unchanged. A reference or
-            // singleton array costs at least as much as the abbreviated name.
-            Some(OwnedObject::Name(name)) => Self::Flate {
-                original_filter_cost: b" /Filter /".len() + name.len(),
-            },
-            Some(_) => Self::Flate {
-                original_filter_cost: b" /Filter /Fl".len(),
-            },
+    fn for_flate_stream(stream: &CurrentValue<'_>) -> Self {
+        // Direct names/arrays have exact serialized lengths; reference
+        // renumbering can change lengths, so use a lower bound for aliases.
+        let original_filter_cost =
+            stream
+                .dictionary_entry(b"Filter")
+                .map_or(b" /Filter /Fl".len(), |filter| {
+                    if let Some(name) = filter.name() {
+                        return b" /Filter /".len() + name.len();
+                    }
+                    if let Some(mut array) = filter.array_items()
+                        && let Some(first) = array.next()
+                        && let Some(name) = first.name()
+                    {
+                        return b" /Filter [/]".len() + name.len();
+                    }
+                    b" /Filter /Fl".len()
+                });
+        Self::Flate {
+            original_filter_cost,
         }
     }
 
@@ -465,30 +477,12 @@ impl FontStreamEncoding {
                 .map_or(raw_len, |encoded| encoded_stream_cost(encoded.len(), true))),
             Self::Flate {
                 original_filter_cost,
-            } => Ok(raw_len.saturating_add(original_filter_cost)),
-        }
-    }
-
-    fn encode_candidate(
-        self,
-        decoded: &[u8],
-        level: crate::FlateLevel,
-    ) -> Result<EncodedFontStream> {
-        match self {
-            Self::Unfiltered => Ok(profitable_unfiltered_encoding(decoded, level)?.map_or_else(
-                || EncodedFontStream {
-                    bytes: decoded.to_vec(),
-                    plain_flate: false,
-                },
-                |bytes| EncodedFontStream {
-                    bytes,
-                    plain_flate: true,
-                },
-            )),
-            Self::Flate { .. } => Ok(EncodedFontStream {
-                bytes: encode_flate(decoded, level)?,
-                plain_flate: true,
-            }),
+            } => {
+                let current = raw_len.saturating_add(original_filter_cost);
+                let recompressed = profitable_flate_recompression_len(decoded, raw_len, level)?
+                    .map_or(current, |len| encoded_stream_cost(len, true));
+                Ok(current.min(recompressed))
+            }
         }
     }
 }
@@ -507,16 +501,36 @@ struct EncodedFontStream {
 }
 
 impl EncodedFontStream {
+    fn from_decoded(decoded: &[u8], level: crate::FlateLevel) -> Result<Self> {
+        Ok(profitable_unfiltered_encoding(decoded, level)?.map_or_else(
+            || Self {
+                bytes: decoded.to_vec(),
+                plain_flate: false,
+            },
+            |bytes| Self {
+                bytes,
+                plain_flate: true,
+            },
+        ))
+    }
+
     const fn cost(&self) -> usize {
         encoded_stream_cost(self.bytes.len(), self.plain_flate)
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct EditableFontProgram {
-    decoded: Vec<u8>,
+struct EditableFontStream<'a> {
+    decoded: Cow<'a, [u8]>,
     raw_len: usize,
     encoding: FontStreamEncoding,
+}
+
+impl EditableFontStream<'_> {
+    fn original_cost(&self, level: crate::FlateLevel) -> Result<usize> {
+        self.encoding
+            .original_cost(&self.decoded, self.raw_len, level)
+    }
 }
 
 struct SparseCidUnionCandidate {
@@ -524,40 +538,40 @@ struct SparseCidUnionCandidate {
     descriptors: Vec<CowObjectHandle>,
     base_name: Vec<u8>,
     font: Vec<u8>,
+    skeleton: [u8; 32],
     raw_len: usize,
     original_cost: usize,
-    encoding: FontStreamEncoding,
 }
 
-/// Decode an inline unfiltered or lone-Flate font program. A validated
-/// encoding accompanies the bytes so the rewrite cannot confuse compression
-/// savings with savings from the font transformation itself.
-fn editable_font_program(
+/// Parse an inline font or mapping stream through a validated filter
+/// pipeline. Unfiltered source/overlay data stays borrowed, and compressed
+/// data is decoded once. Unknown or invalid encodings are not rewrite inputs.
+fn editable_font_stream(
     document: &EditDocument,
     program: CowObjectHandle,
-) -> Result<Option<EditableFontProgram>> {
-    let Some(object) = document.current_owned_object_cow(program)? else {
+) -> Result<Option<EditableFontStream<'_>>> {
+    let Some(stream) = document.current_value(program)? else {
         return Ok(None);
     };
-    let OwnedObject::Stream { dictionary, data } = object.as_ref() else {
+    let Ok(config) = InlineFilterConfiguration::from_stream(&stream) else {
         return Ok(None);
     };
-    if !is_unfiltered_or_lone_flate(document, dictionary)? {
+    let Ok(Some(pipeline)) = config.pipeline(document) else {
         return Ok(None);
-    }
-    let raw = data.bytes(document.source())?;
+    };
+    let encoding = if pipeline.is_unfiltered() {
+        FontStreamEncoding::Unfiltered
+    } else if pipeline.is_lone_flate() {
+        FontStreamEncoding::for_flate_stream(&stream)
+    } else {
+        return Ok(None);
+    };
+    let raw = stream.stream_bytes(document.source())?;
     let raw_len = raw.len();
-    let encoding = FontStreamEncoding::from_dictionary(dictionary);
-    let decoded = match encoding {
-        FontStreamEncoding::Unfiltered => raw.into_owned(),
-        FontStreamEncoding::Flate { .. } => {
-            let Ok(decoded) = decode_stream(document, dictionary, raw.as_ref()) else {
-                return Ok(None);
-            };
-            decoded
-        }
+    let Ok(decoded) = pipeline.decode(document, raw) else {
+        return Ok(None);
     };
-    Ok(Some(EditableFontProgram {
+    Ok(Some(EditableFontStream {
         decoded,
         raw_len,
         encoding,
@@ -614,11 +628,11 @@ fn union_sparse_cid_font_programs(
             continue;
         };
 
-        let Some(EditableFontProgram {
+        let Some(EditableFontStream {
             decoded,
             raw_len,
             encoding,
-        }) = editable_font_program(document, program)?
+        }) = editable_font_stream(document, program)?
         else {
             continue;
         };
@@ -626,31 +640,29 @@ fn union_sparse_cid_font_programs(
             continue;
         }
         let trimmed = sfnt_for_pdf_rendering(&decoded).map(|(trimmed, _)| trimmed);
-        if sparse_cid_union_skeleton_hash(trimmed.as_deref().unwrap_or(&decoded)).is_none() {
+        let Some(skeleton) = sparse_cid_union_skeleton_hash(trimmed.as_deref().unwrap_or(&decoded))
+        else {
             continue;
-        }
+        };
         let Ok(original_cost) = encoding.original_cost(&decoded, raw_len, flate_level) else {
             continue;
         };
-        let font = trimmed.unwrap_or(decoded);
+        let font = trimmed.unwrap_or_else(|| decoded.into_owned());
         candidates.push(SparseCidUnionCandidate {
             program,
             descriptors: descriptors.clone(),
             base_name,
             font,
+            skeleton,
             raw_len,
             original_cost,
-            encoding,
         });
     }
 
     let mut groups = BTreeMap::<(Vec<u8>, [u8; 32]), Vec<usize>>::new();
     for (index, candidate) in candidates.iter().enumerate() {
-        let Some(skeleton) = sparse_cid_union_skeleton_hash(&candidate.font) else {
-            continue;
-        };
         groups
-            .entry((candidate.base_name.clone(), skeleton))
+            .entry((candidate.base_name.clone(), candidate.skeleton))
             .or_default()
             .push(index);
     }
@@ -722,10 +734,7 @@ fn union_sparse_cid_font_programs(
         if !closure_ok {
             continue;
         }
-        let Ok(encoded) = canonical
-            .encoding
-            .encode_candidate(&union_font, flate_level)
-        else {
+        let Ok(encoded) = EncodedFontStream::from_decoded(&union_font, flate_level) else {
             continue;
         };
         let original_cost = indices
@@ -1153,6 +1162,10 @@ fn replace_encoded_stream(
     };
     if plain_flate {
         set_plain_flate(dictionary);
+    } else {
+        dictionary.remove(b"Filter".as_slice());
+        dictionary.remove(b"DecodeParms".as_slice());
+        dictionary.remove(b"Length".as_slice());
     }
     if let Some(length1) = font_length1
         && (length1.required || dictionary.contains_key(b"Length1".as_slice()))
@@ -1172,53 +1185,12 @@ struct DenseCidProgramUsers {
 fn decoded_u16_mapping(
     document: &EditDocument,
     handle: CowObjectHandle,
-) -> Result<Option<(OwnedDictionary, Vec<u16>, usize)>> {
-    let Some(object) = document.current_owned_object_cow(handle)? else {
+) -> Result<Option<EditableFontStream<'_>>> {
+    let Some(source) = editable_font_stream(document, handle)? else {
         return Ok(None);
     };
-    let OwnedObject::Stream { dictionary, data } = object.as_ref() else {
-        return Ok(None);
-    };
-    if !is_unfiltered_or_lone_flate(document, dictionary)? {
-        return Ok(None);
-    }
-    let raw = data.bytes(document.source())?;
-    let decoded = if dictionary.contains_key(b"Filter".as_slice()) {
-        let Ok(decoded) = decode_stream(document, dictionary, raw.as_ref()) else {
-            return Ok(None);
-        };
-        std::borrow::Cow::Owned(decoded)
-    } else {
-        // Direct maps can be inspected without copying the entire raw stream.
-        std::borrow::Cow::Borrowed(raw.as_ref())
-    };
-    if decoded.len() % 2 != 0 {
-        return Ok(None);
-    }
-    let values = decoded
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_be_bytes(*pair))
-        .collect::<Vec<_>>();
-    Ok(Some((dictionary.clone(), values, raw.len())))
-}
-
-fn encode_like_stream(
-    document: &EditDocument,
-    dictionary: &OwnedDictionary,
-    decoded: &[u8],
-    flate_level: crate::FlateLevel,
-) -> Result<Option<(Vec<u8>, bool)>> {
-    if !is_unfiltered_or_lone_flate(document, dictionary)? {
-        return Ok(None);
-    }
-    if !dictionary.contains_key(b"Filter".as_slice()) {
-        return Ok(Some((decoded.to_vec(), false)));
-    }
-    Ok(encode_flate(decoded, flate_level)
-        .ok()
-        .map(|encoded| (encoded, true)))
+    let (pairs, remainder) = source.decoded.as_chunks::<2>();
+    Ok((remainder.is_empty() && pairs.len() <= usize::from(u16::MAX) + 1).then_some(source))
 }
 
 /// Densely renumber TrueType GIDs for `CIDFontType2` programs whose every PDF
@@ -1289,58 +1261,49 @@ fn dense_compact_cidfont_type2_programs_with_usage(
         }
 
         let mut requested_gids = BTreeSet::from([0_u16]);
-        let mut map_data = Vec::<(CowObjectHandle, OwnedDictionary, Vec<u16>, usize)>::new();
+        let mut map_data = Vec::new();
         let mut maps_ok = true;
-        for map in &program_users.maps {
-            let Some((dictionary, values, raw_len)) = decoded_u16_mapping(document, *map)? else {
+        for &map in &program_users.maps {
+            let Some(source) = decoded_u16_mapping(document, map)? else {
                 maps_ok = false;
                 break;
             };
-            requested_gids.extend(values.iter().copied());
-            map_data.push((*map, dictionary, values, raw_len));
+            requested_gids.extend(
+                source
+                    .decoded
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&pair| u16::from_be_bytes(pair)),
+            );
+            map_data.push((map, source));
         }
         if !maps_ok {
             continue;
         }
 
-        let Some(program_object) = document.current_owned_object_cow(program)? else {
+        let Some(source) = editable_font_stream(document, program)? else {
             continue;
         };
-        let OwnedObject::Stream {
-            dictionary: program_dictionary,
-            data: program_data,
-        } = program_object.as_ref()
+        let Some(dense) = crate::font_subset::compact_glyph_ids(&source.decoded, &requested_gids)
         else {
             continue;
         };
-        if !is_unfiltered_or_lone_flate(document, program_dictionary)? {
-            continue;
-        }
-        let program_raw = program_data.bytes(document.source())?;
-        let program_decoded = if program_dictionary.contains_key(b"Filter".as_slice()) {
-            let Ok(decoded) = decode_stream(document, program_dictionary, program_raw.as_ref())
-            else {
-                continue;
-            };
-            std::borrow::Cow::Owned(decoded)
-        } else {
-            std::borrow::Cow::Borrowed(program_raw.as_ref())
-        };
-        let Some(dense) = crate::font_subset::compact_glyph_ids(&program_decoded, &requested_gids)
-        else {
+        let Ok(encoded_program) = EncodedFontStream::from_decoded(&dense.bytes, flate_level) else {
             continue;
         };
-        let Some((encoded_program, program_plain_flate)) =
-            encode_like_stream(document, program_dictionary, &dense.bytes, flate_level)?
-        else {
+        let Ok(mut before_cost) = source.original_cost(flate_level) else {
             continue;
         };
-
-        let mut encoded_maps = Vec::<(CowObjectHandle, Vec<u8>, usize, bool)>::new();
+        let mut after_cost = encoded_program.cost();
+        let mut before_encoded = source.raw_len;
+        let mut after_encoded = encoded_program.bytes.len();
+        let mut encoded_maps = Vec::with_capacity(map_data.len());
         let mut remap_ok = true;
-        for (map, dictionary, values, raw_len) in map_data {
-            let mut decoded = Vec::with_capacity(values.len().saturating_mul(2));
-            for old_gid in values {
+        for (map, source) in map_data {
+            let mut decoded = Vec::with_capacity(source.decoded.len());
+            for &pair in source.decoded.as_chunks::<2>().0 {
+                let old_gid = u16::from_be_bytes(pair);
                 let Some(new_gid) = dense.old_to_new.get(&old_gid).copied() else {
                     remap_ok = false;
                     break;
@@ -1350,47 +1313,33 @@ fn dense_compact_cidfont_type2_programs_with_usage(
             if !remap_ok {
                 break;
             }
-            let Some((encoded, plain_flate)) =
-                encode_like_stream(document, &dictionary, &decoded, flate_level)?
-            else {
+            let (Ok(original_cost), Ok(encoded)) = (
+                source.original_cost(flate_level),
+                EncodedFontStream::from_decoded(&decoded, flate_level),
+            ) else {
                 remap_ok = false;
                 break;
             };
-            encoded_maps.push((map, encoded, raw_len, plain_flate));
+            before_cost = before_cost.saturating_add(original_cost);
+            after_cost = after_cost.saturating_add(encoded.cost());
+            before_encoded = before_encoded.saturating_add(source.raw_len);
+            after_encoded = after_encoded.saturating_add(encoded.bytes.len());
+            encoded_maps.push((map, encoded));
         }
-        if !remap_ok {
+        if !remap_ok || after_cost >= before_cost {
             continue;
         }
 
-        let before_encoded = program_raw.len().saturating_add(
-            encoded_maps
-                .iter()
-                .map(|(_, _, raw_len, _)| *raw_len)
-                .sum::<usize>(),
-        );
-        let after_encoded = encoded_program.len().saturating_add(
-            encoded_maps
-                .iter()
-                .map(|(_, encoded, _, _)| encoded.len())
-                .sum::<usize>(),
-        );
-        if after_encoded >= before_encoded {
-            continue;
-        }
-
-        drop(program_decoded);
-        drop(program_raw);
-        drop(program_object);
         replace_font_program_data(
             document,
             program,
-            encoded_program,
-            program_plain_flate,
+            encoded_program.bytes,
+            encoded_program.plain_flate,
             dense.bytes.len(),
             true,
         )?;
-        for (map, encoded, _, plain_flate) in encoded_maps {
-            replace_current_stream_data(document, map, encoded, plain_flate)?;
+        for (map, encoded) in encoded_maps {
+            replace_current_stream_data(document, map, encoded.bytes, encoded.plain_flate)?;
         }
 
         stats.programs_optimized = stats.programs_optimized.saturating_add(1);
@@ -1484,11 +1433,11 @@ pub fn strip_font_editing_tables(
         if !graph.exclusive_programs.contains(&program) {
             continue;
         }
-        let Some(EditableFontProgram {
+        let Some(EditableFontStream {
             decoded,
             raw_len,
             encoding,
-        }) = editable_font_program(document, program)?
+        }) = editable_font_stream(document, program)?
         else {
             continue;
         };
@@ -1506,7 +1455,7 @@ pub fn strip_font_editing_tables(
         let Ok(original_cost) = encoding.original_cost(&decoded, raw_len, flate_level) else {
             continue;
         };
-        let Ok(encoded) = encoding.encode_candidate(candidate, flate_level) else {
+        let Ok(encoded) = EncodedFontStream::from_decoded(candidate, flate_level) else {
             continue;
         };
         if encoded.cost() >= original_cost {
@@ -1517,12 +1466,13 @@ pub fn strip_font_editing_tables(
         stats.original_encoded_bytes += raw_len;
         stats.optimized_encoded_bytes += encoded.bytes.len();
         stats.decoded_table_bytes_removed += removed_decoded_bytes;
+        let decoded_len = candidate.len();
         replace_font_program_data(
             document,
             program,
             encoded.bytes,
             encoded.plain_flate,
-            candidate.len(),
+            decoded_len,
             graph.fontfile2_programs.contains(&program),
         )?;
     }
@@ -1535,7 +1485,6 @@ pub const MIN_CID_CMAP_DECODED_BYTES_PER_DOCUMENT: usize = 4 * 1024;
 
 struct CidCmapStripCandidate {
     program: CowObjectHandle,
-    dictionary: OwnedDictionary,
     raw_len: usize,
     cmap_len: usize,
 }
@@ -1558,20 +1507,10 @@ fn cid_cmap_hint_has_material_opportunity(
         .collect::<BTreeSet<_>>();
     let mut total_cmap_len = 0_usize;
     for program in programs {
-        let Some(object) = document.current_owned_object_cow(program)? else {
+        let Some(source) = editable_font_stream(document, program)? else {
             continue;
         };
-        let OwnedObject::Stream { dictionary, data } = object.as_ref() else {
-            continue;
-        };
-        if !is_unfiltered_or_lone_flate(document, dictionary)? {
-            continue;
-        }
-        let raw = data.bytes(document.source())?;
-        let Ok(decoded) = decode_stream(document, dictionary, raw.as_ref()) else {
-            continue;
-        };
-        let Some(cmap_len) = crate::font_subset::cidfont_type2_cmap_size(&decoded) else {
+        let Some(cmap_len) = crate::font_subset::cidfont_type2_cmap_size(&source.decoded) else {
             continue;
         };
         if cmap_len < MIN_CID_CMAP_DECODED_BYTES_PER_PROGRAM {
@@ -1602,20 +1541,10 @@ fn cid_cmap_strip_candidate(
     document: &EditDocument,
     program: CowObjectHandle,
 ) -> Result<Option<CidCmapStripCandidate>> {
-    let Some(object) = document.current_owned_object_cow(program)? else {
+    let Some(source) = editable_font_stream(document, program)? else {
         return Ok(None);
     };
-    let OwnedObject::Stream { dictionary, data } = object.as_ref() else {
-        return Ok(None);
-    };
-    if !is_unfiltered_or_lone_flate(document, dictionary)? {
-        return Ok(None);
-    }
-    let raw = data.bytes(document.source())?;
-    let Ok(decoded) = decode_stream(document, dictionary, raw.as_ref()) else {
-        return Ok(None);
-    };
-    let Some(cmap_len) = crate::font_subset::cidfont_type2_cmap_size(&decoded) else {
+    let Some(cmap_len) = crate::font_subset::cidfont_type2_cmap_size(&source.decoded) else {
         return Ok(None);
     };
     if cmap_len < MIN_CID_CMAP_DECODED_BYTES_PER_PROGRAM {
@@ -1623,8 +1552,7 @@ fn cid_cmap_strip_candidate(
     }
     Ok(Some(CidCmapStripCandidate {
         program,
-        dictionary: dictionary.clone(),
-        raw_len: raw.len(),
+        raw_len: source.raw_len,
         cmap_len,
     }))
 }
@@ -1665,23 +1593,16 @@ pub fn strip_cidfont_type2_cmaps_after_dedup(
 
     let mut stats = FontOptimizationStats::default();
     for info in candidates {
-        let Some(program_object) = document.current_owned_object_cow(info.program)? else {
+        let Some(source) = editable_font_stream(document, info.program)? else {
             continue;
         };
-        let OwnedObject::Stream { data, .. } = program_object.as_ref() else {
-            continue;
-        };
-        let raw = data.bytes(document.source())?;
-        if raw.len() != info.raw_len {
+        if source.raw_len != info.raw_len {
             return Err(Error::Invalid(
                 "CIDFontType2 program changed between cmap measurement and rewrite".to_owned(),
             ));
         }
-        let Ok(decoded) = decode_stream(document, &info.dictionary, raw.as_ref()) else {
-            continue;
-        };
         let Some((candidate, removed_decoded_bytes)) =
-            crate::font_subset::strip_cidfont_type2_cmap(&decoded)
+            crate::font_subset::strip_cidfont_type2_cmap(&source.decoded)
         else {
             continue;
         };
@@ -1690,26 +1611,25 @@ pub fn strip_cidfont_type2_cmaps_after_dedup(
                 "CIDFontType2 cmap measurement changed during rewrite".to_owned(),
             ));
         }
-        let Some((encoded, plain_flate)) =
-            encode_like_stream(document, &info.dictionary, &candidate, flate_level)?
-        else {
+        let (Ok(original_cost), Ok(encoded)) = (
+            source.original_cost(flate_level),
+            EncodedFontStream::from_decoded(&candidate, flate_level),
+        ) else {
             continue;
         };
-        if encoded.len() >= info.raw_len {
+        if encoded.cost() >= original_cost {
             continue;
         }
         stats.programs_optimized += 1;
         stats.cid_cmaps_removed += 1;
         stats.cid_cmap_decoded_bytes_removed += removed_decoded_bytes;
         stats.original_encoded_bytes += info.raw_len;
-        stats.optimized_encoded_bytes += encoded.len();
-        drop(raw);
-        drop(program_object);
+        stats.optimized_encoded_bytes += encoded.bytes.len();
         replace_font_program_data(
             document,
             info.program,
-            encoded,
-            plain_flate,
+            encoded.bytes,
+            encoded.plain_flate,
             candidate.len(),
             graph.fontfile2_programs.contains(&info.program),
         )?;
@@ -1783,7 +1703,7 @@ pub fn probe_profitable_font_outline_subset(
             if gids.is_empty() {
                 continue;
             }
-            let Some(source) = editable_font_program(document, *program)? else {
+            let Some(source) = editable_font_stream(document, *program)? else {
                 continue;
             };
             if best_font_outline_candidate(&source, gids, true, true, flate_level).is_some() {
@@ -1805,7 +1725,7 @@ struct FontOutlineCandidate {
 }
 
 fn best_font_outline_candidate(
-    source: &EditableFontProgram,
+    source: &EditableFontStream<'_>,
     gids: &BTreeSet<u16>,
     allow_cff: bool,
     allow_truetype: bool,
@@ -1817,10 +1737,7 @@ fn best_font_outline_candidate(
     if variants.is_empty() {
         return None;
     }
-    let mut best_cost = source
-        .encoding
-        .original_cost(&source.decoded, source.raw_len, flate_level)
-        .ok()?;
+    let mut best_cost = source.original_cost(flate_level).ok()?;
     let mut best = None;
     for (mut subset, glyph_bytes_removed) in variants {
         let table_bytes_removed = if let Some((trimmed, removed)) = sfnt_for_pdf_rendering(&subset)
@@ -1830,7 +1747,7 @@ fn best_font_outline_candidate(
         } else {
             0
         };
-        let Ok(encoded) = source.encoding.encode_candidate(&subset, flate_level) else {
+        let Ok(encoded) = EncodedFontStream::from_decoded(&subset, flate_level) else {
             continue;
         };
         let cost = encoded.cost();
@@ -1883,7 +1800,7 @@ pub fn subset_font_outlines_after_dedup(
             continue;
         }
 
-        let Some(source) = editable_font_program(document, program)? else {
+        let Some(source) = editable_font_stream(document, program)? else {
             continue;
         };
         let Some(best) = best_font_outline_candidate(
@@ -1958,8 +1875,8 @@ mod tests {
         let descriptor = CowObjectHandle::Existing(ObjectId::new(7, 0));
 
         assert_eq!(
-            editable_font_program(&source, program)?,
-            editable_font_program(&overlay, program)?
+            editable_font_stream(&source, program)?,
+            editable_font_stream(&overlay, program)?
         );
         assert_eq!(
             descriptor_base_font_name(&source, descriptor)?,
@@ -2489,7 +2406,10 @@ mod tests {
 
     #[test]
     fn dense_cidfont_rewrites_explicit_map_and_is_idempotent() -> Result<()> {
-        let mut document = EditDocument::from_bytes(dense_cidfont_fixture()?)?;
+        let input = dense_cidfont_fixture()?;
+        let mut baseline = EditDocument::from_bytes(input.clone())?;
+        compress_fixture_streams(&mut baseline)?;
+        let mut document = EditDocument::from_bytes(input)?;
         let first = dense_compact_cidfont_type2_programs(&mut document, crate::FlateLevel::SIZE)?;
         assert_eq!(first.programs_dense_remapped, 1);
         assert_eq!(first.cid_to_gid_maps_rewritten, 1);
@@ -2511,11 +2431,28 @@ mod tests {
             assert_eq!(maxp.num_glyphs(), 2);
         }
 
+        compress_fixture_streams(&mut document)?;
         let output = document.write_compact()?;
+        assert!(output.len() < baseline.write_compact()?.len());
         let mut reparsed = EditDocument::from_bytes(output)?;
         let second = dense_compact_cidfont_type2_programs(&mut reparsed, crate::FlateLevel::SIZE)?;
         assert_eq!(second.programs_dense_remapped, 0);
         assert_eq!(second.cid_to_gid_maps_rewritten, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_remap_rejects_mapping_beyond_the_cid_address_space() -> Result<()> {
+        let mut document = EditDocument::from_bytes(dense_cidfont_fixture()?)?;
+        let map = CowObjectHandle::Existing(ObjectId::new(9, 0));
+        let OwnedObject::Stream { data, .. } = document.edit_handle(map)? else {
+            return Err(Error::Invalid("fixture CID map missing".into()));
+        };
+        *data = StreamData::Owned(vec![0; (usize::from(u16::MAX) + 2) * 2].into());
+        let before = document.write_compact()?;
+        let stats = dense_compact_cidfont_type2_programs(&mut document, crate::FlateLevel::SIZE)?;
+        assert_eq!(stats.programs_dense_remapped, 0);
+        assert_eq!(document.write_compact()?, before);
         Ok(())
     }
 
@@ -3620,7 +3557,7 @@ mod tests {
 
         let glyphs: Vec<_> = (0..5).map(|gid| Some(simple_test_glyph(gid))).collect();
         let font = sparse_union_test_font(&glyphs, [0, 0, 100, 100])?;
-        let encoded = encode_flate(&font, crate::FlateLevel::SIZE)?;
+        let encoded = crate::stream_codec::encode_flate(&font, crate::FlateLevel::SIZE)?;
         let mut pdf = ClassicPdfBuilder::new();
         pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
         pdf.object(2, b"<< /Type /Pages /Kids [3 0 R << /Type /Page /Parent 2 0 R /Contents 5 0 R >>] /Count 2 /MediaBox [0 0 100 100] /Resources << /Font << /F1 6 0 R >> >> >>")?;
