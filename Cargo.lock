@@ -1195,7 +1195,7 @@ version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
- "zlib-rs 0.6.8 (git+https://github.com/codeandsolder/zlib-rs-fast.git?rev=8ce62737008e5b36d8d1cc936e147e8dc100d349)",
+ "zlib-rs 0.6.8 (git+https://github.com/codeandsolder/zlib-rs-fast.git?rev=0ecc6ba11666060947214ec9c0211f16b262e52a)",
 ]
 
 [[package]]
@@ -2738,7 +2738,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wasm-bindgen",
  "write-fonts",
- "zlib-rs 0.6.8 (git+https://github.com/codeandsolder/zlib-rs-fast.git?rev=8ce62737008e5b36d8d1cc936e147e8dc100d349)",
+ "zlib-rs 0.6.8 (git+https://github.com/codeandsolder/zlib-rs-fast.git?rev=0ecc6ba11666060947214ec9c0211f16b262e52a)",
 ]
 
 [[package]]
@@ -5104,7 +5104,7 @@ source = "git+https://github.com/codeandsolder/zlib-rs-fast?rev=1f746b2e90019666
 [[package]]
 name = "zlib-rs"
 version = "0.6.8"
-source = "git+https://github.com/codeandsolder/zlib-rs-fast.git?rev=8ce62737008e5b36d8d1cc936e147e8dc100d349#8ce62737008e5b36d8d1cc936e147e8dc100d349"
+source = "git+https://github.com/codeandsolder/zlib-rs-fast.git?rev=0ecc6ba11666060947214ec9c0211f16b262e52a#0ecc6ba11666060947214ec9c0211f16b262e52a"
 dependencies = [
  "rayon-core",
 ]
