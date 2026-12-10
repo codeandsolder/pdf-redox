@@ -1802,11 +1802,55 @@ fn direct_dictionary_descriptor_program_ref(
     Ok(dictionary.direct_dictionary_reference(b"FontDescriptor", key))
 }
 
+/// A dense remap changes both the font program's GID address space and
+/// every explicit mapping stream. Count actual reference edges, not just
+/// owning objects: even a second property in the same owner can be a
+/// non-font consumer of either stream.
+#[derive(Default)]
+struct DenseReferenceInventory {
+    incoming: HashMap<CowObjectHandle, usize>,
+    cid_descriptors: HashMap<CowObjectHandle, usize>,
+    descriptor_programs: Vec<(CowObjectHandle, CowObjectHandle)>,
+    direct_programs: HashMap<CowObjectHandle, usize>,
+    cid_maps: HashMap<CowObjectHandle, usize>,
+}
+
+impl DenseReferenceInventory {
+    fn exclusive(
+        incoming: &HashMap<CowObjectHandle, usize>,
+        recognized: &HashMap<CowObjectHandle, usize>,
+        handle: CowObjectHandle,
+    ) -> bool {
+        recognized
+            .get(&handle)
+            .is_some_and(|count| incoming.get(&handle) == Some(count))
+    }
+
+    fn validate(mut self, users: &mut HashMap<CowObjectHandle, DenseCidProgramUsers>) {
+        for (descriptor, program) in self.descriptor_programs {
+            if Self::exclusive(&self.incoming, &self.cid_descriptors, descriptor) {
+                *self.direct_programs.entry(program).or_default() += 1;
+            }
+        }
+        for (&program, usage) in users {
+            if !Self::exclusive(&self.incoming, &self.direct_programs, program)
+                || usage
+                    .maps
+                    .iter()
+                    .any(|&map| !Self::exclusive(&self.incoming, &self.cid_maps, map))
+            {
+                usage.unsafe_mapping = true;
+            }
+        }
+    }
+}
+
 struct FontUsageGraphVisitor<'a> {
     program_usage: &'a mut HashMap<CowObjectHandle, FontProgramUsage>,
     descriptor_usage_edges: &'a mut Vec<(CowObjectHandle, FontProgramUsage)>,
     descriptor_program_edges: &'a mut Vec<(CowObjectHandle, CowObjectHandle)>,
     dense_users: &'a mut HashMap<CowObjectHandle, DenseCidProgramUsers>,
+    dense_references: &'a mut DenseReferenceInventory,
 }
 
 impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
@@ -1821,6 +1865,11 @@ impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
         // dictionaries nested below it are inspected for font semantics but do
         // not acquire the root handle as their own identity.
         if path.is_empty() {
+            if let Some(program) = dictionary.reference(b"FontFile2") {
+                self.dense_references
+                    .descriptor_programs
+                    .push((root, program));
+            }
             for key in FONT_FILE_KEYS {
                 if let Some(program) = dictionary.reference(key) {
                     self.descriptor_program_edges.push((root, program));
@@ -1829,6 +1878,23 @@ impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
         }
 
         let usage = direct_dictionary_font_usage(document, dictionary)?;
+        if usage.cidfont_type2 {
+            if let Some(descriptor) = dictionary.reference(b"FontDescriptor") {
+                *self
+                    .dense_references
+                    .cid_descriptors
+                    .entry(descriptor)
+                    .or_default() += 1;
+            } else if let Some(program) =
+                dictionary.direct_dictionary_reference(b"FontDescriptor", b"FontFile2")
+            {
+                *self
+                    .dense_references
+                    .direct_programs
+                    .entry(program)
+                    .or_default() += 1;
+            }
+        }
         if usage.cidfont_type2
             && let Some(program) =
                 direct_dictionary_descriptor_program_ref(document, dictionary, b"FontFile2")?
@@ -1841,6 +1907,7 @@ impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
                         .is_some_and(|object| object.is_stream()) =>
                 {
                     entry.maps.insert(map);
+                    *self.dense_references.cid_maps.entry(map).or_default() += 1;
                 }
                 _ => entry.unsafe_mapping = true,
             }
@@ -1861,6 +1928,20 @@ impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
         }
 
         Ok(DirectWalkControl::Descend)
+    }
+
+    fn visit_reference(
+        &mut self,
+        _: CowObjectHandle,
+        _: &[DirectPathStep],
+        target: CowObjectHandle,
+    ) -> Result<()> {
+        *self.dense_references.incoming.entry(target).or_default() += 1;
+        Ok(())
+    }
+
+    fn visit_source_stream_length(&self) -> bool {
+        false
     }
 }
 
@@ -1896,6 +1977,10 @@ impl FontUsageGraph {
 pub fn collect_font_usage_graph(document: &EditDocument) -> Result<FontUsageGraph> {
     let mut descriptor_usage_edges = Vec::new();
     let mut graph = FontUsageGraph::default();
+    let mut dense_references = DenseReferenceInventory::default();
+    for root in document.output_roots() {
+        *dense_references.incoming.entry(root).or_default() += 1;
+    }
     walk_direct_output_objects(
         document,
         &mut FontUsageGraphVisitor {
@@ -1903,8 +1988,10 @@ pub fn collect_font_usage_graph(document: &EditDocument) -> Result<FontUsageGrap
             descriptor_usage_edges: &mut descriptor_usage_edges,
             descriptor_program_edges: &mut graph.descriptor_program_edges,
             dense_users: &mut graph.dense_cid_program_users,
+            dense_references: &mut dense_references,
         },
     )?;
+    dense_references.validate(&mut graph.dense_cid_program_users);
     for (descriptor, usage) in descriptor_usage_edges {
         graph
             .descriptor_usage
@@ -3237,6 +3324,40 @@ mod tests {
 
         assert_eq!(reused_stats, fresh_stats);
         assert_eq!(reused_output, fresh_output);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_cidfont_never_rewrites_streams_or_descriptors_with_other_consumers() -> Result<()> {
+        let input = dense_cidfont_fixture()?;
+        for (owner, target) in [
+            (1, 5), // independent use of the font program
+            (1, 8), // independent use of its descriptor
+            (1, 9), // independent use of the mapping stream
+            (7, 9), // a distinct reference within the same font dictionary
+            (8, 5), // a distinct reference within the same descriptor
+        ] {
+            let mut document = EditDocument::from_bytes(input.clone())?;
+            let dictionary = document
+                .edit_object(ObjectId::new(owner, 0))?
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("fixture dictionary missing".into()))?;
+            dictionary.insert(
+                b"Private".to_vec(),
+                OwnedObject::array(vec![OwnedObject::Reference(CowObjectHandle::Existing(
+                    ObjectId::new(target, 0),
+                ))]),
+            );
+            let original = document.write_compact()?;
+            let stats =
+                dense_compact_cidfont_type2_programs(&mut document, crate::FlateLevel::SIZE)?;
+            assert_eq!(
+                stats.programs_dense_remapped, 0,
+                "owner {owner}, target {target}"
+            );
+            assert_eq!(stats.cid_to_gid_maps_rewritten, 0);
+            assert_eq!(document.write_compact()?, original);
+        }
         Ok(())
     }
 
