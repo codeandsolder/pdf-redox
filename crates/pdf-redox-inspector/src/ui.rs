@@ -271,10 +271,10 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
             text_button("Save after", State::save)
                 .disabled(s.busy || s.docs[1].is_none() || s.save_path.trim().is_empty()),
             checkbox("Config", s.show_config, |s: &mut State, v| {
-                s.show_config = v
+                s.show_config = v;
             }),
             checkbox("Inspector", s.show_inspector, |s: &mut State, v| {
-                s.show_inspector = v
+                s.show_inspector = v;
             }),
         )),
         flex_row((
@@ -296,7 +296,7 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
             text_button("Single", |s: &mut State| s.set_mode(ComparisonMode::Single))
                 .disabled(s.mode == ComparisonMode::Single),
             text_button("Difference", |s: &mut State| {
-                s.set_mode(ComparisonMode::Difference)
+                s.set_mode(ComparisonMode::Difference);
             })
             .disabled(s.mode == ComparisonMode::Difference),
             text_button("Before", |s: &mut State| s.set_side(Side::Before))
@@ -726,7 +726,7 @@ fn content_panel(s: &State) -> View {
     flex_col((
         flex_row((
             text_button("Previous", move |s: &mut State| {
-                s.browse_content(stream.saturating_sub(1))
+                s.browse_content(stream.saturating_sub(1));
             })
             .disabled(stream == 0),
             label(format!(
@@ -814,11 +814,11 @@ fn report_panel(s: &State) -> View {
         label(report.size_change()),
         flex_row((
             text_button("Metrics", |s: &mut State| {
-                s.set_report_mode(ReportMode::Metrics)
+                s.set_report_mode(ReportMode::Metrics);
             })
             .disabled(s.report_mode == ReportMode::Metrics),
             text_button("Timings", |s: &mut State| {
-                s.set_report_mode(ReportMode::Timings)
+                s.set_report_mode(ReportMode::Timings);
             })
             .disabled(s.report_mode == ReportMode::Timings),
             text_button("JSON", |s: &mut State| s.set_report_mode(ReportMode::Json))

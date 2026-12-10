@@ -237,8 +237,8 @@ impl State {
     }
 
     fn page_extent(&self, side: Side) -> Option<Rect> {
-        let size = self.docs[side.index()].as_ref()?.pages.get(self.page)?;
-        Some(Rect::from_origin_size((0.0, 0.0), *size))
+        let dimensions = self.docs[side.index()].as_ref()?.pages.get(self.page)?;
+        Some(Rect::from_origin_size((0.0, 0.0), *dimensions))
     }
 
     fn tile_requests(&self) -> [Vec<tiles::TileKey>; 2] {
@@ -949,7 +949,7 @@ mod tests {
             ]
         );
         state.filter("unmatched".to_owned());
-        assert!(state.report_rows.is_empty());
+        assert_eq!(state.report_rows, [] as [usize; 0]);
         state.set_tab(Tab::Paint);
         state.set_tab(Tab::Report);
         assert!(state.report_rows.len() >= 2);
@@ -978,7 +978,7 @@ mod tests {
             return Err("expected comparison render request".into());
         };
         assert!(key.difference);
-        assert!(!key.tiles[0].is_empty());
+        assert_ne!(key.tiles[0], [] as [tiles::TileKey; 0]);
         assert_eq!(key.tiles[0], key.tiles[1]);
         let before = state.pane(Side::Before).ok_or("before pane")?;
         let after = state.pane(Side::After).ok_or("after pane")?;

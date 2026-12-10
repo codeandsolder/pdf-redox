@@ -151,7 +151,7 @@ mod tests {
         let smaller = Rect::new(0.0, 0.0, 300.0, 100.0);
         let larger = Rect::new(0.0, 0.0, 800.0, 100.0);
         let viewport = Rect::new(400.0, 0.0, 700.0, 100.0);
-        assert!(visible(0, 1.0, viewport, smaller).is_empty());
+        assert_eq!(visible(0, 1.0, viewport, smaller), [] as [TileKey; 0]);
         let keys = registered_visible(0, 1.0, viewport, [Some(smaller), Some(larger)]);
         assert_eq!(keys[0].len(), 1);
         assert_eq!(keys[1].len(), 2);

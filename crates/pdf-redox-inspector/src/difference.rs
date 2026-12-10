@@ -119,7 +119,13 @@ fn compare_tile(
     }
     // Gutters are presentation padding, not independent samples. Replicate
     // the core border so filtering never invents a second comparison region.
-    for row in output.chunks_exact_mut(DIMENSION).skip(BORDER).take(CORE) {
+    for row in output
+        .as_chunks_mut::<DIMENSION>()
+        .0
+        .iter_mut()
+        .skip(BORDER)
+        .take(CORE)
+    {
         let first = row[BORDER];
         let last = row[BORDER + CORE - 1];
         row[..BORDER].fill(first);
