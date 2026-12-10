@@ -495,6 +495,9 @@ fn scrub_jpeg_metadata(
             stats.jpeg_metadata_bytes_removed += removed;
         }
     }
+    let inline = crate::inline_jpeg_scrub::scrub_inline_jpegs(document, aggressive)?;
+    stats.add("jpeg-metadata-inline", inline.images);
+    stats.jpeg_metadata_bytes_removed += inline.bytes;
     Ok(())
 }
 
