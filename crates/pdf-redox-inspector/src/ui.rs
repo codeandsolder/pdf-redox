@@ -212,26 +212,35 @@ fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
 fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
     flex_col((
         flex_row((
-            text_input(s.path.clone(), |s: &mut State, v| s.path = v).flex(1.0),
+            text_input(s.open_path.clone(), |s: &mut State, v| s.open_path = v).flex(1.0),
             text_button("Open before", |s: &mut State| {
-                s.open(Side::Before, PathBuf::from(&s.path));
+                s.open(Side::Before, PathBuf::from(&s.open_path));
             })
-            .disabled(s.busy),
+            .disabled(s.busy || s.open_path.trim().is_empty()),
             text_button("Open after", |s: &mut State| {
-                s.open(Side::After, PathBuf::from(&s.path));
+                s.open(Side::After, PathBuf::from(&s.open_path));
             })
-            .disabled(s.busy),
+            .disabled(s.busy || s.open_path.trim().is_empty()),
             text_button("Optimize", State::optimize).disabled(s.busy || s.docs[0].is_none()),
-            text_button("Save after", State::save).disabled(s.busy || s.docs[1].is_none()),
+        )),
+        flex_row((
+            label("Output"),
+            text_input(s.save_path.clone(), |s: &mut State, v| s.save_path = v).flex(1.0),
+            text_button("Save after", State::save)
+                .disabled(s.busy || s.docs[1].is_none() || s.save_path.trim().is_empty()),
+            checkbox("Config", s.show_config, |s: &mut State, v| {
+                s.show_config = v
+            }),
+            checkbox("Inspector", s.show_inspector, |s: &mut State, v| {
+                s.show_inspector = v
+            }),
         )),
         flex_row((
             text_button("Previous", |s: &mut State| s.go(s.page.saturating_sub(1)))
                 .disabled(s.page == 0),
-            label(format!(
-                "Page {} / {}",
-                if s.count() == 0 { 0 } else { s.page + 1 },
-                s.count()
-            )),
+            text_input(s.page_input.clone(), |s: &mut State, v| s.page_input = v).width(64.px()),
+            label(format!("/ {}", s.count())),
+            text_button("Go", State::jump_to_page).disabled(s.count() == 0),
             text_button("Next", |s: &mut State| s.go(s.page + 1)).disabled(s.page + 1 >= s.count()),
             text_button("−", |s: &mut State| s.zoom(0.8)),
             label(format!("{:.0}% fit", s.camera.zoom * 100.0)),
@@ -741,10 +750,34 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
 }
 
 fn canvas_panel(s: &State) -> impl WidgetView<State> + use<> {
-    let heading = if s.split {
-        "BEFORE  |  AFTER".to_owned()
+    let pane_title = |side: Side| {
+        s.docs[side.index()].as_ref().map_or_else(
+            || format!("{side:?} · not loaded"),
+            |doc| {
+                let name = doc
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .map_or_else(
+                        || "Optimized result".to_owned(),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
+                if s.page >= doc.pages.len() {
+                    format!("{side:?} · {name} · no page {}", s.page + 1)
+                } else {
+                    format!("{side:?} · {name}")
+                }
+            },
+        )
+    };
+    let heading: View = if s.split {
+        flex_row((
+            label(pane_title(Side::Before)).flex(1.0),
+            label(pane_title(Side::After)).flex(1.0),
+        ))
+        .boxed()
     } else {
-        format!("{:?} · aligned comparison", s.active)
+        label(pane_title(s.active)).boxed()
     };
     let legend = [
         PaintKind::Vector,
@@ -758,7 +791,7 @@ fn canvas_panel(s: &State) -> impl WidgetView<State> + use<> {
     .map(|kind| prose(format!("{kind:?}")).text_color(tint(kind)).boxed())
     .collect::<Vec<_>>();
     flex_col((
-        label(heading),
+        heading,
         canvas(|s: &mut State, ctx, scene, size| draw(s, scene, size, ctx.scale_factor()))
             .on_input(State::input)
             .flex(1.0),
@@ -785,14 +818,23 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
         })
         .collect::<Vec<_>>()
         .join("  |  ");
+    let center: View = if s.show_inspector {
+        split(canvas_panel(s), inspect_panel(s))
+            .split_point_from_end(360.px())
+            .boxed()
+    } else {
+        canvas_panel(s).boxed()
+    };
+    let workspace: View = if s.show_config {
+        split(config_panel(s), center)
+            .split_point_from_start(300.px())
+            .boxed()
+    } else {
+        center
+    };
     let view = flex_col((
         toolbar(s),
-        split(
-            config_panel(s),
-            split(canvas_panel(s), inspect_panel(s)).split_point_from_end(360.px()),
-        )
-        .split_point_from_start(300.px())
-        .flex(1.0),
+        workspace.flex(1.0),
         prose(summary),
         prose(s.status.clone()),
     ))

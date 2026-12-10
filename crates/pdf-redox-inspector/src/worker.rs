@@ -28,6 +28,7 @@ impl Side {
 
 #[derive(Debug)]
 pub struct DocumentInfo {
+    pub path: Option<PathBuf>,
     pub bytes: usize,
     pub pages: Vec<yarugc_app::kurbo::Size>,
     pub catalog: ObjectId,
@@ -35,10 +36,12 @@ pub struct DocumentInfo {
 }
 
 impl DocumentInfo {
-    fn new(source: &SourcePdf) -> Self {
+    fn new(document: &Document) -> Self {
+        let source = &document.source;
         let mut objects = source.object_ids();
         objects.sort_unstable();
         Self {
+            path: document.path.clone(),
             bytes: source.bytes().len(),
             pages: source
                 .syntax()
@@ -575,7 +578,7 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
         let reply = match request {
             Request::Open(side, path) => match open(path) {
                 Ok(document) => {
-                    let info = DocumentInfo::new(&document.source);
+                    let info = DocumentInfo::new(&document);
                     if side == Side::Before {
                         documents[1] = None;
                     }
@@ -586,7 +589,7 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
             },
             Request::Optimize(config) => match optimize(documents[0].as_ref(), &config) {
                 Ok((document, report)) => {
-                    let info = DocumentInfo::new(&document.source);
+                    let info = DocumentInfo::new(&document);
                     documents[1] = Some(document);
                     Reply::Optimized(info, Box::new(report))
                 }

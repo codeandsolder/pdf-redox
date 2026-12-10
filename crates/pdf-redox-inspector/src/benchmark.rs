@@ -169,7 +169,7 @@ pub fn run(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<()
         let index = number.checked_sub(1).ok_or("Pages are one-based")?;
         let (opened, open_ms) = timed(|| {
             let document = open(PathBuf::from(path))?;
-            let info = DocumentInfo::new(&document.source);
+            let info = DocumentInfo::new(&document);
             Ok::<_, String>((document, info))
         });
         let (mut document, info) = opened?;

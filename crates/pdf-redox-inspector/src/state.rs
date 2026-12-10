@@ -52,7 +52,11 @@ pub struct State {
     pending_hidden: Option<usize>,
     pub config: ConfigEditor,
     pub config_query: String,
-    pub path: String,
+    pub open_path: String,
+    pub save_path: String,
+    pub page_input: String,
+    pub show_config: bool,
+    pub show_inspector: bool,
     pub status: String,
     pub busy: bool,
     rendering: Option<RenderKey>,
@@ -102,7 +106,11 @@ impl State {
             pending_hidden: None,
             config: ConfigEditor::new(),
             config_query: String::new(),
-            path: String::new(),
+            open_path: String::new(),
+            save_path: String::new(),
+            page_input: String::new(),
+            show_config: true,
+            show_inspector: true,
             status: "Open a PDF to inspect it".to_owned(),
             busy: false,
             rendering: None,
@@ -156,8 +164,8 @@ impl State {
     }
 
     pub fn save(&mut self) {
-        if !self.busy {
-            self.busy = self.send(Request::Save(PathBuf::from(&self.path)));
+        if !self.busy && !self.save_path.trim().is_empty() {
+            self.busy = self.send(Request::Save(PathBuf::from(&self.save_path)));
         }
     }
 
@@ -215,9 +223,21 @@ impl State {
         }
     }
 
+    pub fn jump_to_page(&mut self) {
+        let page = self.page_input.trim().parse::<usize>().ok();
+        if let Some(page) = page.filter(|page| (1..=self.count()).contains(page)) {
+            self.go(page - 1);
+            self.page_input = page.to_string();
+        } else {
+            self.status = format!("Enter a page number from 1 to {}", self.count());
+        }
+    }
+
     pub fn go(&mut self, page: usize) {
         if page < self.count() && page != self.page {
             self.page = page;
+            self.page_input = (page + 1).to_string();
+            self.pending_hidden = None;
             self.pages = [None, None];
             self.clear_selection();
             self.refresh();
@@ -228,6 +248,7 @@ impl State {
     pub fn set_side(&mut self, side: Side) {
         if self.active != side {
             self.active = side;
+            self.pending_hidden = None;
             self.clear_selection();
             self.refresh();
             self.schedule();
@@ -560,6 +581,7 @@ impl State {
     fn invalidate(&mut self) {
         self.pages = [None, None];
         self.rendered = None;
+        self.pending_hidden = None;
         self.clear_selection();
         self.refresh();
     }
@@ -575,10 +597,27 @@ impl State {
                     self.config.clear_overrides();
                     self.pending_hidden = None;
                     self.page = 0;
+                    self.page_input = if info.pages.is_empty() {
+                        String::new()
+                    } else {
+                        "1".to_owned()
+                    };
+                    self.save_path = info.path.as_ref().map_or_else(String::new, |path| {
+                        path.with_extension("optimized.pdf")
+                            .to_string_lossy()
+                            .into_owned()
+                    });
                     self.camera = Camera::default();
+                }
+                if let Some(path) = &info.path {
+                    self.open_path = path.to_string_lossy().into_owned();
                 }
                 self.docs[side.index()] = Some(info);
                 self.active = side;
+                if self.count() > 0 {
+                    self.page = self.page.min(self.count() - 1);
+                    self.page_input = (self.page + 1).to_string();
+                }
                 self.report.clear();
                 self.status = format!("Opened {side:?}");
                 self.invalidate();
@@ -591,6 +630,10 @@ impl State {
             Reply::Optimized(info, report) => {
                 self.busy = false;
                 self.docs[1] = Some(info);
+                if self.count() > 0 && self.page >= self.count() {
+                    self.page = self.count() - 1;
+                    self.page_input = (self.page + 1).to_string();
+                }
                 self.status = format!(
                     "Saved {} bytes ({:.2}%)",
                     report.saved_bytes, report.saved_percent
@@ -669,4 +712,67 @@ impl State {
 
 pub fn object_name(id: ObjectId) -> String {
     format!("{} {} R", id.number(), id.generation())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(path: &str, pages: usize) -> DocumentInfo {
+        DocumentInfo {
+            path: Some(PathBuf::from(path)),
+            bytes: 100,
+            pages: vec![Size::new(600.0, 800.0); pages],
+            catalog: ObjectId::new(1, 0),
+            objects: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn opening_and_saving_use_distinct_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.receive(Reply::Opened(Side::Before, document("original.pdf", 5)));
+        assert_eq!(state.open_path, "original.pdf");
+        assert_eq!(state.save_path, "original.optimized.pdf");
+        assert_eq!(state.page_input, "1");
+        state.receive(Reply::Opened(Side::After, document("comparison.pdf", 6)));
+        assert_eq!(state.open_path, "comparison.pdf");
+        assert_eq!(state.save_path, "original.optimized.pdf");
+        state.save_path = "export.pdf".to_owned();
+        state.save();
+        assert!(matches!(rx.try_recv()?, Request::Render(_)));
+        assert!(
+            matches!(rx.try_recv()?, Request::Save(path) if path == PathBuf::from("export.pdf"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn page_navigation_checks_bounds_and_survives_shorter_comparison()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.receive(Reply::Opened(Side::Before, document("original.pdf", 2)));
+        state.receive(Reply::Opened(Side::After, document("comparison.pdf", 8)));
+        state.page_input = " 8 ".to_owned();
+        state.jump_to_page();
+        assert_eq!(state.page, 7);
+        assert_eq!(state.page_input, "8");
+        for invalid in ["0", "9", "NaN", ""] {
+            state.page_input = invalid.to_owned();
+            state.jump_to_page();
+            assert_eq!(state.page, 7);
+        }
+        state.receive(Reply::Opened(Side::After, document("shorter.pdf", 3)));
+        assert_eq!(state.page, 2);
+        assert_eq!(state.page_input, "3");
+        state.go(1);
+        assert_eq!(state.page_input, "2");
+        Ok(())
+    }
 }

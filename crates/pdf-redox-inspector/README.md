@@ -9,11 +9,17 @@ cargo run -p pdf-redox-inspector -- original.pdf optimized.pdf
 
 With a single document, edit the optimizer configuration and select **Optimize**
 to generate the after document. Alternatively, open an existing pair of PDFs.
-Enter a fresh destination path and select **Save after** to write the result.
+The separate output field defaults to the original filename with an
+`.optimized.pdf` suffix. Enter a fresh destination path and select **Save after**
+to write the result; opening a comparison file does not change this destination.
 The inspector never overwrites an existing file.
 
 ## Inspecting a page
 
+- Type a one-based page number and select **Go** to jump directly to it.
+  Pane headings show loaded filenames and identify missing comparison pages.
+- Hide **Config** and/or **Inspector** to give the page canvas more room, without
+  discarding optimizer settings or the active inspection.
 - Both views share PDF-point coordinates, pan and zoom. Toggle **Side by side**
   to switch between split and registered single-page comparison.
 - Drag to pan and scroll to zoom around the cursor. By default, clicks select
