@@ -3214,6 +3214,32 @@ mod tests {
     }
 
     #[test]
+    fn dense_compaction_rejects_out_of_range_gids_and_directory_aliases() -> Result<()> {
+        let document = EditDocument::from_bytes(dense_cidfont_fixture()?)?;
+        let source =
+            document.decoded_stream_data(CowObjectHandle::Existing(ObjectId::new(5, 0)))?;
+        let requested = BTreeSet::from([3]);
+        let valid = crate::font_subset::compact_glyph_ids(&source, &requested)
+            .ok_or_else(|| Error::Invalid("valid fixture should compact".into()))?;
+        assert_eq!(valid.old_to_new.get(&3), Some(&1));
+        assert!(crate::font_subset::compact_glyph_ids(&source, &BTreeSet::from([4])).is_none());
+
+        let font = write_fonts::read::FontRef::new(&source)
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let index = font
+            .table_directory()
+            .table_records()
+            .iter()
+            .position(|record| record.tag().to_be_bytes() == *b"glyf")
+            .ok_or_else(|| Error::Invalid("fixture glyph table missing".into()))?;
+        let mut corrupted = source.clone();
+        let offset = 12 + index * 16 + 8;
+        corrupted[offset..offset + 4].copy_from_slice(&12_u32.to_be_bytes());
+        assert!(crate::font_subset::compact_glyph_ids(&corrupted, &requested).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn blank_unused_glyph_outlines_keeps_notdef_composite_dependencies() -> Result<()> {
         use write_fonts::read::{FontRef, TableProvider};
 

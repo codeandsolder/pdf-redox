@@ -38,6 +38,18 @@ pub fn validated_tables<'a>(font: &FontRef<'a>) -> Option<Vec<(Tag, &'a [u8])>> 
         return None;
     }
     let bytes = font.data().as_bytes();
+    // TableDirectory borrows the original font bytes at the selected face's
+    // offset (including TTCs). Its address difference gives the directory's
+    // range without interpreting the collection header a second time.
+    let directory = font.table_directory();
+    let directory_start = directory
+        .offset_data()
+        .as_bytes()
+        .as_ptr()
+        .addr()
+        .checked_sub(bytes.as_ptr().addr())?;
+    let directory_end = directory_start.checked_add(directory.table_records_byte_range().end)?;
+    bytes.get(directory_start..directory_end)?;
     let mut seen = BTreeSet::new();
     let mut ranges = Vec::with_capacity(records.len());
     let mut tables = Vec::with_capacity(records.len());
@@ -50,7 +62,13 @@ pub fn validated_tables<'a>(font: &FontRef<'a>) -> Option<Vec<(Tag, &'a [u8])>> 
             return None;
         }
         let data = bytes.get(start..end)?;
+        if tag == Tag::new(b"head") && data.len() < 54 {
+            return None;
+        }
         if !data.is_empty() {
+            if start < directory_end && end > directory_start {
+                return None;
+            }
             ranges.push(start..end);
         }
         tables.push((tag, data));
@@ -336,7 +354,18 @@ mod tests {
         outside[loca + 8..loca + 12].copy_from_slice(&u32::MAX.to_be_bytes());
         let mut overlapping = original.clone();
         overlapping[loca + 8..loca + 12].copy_from_slice(&original[glyph + 8..glyph + 12]);
-        for bytes in [duplicate, outside, overlapping] {
+        let mut directory_overlap = original.clone();
+        directory_overlap[loca + 8..loca + 12].copy_from_slice(&12_u32.to_be_bytes());
+        let mut short_head = original.clone();
+        let head = required(record(&original, *b"head"))?;
+        short_head[head + 12..head + 16].copy_from_slice(&8_u32.to_be_bytes());
+        for bytes in [
+            duplicate,
+            outside,
+            overlapping,
+            directory_overlap,
+            short_head,
+        ] {
             assert!(strip_pdf_unused_tables(&bytes).is_none());
             assert!(replace_glyf_and_loca(&bytes, vec![1], vec![2]).is_none());
             assert!(compact_glyph_ids(&bytes, &BTreeSet::from([0])).is_none());
