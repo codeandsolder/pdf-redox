@@ -231,6 +231,40 @@ impl State {
             .is_some_and(|doc| self.page < doc.pages.len())
     }
 
+    fn page_extent(&self, side: Side) -> Option<Rect> {
+        let size = self.docs[side.index()].as_ref()?.pages.get(self.page)?;
+        Some(Rect::from_origin_size((0.0, 0.0), *size))
+    }
+
+    fn tile_requests(&self) -> [Vec<tiles::TileKey>; 2] {
+        let sides = [Side::Before, Side::After];
+        if self.mode == ComparisonMode::Difference {
+            let Some(pane) = self.pane(self.active) else {
+                return [Vec::new(), Vec::new()];
+            };
+            return tiles::registered_visible(
+                self.page,
+                pane.scale * self.device_scale,
+                pane.transform.inverse().transform_rect_bbox(pane.rect),
+                sides.map(|side| self.page_extent(side)),
+            );
+        }
+        sides.map(|side| {
+            if self.mode == ComparisonMode::Single && side != self.active {
+                return Vec::new();
+            }
+            let (Some(extent), Some(pane)) = (self.page_extent(side), self.pane(side)) else {
+                return Vec::new();
+            };
+            tiles::visible(
+                self.page,
+                pane.scale * self.device_scale,
+                pane.transform.inverse().transform_rect_bbox(pane.rect),
+                extent,
+            )
+        })
+    }
+
     pub fn schedule(&mut self) {
         if self.busy || self.rendering.is_some() || self.count() == 0 {
             return;
@@ -238,25 +272,7 @@ impl State {
         let key = RenderKey {
             page: self.page,
             difference: self.mode == ComparisonMode::Difference,
-            tiles: std::array::from_fn(|i| {
-                let side = if i == 0 { Side::Before } else { Side::After };
-                if self.mode == ComparisonMode::Single && side != self.active {
-                    return Vec::new();
-                }
-                let Some(extent) = self.docs[i].as_ref().and_then(|d| d.pages.get(self.page))
-                else {
-                    return Vec::new();
-                };
-                let Some(pane) = self.pane(side) else {
-                    return Vec::new();
-                };
-                tiles::visible(
-                    self.page,
-                    pane.scale * self.device_scale,
-                    pane.transform.inverse().transform_rect_bbox(pane.rect),
-                    Rect::from_origin_size((0.0, 0.0), *extent),
-                )
-            }),
+            tiles: self.tile_requests(),
         };
         if self.rendered.as_ref() != Some(&key) && self.send(Request::Render(key.clone())) {
             self.rendering = Some(key);

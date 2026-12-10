@@ -93,6 +93,30 @@ pub fn visible(page: usize, pixels_per_point: f64, viewport: Rect, extent: Rect)
         .collect()
 }
 
+/// Register both pages on the union of their visible tile cores. A page may
+/// cover part of a requested tile even when its own page rectangle does not
+/// intersect the viewport (e.g. panning just beyond a smaller page's edge).
+pub fn registered_visible(
+    page: usize,
+    pixels_per_point: f64,
+    viewport: Rect,
+    extents: [Option<Rect>; 2],
+) -> [Vec<TileKey>; 2] {
+    let extents = extents.map(|extent| {
+        extent.filter(|rect| rect.is_finite() && rect.width() > 0.0 && rect.height() > 0.0)
+    });
+    let Some(union) = extents.iter().flatten().copied().reduce(|a, b| a.union(b)) else {
+        return [Vec::new(), Vec::new()];
+    };
+    let keys = visible(page, pixels_per_point, viewport, union);
+    extents.map(|extent| {
+        keys.iter()
+            .copied()
+            .filter(|key| extent.is_some_and(|extent| key.rect().overlaps(extent)))
+            .collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +139,18 @@ mod tests {
             visible(3, 512.0, Rect::new(-100.0, -100.0, -1.0, -1.0), extent),
             []
         );
+    }
+
+    #[test]
+    fn registered_tiles_include_covered_pixels_beyond_the_viewport_edge() {
+        let smaller = Rect::new(0.0, 0.0, 300.0, 100.0);
+        let larger = Rect::new(0.0, 0.0, 800.0, 100.0);
+        let viewport = Rect::new(400.0, 0.0, 700.0, 100.0);
+        assert!(visible(0, 1.0, viewport, smaller).is_empty());
+        let keys = registered_visible(0, 1.0, viewport, [Some(smaller), Some(larger)]);
+        assert_eq!(keys[0].len(), 1);
+        assert_eq!(keys[1].len(), 2);
+        assert_eq!(keys[0][0], keys[1][0]);
+        assert_eq!(keys[0][0].rect(), Rect::new(0.0, 0.0, 512.0, 512.0));
     }
 }
