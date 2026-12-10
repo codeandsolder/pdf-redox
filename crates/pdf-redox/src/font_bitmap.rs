@@ -112,12 +112,12 @@ impl Subtable<'_> {
             }
             LocationIndex::SparseOffsets16(pairs) => {
                 let place = pairs[..pairs.len().checked_sub(1)?]
-                    .binary_search_by_key(&gid, pair_gid)
+                    .binary_search_by_key(&gid, |row| pair_gid(*row))
                     .ok()?;
                 (
-                    usize::from(pair_offset(&pairs[place])),
+                    usize::from(pair_offset(pairs[place])),
                     usize::from(
-                        pair_offset(&pairs[place + 1]).checked_sub(pair_offset(&pairs[place]))?,
+                        pair_offset(pairs[place + 1]).checked_sub(pair_offset(pairs[place]))?,
                     ),
                     None,
                 )
@@ -141,11 +141,11 @@ impl Subtable<'_> {
         })
     }
 }
-const fn pair_gid(row: &[u8; 4]) -> u16 {
+const fn pair_gid(row: [u8; 4]) -> u16 {
     u16::from_be_bytes([row[0], row[1]])
 }
 
-const fn pair_offset(row: &[u8; 4]) -> u16 {
+const fn pair_offset(row: [u8; 4]) -> u16 {
     u16::from_be_bytes([row[2], row[3]])
 }
 
@@ -220,17 +220,17 @@ fn parse_subtable<'a>(eblc: &'a [u8], ebdt: &[u8], first: u16, last: u16) -> Opt
                 checked_slice(eblc, 12, n.checked_add(1)?.checked_mul(4)?)?.as_chunks::<4>();
             if !pairs[..n]
                 .iter()
-                .all(|row| (first..=last).contains(&pair_gid(row)))
+                .all(|row| (first..=last).contains(&pair_gid(*row)))
                 || !pairs[..n]
                     .windows(2)
-                    .all(|v| pair_gid(&v[0]) < pair_gid(&v[1]))
+                    .all(|v| pair_gid(v[0]) < pair_gid(v[1]))
                 || !pairs
                     .windows(2)
-                    .all(|v| pair_offset(&v[0]) <= pair_offset(&v[1]))
+                    .all(|v| pair_offset(v[0]) <= pair_offset(v[1]))
             {
                 return None;
             }
-            checked_slice(ebdt, base, usize::from(pair_offset(pairs.last()?)))?;
+            checked_slice(ebdt, base, usize::from(pair_offset(*pairs.last()?)))?;
             LocationIndex::SparseOffsets16(pairs)
         }
         5 => {
@@ -453,7 +453,7 @@ fn required_bitmaps<'a>(
                 }
                 Task::Components(gid, glyph, components) => {
                     if let Some((head, tail)) = components.split_first() {
-                        let dependency = pair_gid(head);
+                        let dependency = pair_gid(*head);
                         pending.push(Task::Components(gid, glyph, tail));
                         pending.push(Task::Visit(dependency, strike.glyph(dependency, ebdt)?));
                     } else {
