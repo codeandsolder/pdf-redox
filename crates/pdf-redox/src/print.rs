@@ -292,13 +292,18 @@ pub struct PrintPlanHayro {
     pub resize_targets: HashMap<(crate::ObjectHandle, crate::ObjectHandle), ImageResizeTarget>,
 }
 
-pub fn plan_print_downsampling(
+struct ExplicitPlacements {
+    placements: HashMap<crate::ObjectHandle, ImagePlacement>,
+    direct_page_bindings: HashMap<crate::ObjectHandle, Vec<crate::ObjectHandle>>,
+    complete: bool,
+}
+
+fn explicit_placements(
     document: &crate::EditDocument,
     pages: &[crate::ObjectHandle],
-    target_ppi: u32,
-) -> Result<PrintPlanHayro> {
+) -> Result<ExplicitPlacements> {
     let mut placements = HashMap::new();
-    let mut direct_page_bindings = HashSet::new();
+    let mut direct_page_bindings = HashMap::<_, Vec<_>>::new();
     let mut complete = true;
     for &page in pages {
         let bindings = page_xobject_bindings(document, page)?;
@@ -308,7 +313,7 @@ pub fn plan_print_downsampling(
         }
         for handle in xobjects.values() {
             if object_subtype(document, *handle)?.as_deref() == Some(b"Image") {
-                direct_page_bindings.insert((page, *handle));
+                direct_page_bindings.entry(*handle).or_default().push(page);
             }
         }
         let mut base_ctm = Matrix::default();
@@ -345,6 +350,23 @@ pub fn plan_print_downsampling(
         }
     }
 
+    Ok(ExplicitPlacements {
+        placements,
+        direct_page_bindings,
+        complete,
+    })
+}
+
+pub fn plan_print_downsampling(
+    document: &crate::EditDocument,
+    pages: &[crate::ObjectHandle],
+    target_ppi: u32,
+) -> Result<PrintPlanHayro> {
+    let ExplicitPlacements {
+        placements,
+        direct_page_bindings,
+        mut complete,
+    } = explicit_placements(document, pages)?;
     let (all_pages, nodes) = crate::preservation::preservation_page_tree_targets(document)?;
     let scanned_pages: HashSet<_> = pages.iter().copied().collect();
     complete &= all_pages
@@ -398,8 +420,8 @@ pub fn plan_print_downsampling(
         let Some(target) = target else {
             continue;
         };
-        for &(page, binding_image) in &direct_page_bindings {
-            if binding_image == image {
+        if let Some(pages) = direct_page_bindings.get(&image) {
+            for &page in pages {
                 plan.resize_targets.insert((page, image), target);
             }
         }

@@ -351,7 +351,7 @@ impl ContentScopes {
 }
 
 /// Images whose placement cannot be bounded by scanning page and Form Do
-/// operators alone. Follow actual named XObject paints, including nested
+/// operators alone. Follow actual named `XObject` paints, including nested
 /// Forms, in each possible resource context of the implicit paint.
 impl ContentScopes {
     pub fn implicit_image_placements(

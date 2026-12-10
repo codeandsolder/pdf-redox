@@ -279,7 +279,7 @@ fn image_binding_counts(
     Ok(counts)
 }
 
-pub(crate) fn dimension(
+pub fn dimension(
     document: &EditDocument,
     dictionary: &OwnedDictionary,
     key: &[u8],
@@ -1365,7 +1365,7 @@ fn transcode_image(
     )
 }
 
-pub(crate) fn resize_source_safe(
+pub fn resize_source_safe(
     document: &EditDocument,
     dictionary: &OwnedDictionary,
     encoding: ImageResizeEncoding,
