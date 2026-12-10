@@ -180,10 +180,15 @@ impl ContentView {
     pub fn row(&self, row: usize) -> Option<String> {
         let range = self.range(row)?;
         let bytes = self.bytes.get(range.clone())?;
-        let marked = self
+        let prefix = if self
             .selected
             .as_ref()
-            .is_some_and(|s| s.start.max(range.start) < s.end.min(range.end));
+            .is_some_and(|s| s.start.max(range.start) < s.end.min(range.end))
+        {
+            "▶"
+        } else {
+            " "
+        };
         let value = if self.hex {
             // Mark exactly the selected bytes, including matches that
             // cross the 16-byte row boundary. Avoid per-byte allocations.
@@ -217,9 +222,8 @@ impl ContentView {
             }
             preview
         };
-        let marker = if marked { "▶" } else { " " };
         let offset = range.start;
-        Some(format!("{marker} {offset:08x}  {value}"))
+        Some(format!("{prefix} {offset:08x}  {value}"))
     }
 }
 
