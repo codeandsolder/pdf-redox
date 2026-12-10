@@ -481,7 +481,7 @@ impl FontDict<'_> {
     fn encoded(&self, offset: usize) -> Option<Vec<u8>> {
         rebuilt_fd_dict(&self.entries, self.private.len(), offset)
     }
-    fn len(&self) -> Option<usize> {
+    const fn len(&self) -> Option<usize> {
         self.private.len().checked_add(self.subrs.len())
     }
 }
@@ -489,7 +489,7 @@ impl FontDict<'_> {
 /// All known absolute-offset entries must be relocated or rejected. Unknown
 /// CFF1 DICT operators are rejected rather than copying potentially stale
 /// addressing information into a new layout.
-fn top_dict_operator(op: u16) -> bool {
+const fn top_dict_operator(op: u16) -> bool {
     matches!(op, 0..=5 | 13..=18 | 0x0c00..=0x0c08 | 0x0c14..=0x0c17 | 0x0c1e..=0x0c26)
 }
 
@@ -815,7 +815,7 @@ mod tests {
     #[test]
     fn subset_preserves_cid_outlines_and_widths_across_font_dicts_and_subroutines() -> TestResult {
         use write_fonts::{
-            read::ps::{cff::CffFontRef, string::Sid},
+            read::ps::{Sid, cff::CffFontRef},
             types::GlyphId,
         };
         for format in [0, 3] {
