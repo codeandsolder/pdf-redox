@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 pdf-redox = { path = "../pdf-redox", features = ["interpret"] }
-hayro = { git = "https://github.com/codeandsolder/hayro", rev = "226019a585eaac56bf9ace8d4733c9228be8b58c" }
+hayro = { git = "https://github.com/codeandsolder/hayro", rev = "42c500466b7108b46f60fa97514cfdd027c753fd" }
 yarugc_app = { git = "https://github.com/codeandsolder/yarugc-rs", rev = "69c80518102bd0ef4eb6f12afc6a49204ab649f1", features = ["async"] }
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
