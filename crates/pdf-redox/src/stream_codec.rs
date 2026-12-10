@@ -115,7 +115,7 @@ impl<'a> FilterPipeline<'a> {
             crate::writer::write_pdf_name(&mut output, stage.name);
             check_filter_expansion(&output)?;
         }
-        output.extend_from_slice(b"]");
+        output.push(b']');
         if self.stages.iter().any(|stage| stage.parameters.is_some()) {
             output.extend_from_slice(b" /DecodeParms [");
             for (index, stage) in self.stages.into_iter().enumerate() {

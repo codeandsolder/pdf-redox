@@ -475,16 +475,16 @@ impl FontStreamEncoding {
         level: crate::FlateLevel,
     ) -> Result<EncodedFontStream> {
         match self {
-            Self::Unfiltered => Ok(match profitable_unfiltered_encoding(decoded, level)? {
-                Some(bytes) => EncodedFontStream {
-                    bytes,
-                    plain_flate: true,
-                },
-                None => EncodedFontStream {
+            Self::Unfiltered => Ok(profitable_unfiltered_encoding(decoded, level)?.map_or_else(
+                || EncodedFontStream {
                     bytes: decoded.to_vec(),
                     plain_flate: false,
                 },
-            }),
+                |bytes| EncodedFontStream {
+                    bytes,
+                    plain_flate: true,
+                },
+            )),
             Self::Flate { .. } => Ok(EncodedFontStream {
                 bytes: encode_flate(decoded, level)?,
                 plain_flate: true,
@@ -2834,7 +2834,7 @@ mod tests {
     }
 
     fn make_font_unfiltered(document: &mut EditDocument, program: CowObjectHandle) -> Result<()> {
-        let bytes = document.decoded_stream_data(program)?.as_ref().to_vec();
+        let bytes = document.decoded_stream_data(program)?;
         let length =
             i64::try_from(bytes.len()).map_err(|_| Error::Invalid("fixture font length".into()))?;
         let OwnedObject::Stream { dictionary, data } = document.edit_handle(program)? else {
