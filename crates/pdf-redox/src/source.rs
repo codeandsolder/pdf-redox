@@ -3783,10 +3783,9 @@ mod tests {
             vec![ObjectHandle::Existing(stream)]
         );
         *document.edit_added_object(name)? = OwnedObject::Name(b"Form".to_vec());
-        assert!(
-            document
-                .reachable_streams_with_subtype(b"Image")?
-                .is_empty()
+        assert_eq!(
+            document.reachable_streams_with_subtype(b"Image")?,
+            Vec::<ObjectHandle>::new()
         );
         assert_eq!(
             document.reachable_streams_with_subtype(b"Form")?,

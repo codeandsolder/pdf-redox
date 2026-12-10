@@ -208,9 +208,7 @@ impl<'a> FilterPipeline<'a> {
         document: &'a EditDocument,
         mut bytes: Cow<'a, [u8]>,
     ) -> Option<DctPayload<'a>> {
-        let Some(terminal) = self.stages.pop() else {
-            return None;
-        };
+        let terminal = self.stages.pop()?;
         if terminal.name != b"DCTDecode"
             || self
                 .stages
