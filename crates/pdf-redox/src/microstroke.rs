@@ -1,4 +1,4 @@
-use crate::content::page_content_if_present;
+use crate::content::verified_page_content_if_present;
 use crate::content_stream::{instruction_number_array, operand_name};
 use crate::ext_gstate::ext_gstate_semantics;
 use crate::geometry::Matrix;
@@ -960,8 +960,12 @@ fn ext_gstate_patches(
                 name,
                 ExtGStatePatch {
                     supported: state.stencil_raster_supported,
-                    stroke_alpha_opaque: state.stroke_alpha_opaque,
-                    fill_alpha_opaque: state.fill_alpha_opaque,
+                    stroke_alpha_opaque: state
+                        .stroke_alpha
+                        .map(crate::ext_gstate::PaintAlpha::is_opaque),
+                    fill_alpha_opaque: state
+                        .fill_alpha
+                        .map(crate::ext_gstate::PaintAlpha::is_opaque),
                     normal_blend: state.normal_blend,
                     no_soft_mask: state.no_soft_mask,
                     stroke_overprint_disabled: state.stroke_overprint_disabled,
@@ -1006,7 +1010,7 @@ pub fn rasterize_pathological_microstrokes(
     let flate_level = goal.flate_level();
     let mut stats = MicrostrokeRasterStats::default();
     for &page in pages {
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         let resources = effective_page_resources(document, page)?;

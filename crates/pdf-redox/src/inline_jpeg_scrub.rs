@@ -437,7 +437,7 @@ fn plan_page_rewrite(
     // The boundary preceding a chunk includes any synthetic newline.
     let decoded = visit_decoded_content_chunks(document, contents, |chunk| {
         let length = chunk.bytes().len();
-        append_decoded_content(&mut joined, std::sync::Arc::clone(chunk.bytes()));
+        append_decoded_content(&mut joined, std::sync::Arc::clone(chunk.bytes()))?;
         let end = joined.as_ref().map_or(0, |bytes| bytes.len());
         if !chunks.is_empty() {
             boundaries.push(end - length);
@@ -505,7 +505,10 @@ pub fn scrub_inline_jpegs(
         let Some(value) = target.current(document)? else {
             continue;
         };
-        let Ok(content) = document.content_snapshot(&value) else {
+        let Ok(content) = document.content_snapshot_with_mode(
+            &value,
+            crate::source::ContentDecodeMode::VerifiedLosslessFilters,
+        ) else {
             continue;
         };
         let Some(content) = scrub_content(document, &content, aggressive) else {

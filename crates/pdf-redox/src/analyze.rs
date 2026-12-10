@@ -1,6 +1,6 @@
 use crate::{
     EditDocument, ObjectHandle as CowObjectHandle, PdfAnalysis, Result, RiskFinding, RiskKind,
-    content::{page_content, page_resources},
+    content::{content_evidence, page_content, page_resources},
     cos_fingerprint::exact_dictionary_fingerprint,
     digest::sha256_hex,
     hidden_text::analyze_hidden_text,
@@ -667,7 +667,15 @@ fn scan_content(
     })
 }
 
-fn record_form_content_analysis(out: &mut ContentAnalysisStats, content: &[u8]) -> Result<()> {
+fn record_form_content_analysis(
+    out: &mut ContentAnalysisStats,
+    content: Option<&[u8]>,
+    verified: bool,
+) -> Result<()> {
+    let Some(content) = content else {
+        out.form_incomplete_parse_count = out.form_incomplete_parse_count.saturating_add(1);
+        return Ok(());
+    };
     let mut form_stats = PageInstructionCounter::default();
     let incomplete = scan_content(
         content,
@@ -692,7 +700,7 @@ fn record_form_content_analysis(out: &mut ContentAnalysisStats, content: &[u8]) 
     out.form_max_paints = out.form_max_paints.max(form_stats.paints);
     out.form_incomplete_parse_count = out
         .form_incomplete_parse_count
-        .saturating_add(usize::from(incomplete));
+        .saturating_add(usize::from(incomplete || !verified));
     Ok(())
 }
 
@@ -702,7 +710,17 @@ fn analyze_page_content(
     out: &mut ContentAnalysisStats,
 ) -> Result<()> {
     for &page in pages {
-        let content = page_content(document, page)?;
+        let verified = crate::content::verified_page_content(document, page)?;
+        let complete_decode = verified.is_some();
+        let Some(content) = (match verified {
+            Some(content) => Some(content),
+            None => content_evidence(page_content(document, page))?,
+        }) else {
+            out.representation
+                .record_unknown_page("unavailable-content");
+            out.page_incomplete_parse_count = out.page_incomplete_parse_count.saturating_add(1);
+            continue;
+        };
         let resources = page_resources(document, page)?.unwrap_or_default();
         let mut classifier = crate::page_representation::begin_page_classifier(document, page)?;
         let mut page_stats = PageInstructionCounter::default();
@@ -716,9 +734,10 @@ fn analyze_page_content(
             Some(&resources),
         )?;
         if let Some(classifier) = classifier {
-            out.representation.record(classifier.finish(incomplete));
+            out.representation
+                .record(classifier.finish(incomplete || !complete_decode));
         } else {
-            out.representation.record_unknown_page();
+            out.representation.record_unknown_page("missing-page-box");
         }
         out.page_instruction_count = out
             .page_instruction_count
@@ -742,7 +761,7 @@ fn analyze_page_content(
         out.page_max_text_shows = out.page_max_text_shows.max(page_stats.text_shows);
         out.page_incomplete_parse_count = out
             .page_incomplete_parse_count
-            .saturating_add(usize::from(incomplete));
+            .saturating_add(usize::from(incomplete || !complete_decode));
     }
     out.representation.finish_document();
     Ok(())
@@ -1358,7 +1377,6 @@ struct ObjectAnalysisAccumulator {
     deep: bool,
     content_density_reachable_handles: HashSet<CowObjectHandle>,
     content_analysis: Option<ContentAnalysisStats>,
-    form_content_analysis_error: Option<String>,
     risks: BTreeMap<RiskKind, (usize, String)>,
     stream_payloads: HashMap<[u8; 32], (usize, usize)>,
     stream_payload_members: HashMap<[u8; 32], Vec<CowObjectHandle>>,
@@ -1389,7 +1407,6 @@ impl ObjectAnalysisAccumulator {
             flate_estimates: DeepFlateEstimator::default(),
             content_density_reachable_handles,
             content_analysis: content_density.then(ContentAnalysisStats::default),
-            form_content_analysis_error: None,
             risks: BTreeMap::new(),
             stream_payloads: HashMap::new(),
             stream_payload_members: HashMap::new(),
@@ -1550,19 +1567,20 @@ impl ObjectAnalysisAccumulator {
         let is_font = preflight_refs.font.contains(&handle);
         let is_content_density_form =
             is_form && self.content_density_reachable_handles.contains(&handle);
-        let decoded = if is_font || (self.deep && (is_form || is_flate)) || is_content_density_form
-        {
-            match document.decoded_stream_value(object) {
-                Ok(decoded) => Some(decoded),
-                Err(error) => {
-                    if is_content_density_form && self.form_content_analysis_error.is_none() {
-                        self.form_content_analysis_error = Some(error.to_string());
-                    }
-                    None
-                }
+        let (decoded, verified_form) = if is_content_density_form {
+            // Complete byte filters establish content evidence; recovered
+            // bytes are still useful for diagnostic counts, but incomplete.
+            match content_evidence(document.verified_lossless_stream_value(object))? {
+                Some(decoded) => (Some(decoded), true),
+                None => (
+                    content_evidence(document.decoded_stream_value(object))?,
+                    false,
+                ),
             }
+        } else if is_font || (self.deep && (is_form || is_flate)) {
+            (document.decoded_stream_value(object).ok(), false)
         } else {
-            None
+            (None, false)
         };
         if is_font {
             record_font_program_payload(
@@ -1618,12 +1636,9 @@ impl ObjectAnalysisAccumulator {
                 );
             }
             if is_content_density_form
-                && self.form_content_analysis_error.is_none()
-                && let Some(decoded) = decoded.as_deref()
                 && let Some(content_analysis) = self.content_analysis.as_mut()
-                && let Err(error) = record_form_content_analysis(content_analysis, decoded)
             {
-                self.form_content_analysis_error = Some(error.to_string());
+                record_form_content_analysis(content_analysis, decoded.as_deref(), verified_form)?;
             }
         }
         let type_name = type_name?;
@@ -1999,10 +2014,7 @@ fn analyze_document_impl(
             .as_ref()
             .and_then(|handles| handles.as_ref().err())
             .map(ToString::to_string);
-        if let Some(error) = page_content_analysis_error
-            .or(reachability_error)
-            .or(object_analysis.form_content_analysis_error)
-        {
+        if let Some(error) = page_content_analysis_error.or(reachability_error) {
             out.warnings
                 .push(format!("content-stream analysis skipped: {error}"));
         } else if let Some(content) = object_analysis.content_analysis {
@@ -2911,6 +2923,45 @@ mod tests {
         assert_eq!(deep.form_content_instruction_count, 3);
         assert_eq!(deep.form_content_path_construction_operator_count, 2);
         assert_eq!(deep.form_content_paint_operator_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_and_recovered_forms_preserve_other_content_diagnostics() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Valid 5 0 R /Unavailable 6 0 R /Recovered 7 0 R >> >> /Contents 4 0 R >>")?;
+        pdf.stream(4, b"", b"q /Valid Do /Unavailable Do /Recovered Do Q")?;
+        let form = "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources <<>>";
+        pdf.stream(5, form.as_bytes(), b"0 0 m 5 5 l S")?;
+        pdf.stream(
+            6,
+            format!("{form} /Filter /UnknownFilter").as_bytes(),
+            b"0 0 m 5 5 l S",
+        )?;
+        let flate = crate::stream_codec::encode_flate(b"0 0 m 5 5 l S", crate::FlateLevel::SIZE)?;
+        pdf.stream(
+            7,
+            format!("{form} /Filter /FlateDecode").as_bytes(),
+            &flate[..flate.len() - 4],
+        )?;
+        let input = pdf.finish(1)?;
+        for mode in [AnalysisMode::Preflight, AnalysisMode::Complete] {
+            let report = analyze_pdf_impl(&input, mode)?.into_report();
+            assert_eq!(report.page_content_instruction_count, 5);
+            assert_eq!(report.page_content_incomplete_parse_pages, 0);
+            assert_eq!(report.form_content_instruction_count, 6);
+            assert_eq!(report.form_content_path_construction_operator_count, 4);
+            assert_eq!(report.form_content_paint_operator_count, 2);
+            assert_eq!(report.form_content_incomplete_parse_forms, 2);
+            assert!(
+                !report
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("content-stream analysis skipped"))
+            );
+        }
         Ok(())
     }
 

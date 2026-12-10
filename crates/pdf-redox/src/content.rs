@@ -48,7 +48,82 @@ pub fn visit_decoded_content_chunks<'a>(
     value: CurrentValue<'a>,
     visit: impl FnMut(DecodedContentChunk<'a>) -> Result<()>,
 ) -> Result<()> {
-    visit_decoded_content_chunks_with_mode(document, value, ContentDecodeMode::Recovering, visit)
+    visit_decoded_content_chunks_with_mode(
+        document,
+        value,
+        ContentDecodeMode::VerifiedLosslessFilters,
+        visit,
+    )
+}
+
+/// Bound logical content expansion before decoding any of its streams.
+/// Shared arrays form a DAG, so count each indirect subtree once and reuse
+/// its expansion cost without enumerating exponentially many occurrences.
+/// The traversal budget accounts for per-occurrence chunk/boundary storage;
+/// the concatenator independently enforces the decoded byte limit.
+fn check_content_expansion(document: &EditDocument, root: &CurrentValue<'_>) -> Result<()> {
+    enum Task<'a> {
+        Root,
+        Value(CurrentValue<'a>),
+        Array(crate::source::CurrentArrayIter<'a>),
+        Leave(ObjectHandle, usize),
+    }
+    let limit = hayro_syntax::Limits::DEFAULT
+        .max_decoded_stream_size
+        .bound()
+        .unwrap_or(usize::MAX)
+        / (size_of::<DecodedContentChunk<'_>>() + size_of::<usize>());
+    let too_large =
+        || crate::Error::Invalid("logical page content expansion exceeds resource limit".into());
+    let mut pending = smallvec::SmallVec::<[Task<'_>; 4]>::new();
+    pending.push(Task::Root);
+    let mut active = BTreeSet::new();
+    let mut costs = BTreeMap::<ObjectHandle, usize>::new();
+    let mut visits = 0usize;
+    while let Some(task) = pending.pop() {
+        let owned;
+        let value = match task {
+            Task::Root => root,
+            Task::Value(value) => {
+                owned = value;
+                &owned
+            }
+            Task::Array(mut items) => {
+                if let Some(value) = items.next() {
+                    pending.push(Task::Array(items));
+                    pending.push(Task::Value(value));
+                }
+                continue;
+            }
+            Task::Leave(handle, start) => {
+                active.remove(&handle);
+                costs.insert(handle, visits - start);
+                continue;
+            }
+        };
+        visits = visits.checked_add(1).ok_or_else(too_large)?;
+        if let Some(handle) = value.reference() {
+            if let Some(&cost) = costs.get(&handle) {
+                visits = visits.checked_add(cost).ok_or_else(too_large)?;
+            } else {
+                if !active.insert(handle) {
+                    return Err(crate::Error::Invalid(
+                        "cyclic indirect reference in page contents".into(),
+                    ));
+                }
+                pending.push(Task::Leave(handle, visits));
+                if let Some(value) = document.current_value(handle)? {
+                    pending.push(Task::Value(value));
+                }
+            }
+        } else if let Some(items) = value.array_items() {
+            pending.push(Task::Array(items));
+        }
+        if visits > limit {
+            return Err(too_large());
+        }
+    }
+    Ok(())
 }
 
 fn visit_decoded_content_chunks_with_mode<'a>(
@@ -60,13 +135,33 @@ fn visit_decoded_content_chunks_with_mode<'a>(
     enum Task<'a> {
         Visit(CurrentValue<'a>),
         Array(crate::source::CurrentArrayIter<'a>),
-        LeaveReference(ObjectHandle),
     }
 
-    // The stack stores one cursor per nested array, not every sibling.
+    // The overwhelmingly common single-stream case needs neither a graph
+    // preflight nor a traversal stack. Preserve the decoded snapshot cache.
+    if value.is_stream() {
+        let decoded = document.content_snapshot_with_mode(&value, mode)?;
+        return visit(DecodedContentChunk::Direct(value, decoded));
+    }
+    if let Some(handle) = value.reference() {
+        match document.content_read_with_mode(handle, mode)? {
+            Some(crate::source::ContentRead::Bytes(decoded)) => {
+                return visit(DecodedContentChunk::Indirect(handle, decoded));
+            }
+            None if mode == ContentDecodeMode::VerifiedLosslessFilters => {
+                return Err(crate::Error::Invalid(
+                    "unresolved content stream reference".into(),
+                ));
+            }
+            None => return Ok(()),
+            Some(crate::source::ContentRead::Other(_)) => {}
+        }
+    }
+    check_content_expansion(document, &value)?;
+    // The preflight proved acyclicity and bounded expansion. The stack stores
+    // one cursor per nested array, not every sibling.
     let mut pending = smallvec::SmallVec::<[Task<'_>; 4]>::new();
     pending.push(Task::Visit(value));
-    let mut active_references = BTreeSet::new();
     while let Some(task) = pending.pop() {
         let value = match task {
             Task::Visit(value) => value,
@@ -77,25 +172,19 @@ fn visit_decoded_content_chunks_with_mode<'a>(
                 }
                 continue;
             }
-            Task::LeaveReference(handle) => {
-                active_references.remove(&handle);
-                continue;
-            }
         };
         if let Some(handle) = value.reference() {
-            if active_references.contains(&handle) {
-                return Err(crate::Error::Invalid(
-                    "cyclic indirect reference in page contents".to_owned(),
-                ));
-            }
             match document.content_read_with_mode(handle, mode)? {
                 Some(crate::source::ContentRead::Bytes(decoded)) => {
                     visit(DecodedContentChunk::Indirect(handle, decoded))?;
                 }
                 Some(crate::source::ContentRead::Other(resolved)) => {
-                    active_references.insert(handle);
-                    pending.push(Task::LeaveReference(handle));
                     pending.push(Task::Visit(resolved));
+                }
+                None if mode == ContentDecodeMode::VerifiedLosslessFilters => {
+                    return Err(crate::Error::Invalid(
+                        "unresolved content stream reference".into(),
+                    ));
                 }
                 None => {}
             }
@@ -104,6 +193,10 @@ fn visit_decoded_content_chunks_with_mode<'a>(
         } else if value.is_stream() {
             let decoded = document.content_snapshot_with_mode(&value, mode)?;
             visit(DecodedContentChunk::Direct(value, decoded))?;
+        } else if mode == ContentDecodeMode::VerifiedLosslessFilters && !value.is_null() {
+            return Err(crate::Error::Invalid(
+                "non-stream value in page contents".into(),
+            ));
         }
     }
     Ok(())
@@ -124,30 +217,71 @@ pub fn decoded_content_value_with_mode(
 ) -> Result<Arc<Vec<u8>>> {
     let mut output = None;
     visit_decoded_content_chunks_with_mode(document, value, mode, |chunk| {
-        append_decoded_content(&mut output, chunk.into_bytes());
-        Ok(())
+        append_decoded_content(&mut output, chunk.into_bytes())
     })?;
     Ok(output.unwrap_or_default())
 }
 
-pub fn append_decoded_content(out: &mut Option<Arc<Vec<u8>>>, decoded: Arc<Vec<u8>>) {
+/// Recoverable input failures invalidate proof, without hiding overlay or
+/// writer invariants. A missing proof is not an empty content stream.
+pub fn content_evidence<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(crate::Error::Invalid(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn verified_content_value(
+    document: &EditDocument,
+    value: CurrentValue<'_>,
+) -> Result<Option<Arc<Vec<u8>>>> {
+    content_evidence(decoded_content_value_with_mode(
+        document,
+        value,
+        ContentDecodeMode::VerifiedLosslessFilters,
+    ))
+}
+
+pub fn append_decoded_content(out: &mut Option<Arc<Vec<u8>>>, decoded: Arc<Vec<u8>>) -> Result<()> {
+    let limit = hayro_syntax::Limits::DEFAULT.max_decoded_stream_size;
+    let too_large =
+        || crate::Error::Invalid("logical page content exceeds decoded byte limit".into());
+    if !limit.permits(decoded.len()) {
+        return Err(too_large());
+    }
     let Some(previous) = out else {
         *out = Some(decoded);
-        return;
+        return Ok(());
     };
     if previous.is_empty() {
         *previous = decoded;
-        return;
+        return Ok(());
     }
     let separator = previous.last() != Some(&b'\n');
     if !separator && decoded.is_empty() {
-        return;
+        return Ok(());
+    }
+    let additional = decoded
+        .len()
+        .checked_add(usize::from(separator))
+        .ok_or_else(too_large)?;
+    let total = previous
+        .len()
+        .checked_add(additional)
+        .ok_or_else(too_large)?;
+    if !limit.permits(total) {
+        return Err(too_large());
     }
     let output = Arc::make_mut(previous);
+    output.try_reserve(additional).map_err(|error| {
+        crate::Error::Invalid(format!("logical page content allocation failed: {error}"))
+    })?;
     if separator {
         output.push(b'\n');
     }
     output.extend_from_slice(&decoded);
+    Ok(())
 }
 
 pub fn resolved_number_value(
@@ -267,12 +401,7 @@ pub fn resolved_dictionary(
     document: &EditDocument,
     value: Option<&OwnedObject>,
 ) -> Result<Option<OwnedDictionary>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    Ok(document
-        .resolve_owned_value_cow(value)?
-        .and_then(crate::source::into_owned_dictionary))
+    resolved_current_dictionary(document, value.map(CurrentValue::Owned))
 }
 
 /// Return decoded page contents only if a /Contents entry is present.
@@ -297,6 +426,58 @@ pub fn page_content(document: &EditDocument, page: ObjectHandle) -> Result<Arc<V
     Ok(page_content_if_present(document, page)?.unwrap_or_default())
 }
 
+/// Content proof for a page with an explicit Contents entry. Absent or
+/// unverified content has no rewrite candidate.
+pub fn verified_page_content_if_present(
+    document: &EditDocument,
+    page: ObjectHandle,
+) -> Result<Option<Arc<Vec<u8>>>> {
+    let Some(page) = document.current_value(page)? else {
+        return Ok(None);
+    };
+    let Some(contents) = page.dictionary_entry(b"Contents") else {
+        return Ok(None);
+    };
+    verified_content_value(document, contents)
+}
+
+/// A valid blank page has empty verified content. An undecodable page does not.
+pub fn verified_page_content(
+    document: &EditDocument,
+    page: ObjectHandle,
+) -> Result<Option<Arc<Vec<u8>>>> {
+    let Some(page) = document.current_value(page)? else {
+        return Ok(None);
+    };
+    if !page.is_dictionary() {
+        return Ok(None);
+    }
+    page.dictionary_entry(b"Contents").map_or_else(
+        || Ok(Some(Arc::default())),
+        |contents| verified_content_value(document, contents),
+    )
+}
+
+/// A Form must resolve to a stream, and every byte-filter stage must complete.
+pub fn verified_form_content(
+    document: &EditDocument,
+    form: ObjectHandle,
+) -> Result<Option<Arc<Vec<u8>>>> {
+    let Some(value) = document.current_value(form)? else {
+        return Ok(None);
+    };
+    let Some(stream) = document.resolve_current_value(value)? else {
+        return Ok(None);
+    };
+    if !stream.is_stream() {
+        return Ok(None);
+    }
+    content_evidence(
+        document.content_snapshot_with_mode(&stream, ContentDecodeMode::VerifiedLosslessFilters),
+    )
+}
+
+#[cfg(test)]
 pub fn form_content(document: &EditDocument, form: ObjectHandle) -> Result<Arc<Vec<u8>>> {
     document.decoded_content_stream_data(form)
 }
@@ -334,7 +515,7 @@ fn resolved_current_dictionary(
     let Some(value) = document.resolve_current_value(value)? else {
         return Ok(None);
     };
-    if !value.has_dictionary() {
+    if !value.is_dictionary() {
         return Ok(None);
     }
     Ok(into_owned_dictionary(value.into_cow()))
@@ -361,19 +542,26 @@ fn xobject_dictionary_bindings(
     mut complete: bool,
 ) -> Result<XObjectBindings> {
     let mut handles = BTreeMap::new();
-    if let Some(value) = value
-        && let Some(value) = document.resolve_current_value(value)?
-        && !value.is_null()
-    {
-        complete &= value.is_dictionary();
-        if let Some(entries) = value.dictionary_entries() {
-            for (name, value) in entries {
-                if let Some(handle) = value.reference() {
-                    handles.insert(name.as_ref().to_vec(), handle);
-                } else {
-                    complete = false;
+    if let Some(value) = value {
+        match document.resolve_current_value(value)? {
+            Some(value) if value.is_null() => {}
+            Some(value) if value.is_dictionary() => {
+                if let Some(entries) = value.dictionary_entries() {
+                    for (name, value) in entries {
+                        let Some(handle) = value.reference() else {
+                            complete = false;
+                            continue;
+                        };
+                        match document.resolve_current_handle(handle)? {
+                            Some((handle, stream)) if stream.is_stream() => {
+                                handles.insert(name.as_ref().to_vec(), handle);
+                            }
+                            _ => complete = false,
+                        }
+                    }
                 }
             }
+            _ => complete = false,
         }
     }
     Ok(XObjectBindings { handles, complete })
@@ -406,19 +594,26 @@ pub fn resource_xobject_bindings(
     )
 }
 
-/// Resolve the name -> object handle mapping of referenced `XObjects`.
-pub fn xobject_handles(
+/// Inspect the `XObject` category of an already materialized resource dictionary.
+pub fn owned_resource_xobject_bindings(
     document: &EditDocument,
     resources: &OwnedDictionary,
-) -> Result<BTreeMap<Vec<u8>, ObjectHandle>> {
-    Ok(xobject_dictionary_bindings(
+) -> Result<XObjectBindings> {
+    xobject_dictionary_bindings(
         document,
         resources
             .get(b"XObject".as_slice())
             .map(CurrentValue::Owned),
         true,
-    )?
-    .handles)
+    )
+}
+
+#[cfg(test)]
+pub fn xobject_handles(
+    document: &EditDocument,
+    resources: &OwnedDictionary,
+) -> Result<BTreeMap<Vec<u8>, ObjectHandle>> {
+    Ok(owned_resource_xobject_bindings(document, resources)?.handles)
 }
 
 /// Read only the effective inherited resource dictionary's `XObject` category.
@@ -549,7 +744,7 @@ pub fn replace_page_content_flate(
 
 pub fn normalize_page_contents(document: &mut EditDocument, pages: &[ObjectHandle]) -> Result<()> {
     for &page in pages {
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         let Some(normalized) = crate::content_stream::normalize_content_stream(&decoded, |_, _| {})
@@ -755,6 +950,58 @@ mod tests {
     }
 
     #[test]
+    fn content_traversal_rejects_exponential_empty_stream_expansion() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 70 0 R >>",
+        )?;
+        pdf.stream(4, b"", b"")?;
+        for number in 5..=70 {
+            let previous = number - 1;
+            pdf.object(
+                number,
+                format!("[{previous} 0 R {previous} 0 R]").as_bytes(),
+            )?;
+        }
+        let bytes = pdf.finish(1)?;
+        let document = EditDocument::from_bytes(bytes.clone())?;
+        let page = document.page_handles()?[0];
+        // The entire graph contains only 67 objects, but its logical stream
+        // occurrence count is larger than usize. Empty bytes do not hide it.
+        assert!(verified_page_content(&document, page)?.is_none());
+        assert!(
+            matches!(page_content(&document, page), Err(crate::Error::Invalid(message)) if message.contains("expansion"))
+        );
+        let value = document
+            .current_value(page)?
+            .ok_or_else(|| crate::Error::Invalid("fixture page missing".into()))?;
+        let contents = value
+            .dictionary_entry(b"Contents")
+            .ok_or_else(|| crate::Error::Invalid("fixture content missing".into()))?;
+        let mut occurrences = 0usize;
+        assert!(
+            visit_decoded_content_chunks(&document, contents, |_| {
+                occurrences += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(occurrences, 0);
+        let report = crate::analyze_pdf_preflight(&bytes)?.into_report();
+        assert_eq!(report.page_content_incomplete_parse_pages, 1);
+        assert_eq!(
+            report
+                .page_representation_unknown_reasons
+                .get("unavailable-content"),
+            Some(&1)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn content_traversal_handles_deep_direct_arrays_iteratively() -> Result<()> {
         let mut pdf = ClassicPdfBuilder::new();
         pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
@@ -931,6 +1178,95 @@ mod tests {
     }
 
     #[test]
+    fn resource_aliases_resolve_terminal_streams_and_missing_edges_invalidate_proof() -> Result<()>
+    {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(
+            2,
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources 5 0 R >>",
+        )?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+        )?;
+        pdf.stream(4, b"", b"/Image Do")?;
+        pdf.object(5, b"<< /XObject 6 0 R >>")?;
+        pdf.object(6, b"<< /Image 7 0 R >>")?;
+        pdf.stream(
+            7,
+            b"/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &[127],
+        )?;
+        pdf.object(8, b"null")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let existing = |number| ObjectHandle::Existing(crate::ObjectId::new(number, 0));
+        let page = existing(3);
+        let target = existing(7);
+        let map = existing(6);
+        let alias = existing(8);
+        *document.edit_handle(alias)? = OwnedObject::Reference(target);
+        let entries = document
+            .edit_handle(map)?
+            .as_dictionary_mut()
+            .ok_or_else(|| crate::Error::Invalid("fixture map missing".into()))?;
+        entries.insert(b"Image".to_vec(), OwnedObject::Reference(alias));
+        let bindings = page_xobject_bindings(&document, page)?;
+        assert!(bindings.complete);
+        assert_eq!(bindings.handles[b"Image".as_slice()], target);
+        // Cyclic and missing entries do not establish a resource binding.
+        for value in [
+            OwnedObject::Reference(alias),
+            OwnedObject::Reference(existing(99)),
+            OwnedObject::Integer(1),
+        ] {
+            *document.edit_handle(alias)? = value;
+            let bindings = page_xobject_bindings(&document, page)?;
+            assert!(!bindings.complete);
+            assert!(bindings.handles.is_empty());
+            assert!(
+                crate::print::plan_print_downsampling(&document, &[page], 72)?
+                    .resize_targets
+                    .is_empty()
+            );
+        }
+        // A missing category is valid, an unresolved category reference is not.
+        *document.edit_handle(map)? = OwnedObject::Reference(existing(99));
+        assert!(!page_xobject_bindings(&document, page)?.complete);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_content_reference_is_not_a_verified_blank_page() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 99 0 R >>",
+        )?;
+        pdf.object(
+            4,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [6 0 R 99 0 R] >>",
+        )?;
+        pdf.object(
+            5,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents null >>",
+        )?;
+        pdf.stream(6, b"", b"q Q")?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let pages = document.page_handles()?;
+        assert!(verified_page_content(&document, pages[0])?.is_none());
+        assert!(verified_page_content(&document, pages[1])?.is_none());
+        assert_eq!(
+            verified_page_content(&document, pages[2])?,
+            Some(Arc::default())
+        );
+        assert_eq!(page_content(&document, pages[1])?.as_slice(), b"q Q");
+        Ok(())
+    }
+
+    #[test]
     fn page_content_presence_and_inherited_xobjects_preserve_resource_semantics() -> Result<()> {
         let mut pdf = ClassicPdfBuilder::new();
         pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
@@ -943,7 +1279,7 @@ mod tests {
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
         )?;
         pdf.stream(4, b"", b"")?;
-        pdf.object(5, b"<< /Subtype /Image >>")?;
+        pdf.stream(5, b"/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray", &[0])?;
         pdf.object(
             6,
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
@@ -1010,6 +1346,73 @@ mod tests {
             Some(Arc::default())
         );
         assert_eq!(page_content_if_present(&document, pages[1])?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_content_is_not_rewritten_or_used_as_absence_evidence() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(
+            2,
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>",
+        )?;
+        let resources = "/Resources << /XObject << /Im 10 0 R /Unused 11 0 R /Borrow 12 0 R >> >>";
+        for (page, contents) in [(3, "7 0 R"), (4, "8 0 R"), (5, "9 0 R"), (6, "[7 0 R 42]")] {
+            pdf.object(page, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] {resources} /Contents {contents} >>").as_bytes())?;
+        }
+        let paint = b"q  1 0 0 1 0 0 cm  /Im Do  Q";
+        let encoded = crate::stream_codec::encode_flate(paint, crate::FlateLevel::SIZE)?;
+        let corrupt = &encoded[..encoded.len() - 4];
+        pdf.stream(7, b"/Filter /FlateDecode", corrupt)?;
+        pdf.stream(8, b"/Filter /FlateDecode", &encoded)?;
+        pdf.stream(9, b"", b"/Borrow Do")?;
+        let samples = vec![128_u8; 100 * 100];
+        let image = crate::stream_codec::encode_flate(&samples, crate::FlateLevel::SIZE)?;
+        let dict = b"/Type /XObject /Subtype /Image /Width 100 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode";
+        pdf.stream(10, dict, &image)?;
+        pdf.stream(11, dict, &image)?;
+        let form = crate::stream_codec::encode_flate(b"q Q", crate::FlateLevel::SIZE)?;
+        pdf.stream(
+            12,
+            b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Filter /FlateDecode",
+            &form[..form.len() - 4],
+        )?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let pages = document.page_handles()?;
+
+        // A warmed recovery cache must not upgrade to transformation evidence.
+        assert_eq!(page_content(&document, pages[0])?.as_slice(), paint);
+        assert!(verified_page_content(&document, pages[0])?.is_none());
+        assert!(verified_page_content(&document, pages[3])?.is_none());
+        assert_eq!(
+            verified_page_content(&document, pages[1])?
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(paint.as_slice())
+        );
+
+        normalize_page_contents(&mut document, &pages)?;
+        let stats = crate::prune::prune_resources(&mut document, &pages)?;
+        assert_eq!(stats.xobjects, 2);
+        let placement = crate::print::plan_print_downsampling(&document, &pages, 72)?;
+        assert!(!placement.stats.geometry_complete);
+        assert!(placement.resize_targets.is_empty());
+
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        let pages = output.page_handles()?;
+        assert_eq!(page_content(&output, pages[0])?.as_slice(), paint);
+        assert!(verified_page_content(&output, pages[0])?.is_none());
+        assert_eq!(
+            page_content(&output, pages[1])?.as_slice(),
+            b"q\n1 0 0 1 0 0 cm\n/Im Do\nQ"
+        );
+        for (index, expected) in [(0, 3), (1, 1), (2, 3), (3, 3)] {
+            assert_eq!(
+                page_xobject_bindings(&output, pages[index])?.handles.len(),
+                expected
+            );
+        }
         Ok(())
     }
 

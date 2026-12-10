@@ -1,13 +1,13 @@
-use crate::content::page_content_if_present;
+use crate::content::verified_page_content_if_present;
 use crate::content_stream::trivia_only;
 use crate::ext_gstate::ext_gstate_semantics;
 use crate::geometry::{Matrix, Rect};
 use crate::{
     EditDocument, ObjectHandle, OptimizationGoal, OwnedDictionary, OwnedObject, Result, StreamData,
     content::{
-        decoded_content_value, effective_page_resources, install_page_resource_bindings,
-        page_box_numbers_matching, page_user_unit, replace_page_content,
-        replace_page_content_with_handle,
+        effective_page_resources, install_page_resource_bindings, page_box_numbers_matching,
+        page_user_unit, replace_page_content, replace_page_content_with_handle,
+        verified_content_value,
     },
     content_stream::{measure_form_rewrites, operand_name, operand_number},
     flate::FlateReuseCache,
@@ -933,7 +933,9 @@ fn ext_gstate_patches(
             (
                 name,
                 ExtGStatePatch {
-                    fill_alpha_opaque: state.fill_alpha_opaque,
+                    fill_alpha_opaque: state
+                        .fill_alpha
+                        .map(crate::ext_gstate::PaintAlpha::is_opaque),
                     normal_blend: state.normal_blend,
                     no_soft_mask: state.no_soft_mask,
                     // PDF `op` controls non-stroking overprint. When absent, `OP`
@@ -1958,7 +1960,9 @@ fn factor_page_inventory(
             continue;
         };
         if let std::collections::btree_map::Entry::Vacant(entry) = blocks.entry(page) {
-            let decoded = decoded_content_value(document, contents)?;
+            let Some(decoded) = verified_content_value(document, contents)? else {
+                continue;
+            };
             entry.insert(factorable_processing_blocks(&decoded));
         }
         present.push(page);
@@ -1989,7 +1993,7 @@ fn load_factor_pages(
     let mut occupied = BTreeSet::new();
     for (&page, candidate) in pages.iter().zip(&mut compact_indices) {
         if let Some(index) = candidate {
-            let Some(decoded) = page_content_if_present(document, page)? else {
+            let Some(decoded) = verified_page_content_if_present(document, page)? else {
                 return Err(crate::Error::Invalid(
                     "factor page disappeared after inventory".into(),
                 ));
@@ -2696,7 +2700,7 @@ impl SharedRunScan<'_> {
         for &index in &candidate.page_indices {
             let page = self.pages[index].page;
             if let std::collections::btree_map::Entry::Vacant(entry) = self.payloads.entry(page) {
-                let bytes = page_content_if_present(document, page)?.ok_or_else(|| {
+                let bytes = verified_page_content_if_present(document, page)?.ok_or_else(|| {
                     crate::Error::Invalid("shared-run page disappeared after inventory".into())
                 })?;
                 entry.insert(bytes);
@@ -2731,7 +2735,7 @@ impl SharedRunInventory {
                 cached_count += usize::from(known.is_some());
                 continue;
             }
-            let Some(decoded) = page_content_if_present(document, page)? else {
+            let Some(decoded) = verified_page_content_if_present(document, page)? else {
                 self.entries.insert(page, None);
                 continue;
             };
@@ -3319,7 +3323,9 @@ fn canonicalize_page_path_coordinates(
             continue;
         };
         let contents_handle = contents.reference();
-        let decoded = decoded_content_value(document, contents)?;
+        let Some(decoded) = verified_content_value(document, contents)? else {
+            continue;
+        };
         let candidate = match cached {
             Some(Some(plan)) => Some((plan.canonicalized, plan.coordinates_canonicalized)),
             Some(None) => None,
@@ -3384,7 +3390,7 @@ fn compact_processing_fill_tail(
 ) -> Result<VectorCompactionStats> {
     let mut total = VectorCompactionStats::default();
     for &page in pages {
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         let resources = effective_page_resources(document, page)?;
@@ -3639,7 +3645,7 @@ pub fn compact_vector_paths_with_flate_cache(
     let mut path_coordinate_plans = BTreeMap::<ObjectHandle, Option<PathCoordinatePlan>>::new();
     let mut vector_rewritten_pages = BTreeSet::<ObjectHandle>::new();
     for &page in pages {
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         let resources = effective_page_resources(document, page)?;
@@ -4222,9 +4228,9 @@ mod tests {
         assert_eq!(warm_second, cold_second);
         assert_eq!(warm_changed, cold_changed);
         for page in pages {
-            let warm_content = page_content_if_present(&warm, page)?;
+            let warm_content = verified_page_content_if_present(&warm, page)?;
             assert!(warm_content.is_some());
-            assert_eq!(warm_content, page_content_if_present(&cold, page)?);
+            assert_eq!(warm_content, verified_page_content_if_present(&cold, page)?);
         }
         Ok(())
     }

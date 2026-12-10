@@ -8,7 +8,7 @@
 //! Distances are measured after CTM and `/UserUnit`, so the tolerance is in real
 //! page points rather than source-coordinate units.
 
-use crate::content::page_content_if_present;
+use crate::content::verified_page_content_if_present;
 use crate::{
     EditDocument, Result,
     content::{page_user_unit, replace_page_content},
@@ -419,7 +419,7 @@ pub fn simplify_page_polylines(
         let Some(user_unit) = page_user_unit(document, page)? else {
             continue;
         };
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         let Some((replacements, vertices_removed, cubics_simplified)) =
