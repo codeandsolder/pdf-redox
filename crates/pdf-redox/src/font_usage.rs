@@ -30,12 +30,6 @@ pub(super) type IdentityGlyphUsage = HashMap<ObjectHandle, BTreeSet<u16>>;
 type WinAnsiCodeUsage = HashMap<ObjectHandle, BTreeSet<u8>>;
 pub(super) type FontGlyphUsage = (IdentityGlyphUsage, WinAnsiCodeUsage);
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FontGlyphUsageHints {
-    pub no_tiling_pattern_scopes: bool,
-    pub no_type3_font_scopes: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CidToGidMapping {
     Identity,
@@ -401,7 +395,8 @@ struct ResourceInventory {
     resources: BTreeSet<DirectObjectTarget>,
     fonts: BTreeSet<DirectObjectTarget>,
     type3_fonts: Vec<DirectObjectTarget>,
-    auxiliary_forms: BTreeSet<DirectObjectTarget>,
+    forms: BTreeSet<DirectObjectTarget>,
+    patterns: BTreeSet<DirectObjectTarget>,
 }
 
 impl ResourceInventory {
@@ -410,7 +405,7 @@ impl ResourceInventory {
         document: &EditDocument,
         target: DirectObjectTarget,
     ) -> Result<()> {
-        let Some((target, appearances)) = resolve_target(document, target)? else {
+        let Some((target, appearances)) = target.resolve(document)? else {
             return Ok(());
         };
         // Include all appearance states and modes, not just the currently
@@ -420,18 +415,18 @@ impl ResourceInventory {
                 continue;
             };
             let target = dictionary_child_target(&target, mode, &raw);
-            let Some((target, value)) = resolve_target(document, target)? else {
+            let Some((target, value)) = target.resolve(document)? else {
                 continue;
             };
             if value.is_stream() {
-                self.auxiliary_forms.insert(target);
+                self.forms.insert(target);
             } else if let Some(states) = value.dictionary_entries() {
                 for (name, raw) in states {
                     let child = dictionary_child_target(&target, name.as_ref(), &raw);
-                    if let Some((child, stream)) = resolve_target(document, child)?
+                    if let Some((child, stream)) = child.resolve(document)?
                         && stream.is_stream()
                     {
-                        self.auxiliary_forms.insert(child);
+                        self.forms.insert(child);
                     }
                 }
             }
@@ -461,10 +456,10 @@ impl ResourceInventory {
                 path: path.to_vec(),
             };
             let target = dictionary_child_target(&parent, b"G", &raw);
-            if let Some((target, stream)) = resolve_target(document, target)?
+            if let Some((target, stream)) = target.resolve(document)?
                 && stream.is_stream()
             {
-                self.auxiliary_forms.insert(target);
+                self.forms.insert(target);
             }
         }
         Ok(())
@@ -501,6 +496,32 @@ impl DirectObjectVisitor for ResourceInventory {
         }
         self.collect_auxiliary_forms(document, root, path, dictionary)?;
         Ok(DirectWalkControl::Descend)
+    }
+
+    fn visit_stream_dictionary(
+        &mut self,
+        document: &EditDocument,
+        root: ObjectHandle,
+        path: &[DirectPathStep],
+        dictionary: DirectDictionaryView<'_, '_>,
+    ) -> Result<DirectWalkControl> {
+        let control = self.visit_dictionary(document, root, path, dictionary)?;
+        let target = || DirectObjectTarget {
+            root,
+            path: path.to_vec(),
+        };
+        if dictionary.resolved_name_is(document, b"Subtype", b"Form")? {
+            self.forms.insert(target());
+        }
+        if let Some(raw) = dictionary.raw_value(b"PatternType")
+            && document
+                .resolve_current_value(raw)?
+                .and_then(|value| value.number())
+                == Some(NumericValue::Integer(1))
+        {
+            self.patterns.insert(target());
+        }
+        Ok(control)
     }
 
     fn visit_source_stream_length(&self) -> bool {
@@ -767,28 +788,6 @@ fn local_scope(
         .transpose()
 }
 
-fn resolve_target(
-    document: &EditDocument,
-    mut target: DirectObjectTarget,
-) -> Result<Option<(DirectObjectTarget, CurrentValue<'_>)>> {
-    let Some(mut value) = target.current(document)? else {
-        return Ok(None);
-    };
-    let mut seen = BTreeSet::new();
-    while let Some(root) = value.reference() {
-        if !seen.insert(root) {
-            return Ok(None);
-        }
-        target.root = root;
-        target.path.clear();
-        let Some(next) = document.current_value(root)? else {
-            return Ok(None);
-        };
-        value = next;
-    }
-    Ok(Some((target, value)))
-}
-
 fn dictionary_child_target(
     parent: &DirectObjectTarget,
     name: &[u8],
@@ -821,7 +820,7 @@ fn plan_charprocs(
         return Ok(false);
     };
     let map_target = dictionary_child_target(target, b"CharProcs", &raw_charprocs);
-    let Some((map_target, map)) = resolve_target(document, map_target)? else {
+    let Some((map_target, map)) = map_target.resolve(document)? else {
         return Ok(false);
     };
     let Some(entries) = map.dictionary_entries() else {
@@ -847,7 +846,6 @@ fn plan_charprocs(
 
 fn plan_scans(
     document: &EditDocument,
-    hints: FontGlyphUsageHints,
     inventory: &ResourceInventory,
     catalog: &mut FontCatalog,
 ) -> Result<Option<Vec<PlannedScan>>> {
@@ -868,64 +866,38 @@ fn plan_scans(
             inherited_state: false,
         });
     }
-    let mut auxiliary_forms = inventory.auxiliary_forms.clone();
-    for handle in document.reachable_streams()? {
-        let Some(stream) = document.current_value(handle)? else {
-            continue;
+    // The complete object walk includes nested direct streams as well as
+    // indirect streams. Never infer absence from the original source alone.
+    for (target, form) in inventory.forms.iter().map(|target| (target, true)).chain(
+        inventory
+            .patterns
+            .difference(&inventory.forms)
+            .map(|target| (target, false)),
+    ) {
+        let Some(stream) = target.current(document)? else {
+            return Ok(None);
         };
-        let target = DirectObjectTarget {
-            root: handle,
-            path: Vec::new(),
-        };
-        let form = auxiliary_forms.remove(&target)
-            || stream.resolved_name_is(document, b"Subtype", b"Form")?;
-        let pattern = !hints.no_tiling_pattern_scopes
-            && matches!(
-                stream
-                    .resolved_entry(document, b"PatternType")?
-                    .and_then(|value| value.number()),
-                Some(NumericValue::Integer(1))
-            );
-        if !form && !pattern {
-            continue;
-        }
         let mut scope = local_scope(document, &stream, catalog)?;
-        if pattern && !form && scope.is_none() {
+        if !form && scope.is_none() {
             // Pattern streams start fresh with their own resources (empty
             // when absent), unlike Forms.
             scope = Some(Rc::new(GlyphUsageScope::default()));
         }
         scans.push(PlannedScan {
-            content: GlyphContent::Stream(target),
+            content: GlyphContent::Stream(target.clone()),
             scope,
             inherited_state: form,
         });
     }
-    for target in auxiliary_forms {
-        let Some(stream) = target.current(document)? else {
+    for target in &inventory.type3_fonts {
+        if !plan_charprocs(document, target, catalog, &mut scans)? {
             return Ok(None);
-        };
-        let scope = local_scope(document, &stream, catalog)?;
-        scans.push(PlannedScan {
-            content: GlyphContent::Stream(target),
-            scope,
-            inherited_state: true,
-        });
-    }
-    if !hints.no_type3_font_scopes {
-        for target in &inventory.type3_fonts {
-            if !plan_charprocs(document, target, catalog, &mut scans)? {
-                return Ok(None);
-            }
         }
     }
     Ok(Some(scans))
 }
 
-pub(super) fn font_glyph_usage_with_hints(
-    document: &EditDocument,
-    hints: FontGlyphUsageHints,
-) -> Result<FontGlyphUsage> {
+pub(super) fn font_glyph_usage(document: &EditDocument) -> Result<FontGlyphUsage> {
     let mut inventory = ResourceInventory::default();
     walk_direct_output_objects(document, &mut inventory)?;
     let mut catalog = FontCatalog::default();
@@ -948,7 +920,7 @@ pub(super) fn font_glyph_usage_with_hints(
             )?);
         }
     }
-    let Some(scans) = plan_scans(document, hints, &inventory, &mut catalog)? else {
+    let Some(scans) = plan_scans(document, &inventory, &mut catalog)? else {
         return Ok(FontGlyphUsage::default());
     };
     if catalog.fonts.is_empty() {

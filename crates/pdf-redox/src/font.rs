@@ -475,7 +475,6 @@ fn union_sparse_cid_font_programs(
     program_usage: &HashMap<CowObjectHandle, FontProgramUsage>,
     program_descriptors: &HashMap<CowObjectHandle, Vec<CowObjectHandle>>,
     union_unsafe_programs: &BTreeSet<CowObjectHandle>,
-    glyph_usage_hints: FontGlyphUsageHints,
 ) -> Result<FontOptimizationStats> {
     let mut candidates = Vec::<SparseCidUnionCandidate>::new();
     let mut ordered_programs = program_usage
@@ -554,7 +553,7 @@ fn union_sparse_cid_font_programs(
 
     // Only pay the page-content glyph-usage scan after proving that at least
     // one 2+ program rendering-skeleton group exists.
-    let (identity_glyph_usage, _) = font_glyph_usage_with_hints(document, glyph_usage_hints)?;
+    let (identity_glyph_usage, _) = font_glyph_usage(document)?;
     let incoming_references = incoming_reference_owners(document)?;
 
     let mut stats = FontOptimizationStats::default();
@@ -752,13 +751,7 @@ fn union_fontfile2_program(
 
 #[path = "font_usage.rs"]
 mod glyph_usage;
-pub use glyph_usage::FontGlyphUsageHints;
-use glyph_usage::{IdentityGlyphUsage, font_glyph_usage_with_hints};
-
-#[cfg(test)]
-fn font_glyph_usage(document: &EditDocument) -> Result<glyph_usage::FontGlyphUsage> {
-    font_glyph_usage_with_hints(document, FontGlyphUsageHints::default())
-}
+use glyph_usage::{IdentityGlyphUsage, font_glyph_usage};
 
 fn merge_program_usage(
     program_usage: &mut HashMap<CowObjectHandle, FontProgramUsage>,
@@ -1322,7 +1315,6 @@ pub fn union_sparse_cid_font_programs_after_dedup(
     document: &mut EditDocument,
     flate_level: crate::FlateLevel,
     graph: &FontUsageGraph,
-    glyph_usage_hints: FontGlyphUsageHints,
 ) -> Result<FontOptimizationStats> {
     let mut program_usage = HashMap::<CowObjectHandle, FontProgramUsage>::new();
     let mut program_descriptors = HashMap::<CowObjectHandle, Vec<CowObjectHandle>>::new();
@@ -1363,7 +1355,6 @@ pub fn union_sparse_cid_font_programs_after_dedup(
         &program_usage,
         &program_descriptors,
         &union_unsafe_programs,
-        glyph_usage_hints,
     )
 }
 
@@ -1679,9 +1670,8 @@ fn font_program_subset_candidates(
 pub fn probe_profitable_font_outline_subset(
     document: &EditDocument,
     flate_level: crate::FlateLevel,
-    glyph_usage_hints: FontGlyphUsageHints,
 ) -> Result<Option<FontOutlineSubsetProbe>> {
-    let (identity_glyph_usage, _) = font_glyph_usage_with_hints(document, glyph_usage_hints)?;
+    let (identity_glyph_usage, _) = font_glyph_usage(document)?;
     let profitable = 'programs: {
         for (program, gids) in &identity_glyph_usage {
             if gids.is_empty() {
@@ -1734,7 +1724,6 @@ pub fn subset_font_outlines_after_dedup(
     flate_level: crate::FlateLevel,
     graph: &FontUsageGraph,
     pre_scanned: Option<FontOutlineSubsetProbe>,
-    glyph_usage_hints: FontGlyphUsageHints,
 ) -> Result<FontOptimizationStats> {
     let program_usage = graph.program_usage();
     if program_usage.is_empty() {
@@ -1744,7 +1733,7 @@ pub fn subset_font_outlines_after_dedup(
     let identity_glyph_usage = if let Some(pre_scanned) = pre_scanned {
         pre_scanned.identity_glyph_usage
     } else {
-        font_glyph_usage_with_hints(document, glyph_usage_hints)?.0
+        font_glyph_usage(document)?.0
     };
     if identity_glyph_usage.is_empty() {
         return Ok(FontOptimizationStats::default());
@@ -2937,15 +2926,69 @@ mod tests {
     }
 
     #[test]
+    fn glyph_usage_includes_direct_form_and_pattern_streams_before_promotion() -> Result<()> {
+        let mut document = EditDocument::from_bytes(identity_cid_outline_fixture()?)?;
+        let program = CowObjectHandle::Existing(ObjectId::new(5, 0));
+        let (before, _) = font_glyph_usage(&document)?;
+        assert_eq!(before.get(&program), Some(&BTreeSet::from([1, 2])));
+
+        // A resource-less Form inherits its caller's font resources.
+        let form = OwnedObject::Stream {
+            dictionary: OwnedDictionary::from([(
+                b"Subtype".to_vec(),
+                OwnedObject::Name(b"Form".to_vec()),
+            )]),
+            data: StreamData::Owned(b"BT /F1 10 Tf <0003> Tj ET".to_vec().into()),
+        };
+        // A tiling pattern uses its own font resources.
+        let pattern = OwnedObject::Stream {
+            dictionary: OwnedDictionary::from([
+                (b"PatternType".to_vec(), OwnedObject::Integer(1)),
+                (
+                    b"Resources".to_vec(),
+                    OwnedObject::Dictionary(OwnedDictionary::from([(
+                        b"Font".to_vec(),
+                        OwnedObject::Dictionary(OwnedDictionary::from([(
+                            b"F1".to_vec(),
+                            OwnedObject::Reference(CowObjectHandle::Existing(ObjectId::new(6, 0))),
+                        )])),
+                    )])),
+                ),
+            ]),
+            data: StreamData::Owned(b"BT /F1 10 Tf <0000> Tj ET".to_vec().into()),
+        };
+        let page = document.edit_object(ObjectId::new(3, 0))?;
+        let resources = page
+            .as_dictionary_mut()
+            .and_then(|page| page.get_mut(b"Resources".as_slice()))
+            .and_then(OwnedObject::as_dictionary_mut)
+            .ok_or_else(|| Error::Invalid("fixture resources missing".into()))?;
+        for (kind, stream) in [
+            (b"XObject".as_slice(), form),
+            (b"Pattern".as_slice(), pattern),
+        ] {
+            resources.insert(
+                kind.to_vec(),
+                OwnedObject::Dictionary(OwnedDictionary::from([(b"A".to_vec(), stream)])),
+            );
+        }
+        let expected = BTreeSet::from([0, 1, 2, 3]);
+        let (used, _) = font_glyph_usage(&document)?;
+        assert_eq!(used.get(&program), Some(&expected));
+
+        // The writer promotes direct streams to indirect objects. The glyph
+        // proof must agree before and after that representational change.
+        let reparsed = EditDocument::from_bytes(document.write_compact()?)?;
+        let (used, _) = font_glyph_usage(&reparsed)?;
+        assert_eq!(used.len(), 1);
+        assert_eq!(used.values().next(), Some(&expected));
+        Ok(())
+    }
+
+    #[test]
     fn glyph_usage_scans_text_inside_tiling_patterns() -> Result<()> {
         let document = EditDocument::from_bytes(pattern_font_usage_fixture())?;
-        let (identity, winansi) = font_glyph_usage_with_hints(
-            &document,
-            FontGlyphUsageHints {
-                no_type3_font_scopes: true,
-                ..FontGlyphUsageHints::default()
-            },
-        )?;
+        let (identity, winansi) = font_glyph_usage(&document)?;
         let program = CowObjectHandle::Existing(ObjectId::new(9, 0));
         assert_eq!(identity.get(&program), Some(&BTreeSet::from([2_u16])));
         assert!(winansi.is_empty());
@@ -2955,13 +2998,7 @@ mod tests {
     #[test]
     fn glyph_usage_scans_text_inside_type3_charprocs() -> Result<()> {
         let document = EditDocument::from_bytes(type3_font_usage_fixture(true))?;
-        let (identity, winansi) = font_glyph_usage_with_hints(
-            &document,
-            FontGlyphUsageHints {
-                no_tiling_pattern_scopes: true,
-                ..FontGlyphUsageHints::default()
-            },
-        )?;
+        let (identity, winansi) = font_glyph_usage(&document)?;
         let program = CowObjectHandle::Existing(ObjectId::new(9, 0));
         assert_eq!(identity.get(&program), Some(&BTreeSet::from([3_u16])));
         assert!(winansi.is_empty());
@@ -3414,13 +3451,8 @@ mod tests {
         let (used, _) = font_glyph_usage(&document)?;
         assert_eq!(used.get(&program), Some(&BTreeSet::from([1, 3])));
         let graph = collect_font_usage_graph(&document)?;
-        let subset = subset_font_outlines_after_dedup(
-            &mut document,
-            crate::FlateLevel::SIZE,
-            &graph,
-            None,
-            FontGlyphUsageHints::default(),
-        )?;
+        let subset =
+            subset_font_outlines_after_dedup(&mut document, crate::FlateLevel::SIZE, &graph, None)?;
         assert_eq!(subset.programs_glyph_subset, 1);
         let output = EditDocument::from_bytes(document.write_compact()?)?;
         let (used, _) = font_glyph_usage(&output)?;
@@ -3459,28 +3491,20 @@ mod tests {
 
         let mut document = EditDocument::from_bytes(identity_cid_outline_fixture()?)?;
         assert!(
-            probe_profitable_font_outline_subset(
-                &document,
-                crate::FlateLevel::SIZE,
-                FontGlyphUsageHints::default(),
-            )?
-            .is_some()
+            probe_profitable_font_outline_subset(&document, crate::FlateLevel::SIZE,)?.is_some()
         );
         let stripped = strip_font_editing_tables(&mut document, crate::FlateLevel::SIZE)?;
         assert_eq!(stripped.programs_glyph_subset, 0);
-        let probe = probe_profitable_font_outline_subset(
-            &document,
-            crate::FlateLevel::SIZE,
-            FontGlyphUsageHints::default(),
-        )?
-        .ok_or_else(|| Error::Invalid("outline subset probe should find a candidate".to_owned()))?;
+        let probe = probe_profitable_font_outline_subset(&document, crate::FlateLevel::SIZE)?
+            .ok_or_else(|| {
+                Error::Invalid("outline subset probe should find a candidate".to_owned())
+            })?;
         let graph = collect_font_usage_graph(&document)?;
         let first = subset_font_outlines_after_dedup(
             &mut document,
             crate::FlateLevel::SIZE,
             &graph,
             Some(probe),
-            FontGlyphUsageHints::default(),
         )?;
         assert_eq!(first.programs_optimized, 1);
         assert_eq!(first.programs_glyph_subset, 1);
@@ -3508,20 +3532,10 @@ mod tests {
         let mut reparsed = EditDocument::from_bytes(output)?;
         let graph = collect_font_usage_graph(&reparsed)?;
         assert!(
-            probe_profitable_font_outline_subset(
-                &reparsed,
-                crate::FlateLevel::SIZE,
-                FontGlyphUsageHints::default(),
-            )?
-            .is_none()
+            probe_profitable_font_outline_subset(&reparsed, crate::FlateLevel::SIZE,)?.is_none()
         );
-        let second = subset_font_outlines_after_dedup(
-            &mut reparsed,
-            crate::FlateLevel::SIZE,
-            &graph,
-            None,
-            FontGlyphUsageHints::default(),
-        )?;
+        let second =
+            subset_font_outlines_after_dedup(&mut reparsed, crate::FlateLevel::SIZE, &graph, None)?;
         assert_eq!(second.programs_optimized, 0);
         assert_eq!(second.programs_glyph_subset, 0);
         Ok(())
@@ -3653,13 +3667,8 @@ mod tests {
             .ok_or_else(|| Error::Invalid("deduplicated font program is missing".to_owned()))?;
 
         let graph = collect_font_usage_graph(&document)?;
-        let subset = subset_font_outlines_after_dedup(
-            &mut document,
-            crate::FlateLevel::SIZE,
-            &graph,
-            None,
-            FontGlyphUsageHints::default(),
-        )?;
+        let subset =
+            subset_font_outlines_after_dedup(&mut document, crate::FlateLevel::SIZE, &graph, None)?;
         assert_eq!(subset.programs_glyph_subset, 1);
         let decoded = document.decoded_stream_data(program)?;
         let font = FontRef::new(decoded.as_ref())
@@ -3710,7 +3719,6 @@ mod tests {
             &mut document,
             crate::FlateLevel::SIZE,
             &graph,
-            FontGlyphUsageHints::default(),
         )?;
         assert_eq!(union.programs_optimized, 2);
 
@@ -3730,13 +3738,8 @@ mod tests {
         let program = first_program
             .ok_or_else(|| Error::Invalid("sparse-union program is missing".to_owned()))?;
 
-        let _ = subset_font_outlines_after_dedup(
-            &mut document,
-            crate::FlateLevel::SIZE,
-            &graph,
-            None,
-            FontGlyphUsageHints::default(),
-        )?;
+        let _ =
+            subset_font_outlines_after_dedup(&mut document, crate::FlateLevel::SIZE, &graph, None)?;
         let decoded = document.decoded_stream_data(program)?;
         let font = FontRef::new(decoded.as_ref())
             .map_err(|_| Error::Invalid("sparse-union font should parse".to_owned()))?;
