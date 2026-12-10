@@ -135,14 +135,28 @@ fn visit_decoded_content_chunks_with_mode<'a>(
     enum Task<'a> {
         Visit(CurrentValue<'a>),
         Array(crate::source::CurrentArrayIter<'a>),
-        LeaveReference(ObjectHandle),
     }
 
+    // The overwhelmingly common single-stream case needs neither a graph
+    // preflight nor a traversal stack. Preserve the decoded snapshot cache.
+    if value.is_stream() {
+        let decoded = document.content_snapshot_with_mode(&value, mode)?;
+        return visit(DecodedContentChunk::Direct(value, decoded));
+    }
+    if let Some(handle) = value.reference() {
+        match document.content_read_with_mode(handle, mode)? {
+            Some(crate::source::ContentRead::Bytes(decoded)) => {
+                return visit(DecodedContentChunk::Indirect(handle, decoded));
+            }
+            None => return Ok(()),
+            Some(crate::source::ContentRead::Other(_)) => {}
+        }
+    }
     check_content_expansion(document, &value)?;
-    // The stack stores one cursor per nested array, not every sibling.
+    // The preflight proved acyclicity and bounded expansion. The stack stores
+    // one cursor per nested array, not every sibling.
     let mut pending = smallvec::SmallVec::<[Task<'_>; 4]>::new();
     pending.push(Task::Visit(value));
-    let mut active_references = BTreeSet::new();
     while let Some(task) = pending.pop() {
         let value = match task {
             Task::Visit(value) => value,
@@ -153,24 +167,13 @@ fn visit_decoded_content_chunks_with_mode<'a>(
                 }
                 continue;
             }
-            Task::LeaveReference(handle) => {
-                active_references.remove(&handle);
-                continue;
-            }
         };
         if let Some(handle) = value.reference() {
-            if active_references.contains(&handle) {
-                return Err(crate::Error::Invalid(
-                    "cyclic indirect reference in page contents".to_owned(),
-                ));
-            }
             match document.content_read_with_mode(handle, mode)? {
                 Some(crate::source::ContentRead::Bytes(decoded)) => {
                     visit(DecodedContentChunk::Indirect(handle, decoded))?;
                 }
                 Some(crate::source::ContentRead::Other(resolved)) => {
-                    active_references.insert(handle);
-                    pending.push(Task::LeaveReference(handle));
                     pending.push(Task::Visit(resolved));
                 }
                 None => {}
