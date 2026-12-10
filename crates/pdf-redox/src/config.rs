@@ -20,7 +20,7 @@ pub enum AnnotationPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "public preservation switches are independent serialized policy fields"
@@ -144,7 +144,7 @@ impl Default for PreservationConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", tag = "mode")]
+#[serde(rename_all = "kebab-case", tag = "mode", deny_unknown_fields)]
 #[derive(Default)]
 /// Raster-image optimization policy for the selected output profile.
 pub enum ImagePolicy {
@@ -173,7 +173,7 @@ pub enum ImagePolicy {
 
 /// Structural raster-layout normalization independent of codec/downsampling policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "public raster-layout switches are independent serialized policy fields"
@@ -273,6 +273,7 @@ pub enum PrivacyLevel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "public privacy switches are independent serialized policy fields"
@@ -517,19 +518,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn removed_config_fields_are_rejected() {
-        for stale in [
-            r#"{"keep_unused_resources":[]}"#,
-            r#"{"deduplicate_metadata_streams":false}"#,
-            r#"{"deduplicate_inline_images":false}"#,
-            r#"{"generate_object_streams":false}"#,
-            r#"{"normalize_content_streams":true}"#,
-            r#"{"flate_policy":{"mode":"preserve"}}"#,
-            r#"{"prune_resources":false}"#,
-            r#"{"inline_image_min_duplicate_payload_bytes":4096}"#,
+    fn unknown_policy_fields_are_rejected_in_otherwise_valid_configuration()
+    -> Result<(), serde_json::Error> {
+        let baseline = serde_json::to_value(Config::default())?;
+        assert_eq!(
+            serde_json::from_value::<Config>(baseline.clone())?,
+            Config::default()
+        );
+        for field in [
+            "preservation",
+            "image_policy",
+            "raster_layout",
+            "privacy",
+            "hidden_text",
         ] {
-            assert!(serde_json::from_str::<Config>(stale).is_err());
+            let mut input = baseline.clone();
+            input[field]["misspelled_policy_switch"] = serde_json::Value::Bool(true);
+            assert!(
+                serde_json::from_value::<Config>(input).is_err(),
+                "unexpected field accepted in {field}"
+            );
         }
+        for field in [
+            "keep_unused_resources",
+            "deduplicate_metadata_streams",
+            "deduplicate_inline_images",
+            "generate_object_streams",
+            "normalize_content_streams",
+            "flate_policy",
+            "prune_resources",
+            "inline_image_min_duplicate_payload_bytes",
+        ] {
+            let mut input = baseline.clone();
+            input[field] = serde_json::Value::Bool(true);
+            assert!(serde_json::from_value::<Config>(input).is_err(), "{field}");
+        }
+        Ok(())
     }
 
     #[test]
