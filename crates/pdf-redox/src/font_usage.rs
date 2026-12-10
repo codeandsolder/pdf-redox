@@ -11,13 +11,13 @@
 use super::{is_cidfont_type0c_program, resolved_descriptor_program_ref};
 use crate::{
     EditDocument, ObjectHandle, Result,
-    content::decoded_content_value,
+    content::decoded_content_value_with_mode,
     content_stream::{operand_name, operand_number, operand_string, visit_instructions},
     direct_object::{
         DirectDictionaryView, DirectObjectTarget, DirectObjectVisitor, DirectPathStep,
         DirectWalkControl, walk_direct_output_objects,
     },
-    source::{CurrentValue, NumericValue},
+    source::{ContentDecodeMode, CurrentValue, NumericValue},
 };
 use hayro_syntax::object::{MaybeRef as HayroMaybeRef, Object as HayroObject};
 use smallvec::SmallVec;
@@ -741,7 +741,14 @@ impl PlannedScan {
                 let Some(contents) = value.dictionary_entry(b"Contents") else {
                     return Ok(false);
                 };
-                decoded_content_value(document, contents)?
+                let Ok(content) = decoded_content_value_with_mode(
+                    document,
+                    contents,
+                    ContentDecodeMode::VerifiedFlate,
+                ) else {
+                    return Ok(true);
+                };
+                content
             }
             GlyphContent::Stream(target) => {
                 let Some(value) = target.current(document)? else {
@@ -750,7 +757,9 @@ impl PlannedScan {
                 let Some(stream) = document.resolve_current_value(value)? else {
                     return Ok(true);
                 };
-                let Ok(content) = document.content_snapshot(&stream) else {
+                let Ok(content) =
+                    document.content_snapshot_with_mode(&stream, ContentDecodeMode::VerifiedFlate)
+                else {
                     return Ok(true);
                 };
                 content

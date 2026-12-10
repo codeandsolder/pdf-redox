@@ -1026,6 +1026,20 @@ fn current_descendants(
 const MAX_DECODED_CONTENT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DECODED_CONTENT_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
+/// Recovery is appropriate for display, but recovered Flate bytes must not
+/// become evidence that a glyph-use scan saw the entire original stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentDecodeMode {
+    Recovering,
+    VerifiedFlate,
+}
+
+impl ContentDecodeMode {
+    const fn satisfies(self, requested: Self) -> bool {
+        matches!(self, Self::VerifiedFlate) || matches!(requested, Self::Recovering)
+    }
+}
+
 #[derive(Default)]
 struct DecodedContentCache {
     bytes: usize,
@@ -1038,6 +1052,7 @@ struct DecodedContentCache {
 
 struct CachedContentStream {
     bytes: Arc<Vec<u8>>,
+    mode: ContentDecodeMode,
     last_access: u64,
 }
 
@@ -1061,8 +1076,12 @@ impl DecodedContentCache {
         self.access_clock
     }
 
-    fn get(&mut self, id: ObjectId) -> Option<Arc<Vec<u8>>> {
-        if !self.streams.contains_key(&id) {
+    fn get(&mut self, id: ObjectId, mode: ContentDecodeMode) -> Option<Arc<Vec<u8>>> {
+        if !self
+            .streams
+            .get(&id)
+            .is_some_and(|stream| stream.mode.satisfies(mode))
+        {
             return None;
         }
         let age = self.next_access();
@@ -1080,7 +1099,13 @@ impl DecodedContentCache {
         }
     }
 
-    fn insert(&mut self, id: ObjectId, decoded: Arc<Vec<u8>>, capacity: usize) {
+    fn insert(
+        &mut self,
+        id: ObjectId,
+        decoded: Arc<Vec<u8>>,
+        mode: ContentDecodeMode,
+        capacity: usize,
+    ) {
         // Account for retained allocations, not merely their logical lengths.
         // Replacement invalidates the old entry even if the new one won't fit.
         self.evict(id);
@@ -1099,6 +1124,7 @@ impl DecodedContentCache {
             id,
             CachedContentStream {
                 bytes: decoded,
+                mode,
                 last_access: age,
             },
         );
@@ -1382,8 +1408,17 @@ impl EditDocument {
     /// # Errors
     /// Returns errors for invalid or unsupported filter configurations and payloads.
     pub fn content_snapshot(&self, stream: &CurrentValue<'_>) -> Result<Arc<Vec<u8>>> {
+        self.content_snapshot_with_mode(stream, ContentDecodeMode::Recovering)
+    }
+
+    pub(crate) fn content_snapshot_with_mode(
+        &self,
+        stream: &CurrentValue<'_>,
+        mode: ContentDecodeMode,
+    ) -> Result<Arc<Vec<u8>>> {
         let configuration = InlineFilterConfiguration::from_stream(stream)?;
-        if configuration.is_unfiltered()
+        let unfiltered = configuration.is_unfiltered();
+        if unfiltered
             && let CurrentValue::Owned(OwnedObject::Stream {
                 data: StreamData::Owned(bytes),
                 ..
@@ -1399,13 +1434,34 @@ impl EditDocument {
             }
             _ => None,
         };
-        let decoded = Arc::new(configuration.decode(self, stream.stream_bytes(self.source())?)?);
+        if let Some(id) = cache_id
+            && let Some(decoded) = self.decoded_content_stream_cache.borrow_mut().get(id, mode)
+        {
+            return Ok(decoded);
+        }
+        let encoded = stream.stream_bytes(self.source())?;
+        let decoded = Arc::new(match mode {
+            ContentDecodeMode::Recovering => configuration.decode(self, encoded)?,
+            ContentDecodeMode::VerifiedFlate => configuration
+                .pipeline(self)?
+                .ok_or_else(|| {
+                    Error::Invalid("invalid or unsupported stream filter pipeline".into())
+                })?
+                .decode_with_verified_flate(self, encoded, None)?
+                .into_owned(),
+        });
         if let Some(id) = cache_id
             && decoded.capacity() <= MAX_DECODED_CONTENT_STREAM_BYTES
         {
+            let mode = if unfiltered {
+                ContentDecodeMode::VerifiedFlate
+            } else {
+                mode
+            };
             self.decoded_content_stream_cache.borrow_mut().insert(
                 id,
                 Arc::clone(&decoded),
+                mode,
                 MAX_DECODED_CONTENT_CACHE_BYTES,
             );
         }
@@ -1414,12 +1470,20 @@ impl EditDocument {
 
     /// Resolve a page/Form content reference without copying shared bytes.
     pub(crate) fn content_read(&self, handle: ObjectHandle) -> Result<Option<ContentRead<'_>>> {
+        self.content_read_with_mode(handle, ContentDecodeMode::Recovering)
+    }
+
+    pub(crate) fn content_read_with_mode(
+        &self,
+        handle: ObjectHandle,
+        mode: ContentDecodeMode,
+    ) -> Result<Option<ContentRead<'_>>> {
         let unchanged_source_id = match handle {
             ObjectHandle::Existing(id) if self.overlay.change(id).is_none() => Some(id),
             _ => None,
         };
         if let Some(id) = unchanged_source_id
-            && let Some(decoded) = self.decoded_content_stream_cache.borrow_mut().get(id)
+            && let Some(decoded) = self.decoded_content_stream_cache.borrow_mut().get(id, mode)
         {
             return Ok(Some(ContentRead::Bytes(decoded)));
         }
@@ -1429,7 +1493,9 @@ impl EditDocument {
         if !object.is_stream() {
             return Ok(Some(ContentRead::Other(object)));
         }
-        Ok(Some(ContentRead::Bytes(self.content_snapshot(&object)?)))
+        Ok(Some(ContentRead::Bytes(
+            self.content_snapshot_with_mode(&object, mode)?,
+        )))
     }
 
     /// Read decoded content as a stable snapshot, including after later edits.
@@ -3099,44 +3165,74 @@ mod tests {
         let mut cache = DecodedContentCache::default();
         let capacity = 10;
 
-        cache.insert(one, b"one".to_vec().into(), capacity);
-        cache.insert(two, b"two".to_vec().into(), capacity);
-        cache.insert(three, b"four".to_vec().into(), capacity);
+        cache.insert(
+            one,
+            b"one".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        cache.insert(
+            two,
+            b"two".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        cache.insert(
+            three,
+            b"four".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
         assert_eq!(cache.bytes, capacity);
         assert_eq!(cache.oldest_first.len(), 3);
 
-        let Some(held) = cache.get(one) else {
+        let Some(held) = cache.get(one, ContentDecodeMode::Recovering) else {
             return Err(Error::Invalid("initial cache entry missing".to_owned()));
         };
-        let Some(again) = cache.get(one) else {
+        let Some(again) = cache.get(one, ContentDecodeMode::Recovering) else {
             return Err(Error::Invalid("cache hit should be shared".to_owned()));
         };
         assert!(Arc::ptr_eq(&held, &again));
         // The oldest entry is now two, not one.
-        cache.insert(four, b"xx".to_vec().into(), capacity);
-        assert!(cache.get(two).is_none());
-        assert!(cache.get(one).is_some());
-        assert!(cache.get(three).is_some());
-        assert!(cache.get(four).is_some());
+        cache.insert(
+            four,
+            b"xx".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        assert!(cache.get(two, ContentDecodeMode::Recovering).is_none());
+        assert!(cache.get(one, ContentDecodeMode::Recovering).is_some());
+        assert!(cache.get(three, ContentDecodeMode::Recovering).is_some());
+        assert!(cache.get(four, ContentDecodeMode::Recovering).is_some());
         assert_eq!(cache.bytes, 9);
         assert_eq!(cache.oldest_first.len(), 3);
 
         // Reinserting two evicts one (the least recently used after the reads).
-        cache.insert(two, b"long".to_vec().into(), capacity);
-        assert!(cache.get(one).is_none());
+        cache.insert(
+            two,
+            b"long".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        assert!(cache.get(one, ContentDecodeMode::Recovering).is_none());
         assert_eq!(held.as_ref(), b"one"); // Held snapshots outlive eviction.
         assert_eq!(cache.bytes, 10);
         assert_eq!(cache.oldest_first.len(), cache.streams.len());
 
         // A payload larger than the total capacity is not retained or allowed
         // to evict anything already useful.
-        cache.insert(one, b"larger than the capacity".to_vec().into(), capacity);
-        assert!(cache.get(one).is_none());
+        cache.insert(
+            one,
+            b"larger than the capacity".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        assert!(cache.get(one, ContentDecodeMode::Recovering).is_none());
         assert_eq!(cache.bytes, 10);
 
         // A clock rollover must not reorder the live cache entries.
         cache.access_clock = u64::MAX;
-        let Some(two_snapshot) = cache.get(two) else {
+        let Some(two_snapshot) = cache.get(two, ContentDecodeMode::Recovering) else {
             return Err(Error::Invalid(
                 "expected cached stream after clock rebase".to_owned(),
             ));
@@ -3149,8 +3245,13 @@ mod tests {
 
         // Replacing an already cached stream with an oversized payload must
         // invalidate its previous data, not preserve a stale cache hit.
-        cache.insert(four, b"payload larger than ten".to_vec().into(), capacity);
-        assert!(cache.get(four).is_none());
+        cache.insert(
+            four,
+            b"payload larger than ten".to_vec().into(),
+            ContentDecodeMode::Recovering,
+            capacity,
+        );
+        assert!(cache.get(four, ContentDecodeMode::Recovering).is_none());
         assert_eq!(cache.bytes, 4);
         assert_eq!(cache.oldest_first.len(), cache.streams.len());
         Ok(())
@@ -3351,6 +3452,53 @@ mod tests {
     }
 
     #[test]
+    fn recovered_content_cache_cannot_supply_verified_flate_evidence() -> Result<()> {
+        let mut pdf = crate::test_support::ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [4 0 R 5 0 R] >>",
+        )?;
+        let original = b"BT (complete) Tj ET";
+        let encoded = crate::stream_codec::encode_flate(original, crate::FlateLevel::SIZE)?;
+        pdf.stream(4, b"/Filter /FlateDecode", &encoded[..encoded.len() - 4])?;
+        pdf.stream(5, b"/Filter /FlateDecode", &encoded)?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let corrupt = ObjectHandle::Existing(ObjectId::new(4, 0));
+        let valid = ObjectHandle::Existing(ObjectId::new(5, 0));
+        let recovered = document.decoded_content_stream_data(corrupt)?;
+        assert_eq!(recovered.as_slice(), original);
+        assert!(
+            document
+                .content_read_with_mode(corrupt, ContentDecodeMode::VerifiedFlate)
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(
+            &recovered,
+            &document.decoded_content_stream_data(corrupt)?
+        ));
+        let ordinary = document.decoded_content_stream_data(valid)?;
+        let Some(ContentRead::Bytes(verified)) =
+            document.content_read_with_mode(valid, ContentDecodeMode::VerifiedFlate)?
+        else {
+            return Err(Error::Invalid("verified content not returned".into()));
+        };
+        assert_eq!(ordinary.as_slice(), verified.as_slice());
+        assert!(Arc::ptr_eq(
+            &verified,
+            &document.decoded_content_stream_data(valid)?
+        ));
+        let Some(ContentRead::Bytes(verified_again)) =
+            document.content_read_with_mode(valid, ContentDecodeMode::VerifiedFlate)?
+        else {
+            return Err(Error::Invalid("verified content not cached".into()));
+        };
+        assert!(Arc::ptr_eq(&verified, &verified_again));
+        Ok(())
+    }
+
+    #[test]
     fn content_snapshot_shares_overlay_bytes_and_survives_replacement() -> Result<()> {
         let mut document = EditDocument::from_bytes(sample_pdf())?;
         let payload = Arc::new(b"BT ET".to_vec());
@@ -3398,14 +3546,19 @@ mod tests {
         let mut payload = Vec::with_capacity(128);
         payload.push(42);
         let payload = Arc::new(payload);
-        cache.insert(id, Arc::clone(&payload), 64);
-        assert!(cache.get(id).is_none());
+        cache.insert(id, Arc::clone(&payload), ContentDecodeMode::Recovering, 64);
+        assert!(cache.get(id, ContentDecodeMode::Recovering).is_none());
         assert_eq!(cache.bytes, 0);
-        cache.insert(id, Arc::clone(&payload), payload.capacity());
+        cache.insert(
+            id,
+            Arc::clone(&payload),
+            ContentDecodeMode::Recovering,
+            payload.capacity(),
+        );
         assert_eq!(cache.bytes, payload.capacity());
         assert!(
             cache
-                .get(id)
+                .get(id, ContentDecodeMode::Recovering)
                 .is_some_and(|cached| Arc::ptr_eq(&payload, &cached))
         );
         cache.evict(id);

@@ -3611,6 +3611,51 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_flate_content_cannot_authorize_glyph_removal() -> Result<()> {
+        let mut document = EditDocument::from_bytes(identity_cid_outline_fixture()?)?;
+        let page_content = CowObjectHandle::Existing(ObjectId::new(4, 0));
+        let program = CowObjectHandle::Existing(ObjectId::new(5, 0));
+        let content = document.decoded_stream_data(page_content)?;
+        let mut encoded = crate::stream_codec::encode_flate(&content, crate::FlateLevel::SIZE)?;
+        encoded.truncate(encoded.len() - 4);
+        let OwnedObject::Stream { dictionary, data } = document.edit_handle(page_content)? else {
+            return Err(Error::Invalid("fixture page content missing".into()));
+        };
+        dictionary.insert(
+            b"Filter".to_vec(),
+            OwnedObject::Name(b"FlateDecode".to_vec()),
+        );
+        *data = StreamData::Owned(encoded.into());
+        let before = document.current_owned_object(program)?;
+        let graph = collect_font_usage_graph(&document)?;
+        let stats =
+            subset_font_outlines_after_dedup(&mut document, crate::FlateLevel::SIZE, &graph, None)?;
+        assert_eq!(stats.programs_glyph_subset, 0);
+        assert_eq!(document.current_owned_object(program)?, before);
+        let document_bytes = document.write_compact()?;
+        let mut reparsed = EditDocument::from_bytes(document_bytes)?;
+        // Warm the tolerant content cache first; its recovered bytes are not
+        // evidence of complete coverage of the original stream.
+        assert_eq!(
+            crate::content::page_content(&reparsed, reparsed.page_handles()?[0])?.as_slice(),
+            content
+        );
+        assert!(
+            probe_profitable_font_outline_subset(&reparsed, crate::FlateLevel::SIZE)?.is_none()
+        );
+        let graph = collect_font_usage_graph(&reparsed)?;
+        let stats =
+            subset_font_outlines_after_dedup(&mut reparsed, crate::FlateLevel::SIZE, &graph, None)?;
+        assert_eq!(stats.programs_glyph_subset, 0);
+        let (identity, winansi) = font_glyph_usage(&reparsed)?;
+        assert!(identity.is_empty() && winansi.is_empty());
+        // Output object numbering can change, so compare the entire unchanged
+        // document, not a guessed object ID in the compact output.
+        assert_eq!(reparsed.overlay().changes().count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn identity_cidfont_outline_blanking_is_wired_and_idempotent() -> Result<()> {
         use write_fonts::read::{FontRef, TableProvider};
 

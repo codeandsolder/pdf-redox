@@ -1,6 +1,6 @@
 use crate::{
     EditDocument, ObjectHandle, OwnedDictionary, OwnedObject, Result, StreamData,
-    source::{CurrentValue, PageBoxCoordinates, into_owned_dictionary},
+    source::{ContentDecodeMode, CurrentValue, PageBoxCoordinates, into_owned_dictionary},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,6 +46,15 @@ impl DecodedContentChunk<'_> {
 pub fn visit_decoded_content_chunks<'a>(
     document: &'a EditDocument,
     value: CurrentValue<'a>,
+    visit: impl FnMut(DecodedContentChunk<'a>) -> Result<()>,
+) -> Result<()> {
+    visit_decoded_content_chunks_with_mode(document, value, ContentDecodeMode::Recovering, visit)
+}
+
+fn visit_decoded_content_chunks_with_mode<'a>(
+    document: &'a EditDocument,
+    value: CurrentValue<'a>,
+    mode: ContentDecodeMode,
     mut visit: impl FnMut(DecodedContentChunk<'a>) -> Result<()>,
 ) -> Result<()> {
     enum Task<'a> {
@@ -79,7 +88,7 @@ pub fn visit_decoded_content_chunks<'a>(
                     "cyclic indirect reference in page contents".to_owned(),
                 ));
             }
-            match document.content_read(handle)? {
+            match document.content_read_with_mode(handle, mode)? {
                 Some(crate::source::ContentRead::Bytes(decoded)) => {
                     visit(DecodedContentChunk::Indirect(handle, decoded))?;
                 }
@@ -93,7 +102,7 @@ pub fn visit_decoded_content_chunks<'a>(
         } else if let Some(items) = value.array_items() {
             pending.push(Task::Array(items));
         } else if value.is_stream() {
-            let decoded = document.content_snapshot(&value)?;
+            let decoded = document.content_snapshot_with_mode(&value, mode)?;
             visit(DecodedContentChunk::Direct(value, decoded))?;
         }
     }
@@ -105,8 +114,16 @@ pub fn decoded_content_value(
     document: &EditDocument,
     value: CurrentValue<'_>,
 ) -> Result<Arc<Vec<u8>>> {
+    decoded_content_value_with_mode(document, value, ContentDecodeMode::Recovering)
+}
+
+pub(crate) fn decoded_content_value_with_mode(
+    document: &EditDocument,
+    value: CurrentValue<'_>,
+    mode: ContentDecodeMode,
+) -> Result<Arc<Vec<u8>>> {
     let mut output = None;
-    visit_decoded_content_chunks(document, value, |chunk| {
+    visit_decoded_content_chunks_with_mode(document, value, mode, |chunk| {
         append_decoded_content(&mut output, chunk.into_bytes());
         Ok(())
     })?;
