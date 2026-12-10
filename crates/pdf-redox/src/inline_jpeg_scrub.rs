@@ -83,7 +83,7 @@ enum InlineEncoding {
     AsciiHex,
 }
 
-/// An ASCIIHex wrapper contains no literal EI token. Use it only when
+/// An `ASCIIHex` wrapper contains no literal `EI` token. Use it only when
 /// unwrapped binary data would confuse the inline-image boundary parser.
 fn ascii_hex_payload(data: &[u8]) -> Vec<u8> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
