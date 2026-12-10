@@ -2682,6 +2682,56 @@ mod tests {
     }
 
     #[test]
+    fn lossy_transform_protects_shared_masks_and_color_keys() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 64] /Resources << /XObject << /Ordinary 5 0 R /Shared 6 0 R /Masked 7 0 R /Keyed 8 0 R >> >> /Contents 4 0 R >>")?;
+        pdf.stream(4, b"", b"/Ordinary Do /Shared Do /Masked Do /Keyed Do")?;
+        let pixels: Vec<u8> = (0_u8..64).flat_map(|x| [x * 4; 64]).collect();
+        let base = "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8";
+        for (number, extra) in [(5, ""), (6, ""), (7, "/SMask 6 0 R"), (8, "/Mask [0 0]")] {
+            pdf.stream(number, format!("{base} {extra}").as_bytes(), &pixels)?;
+        }
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let pages = document.page_handles()?;
+        let options = ImageOptimizationOptions {
+            min_width: 0,
+            min_height: 0,
+            min_area: 0,
+            jpeg_quality: 85,
+            ..Default::default()
+        };
+        optimize_images(&mut document, &pages, options, crate::FlateLevel::SIZE)?;
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        let bindings = page_xobject_bindings(&output, output.page_handles()?[0])?;
+        for (name, expected) in [
+            (b"Ordinary".as_slice(), Some(b"DCTDecode".as_slice())),
+            (b"Shared", None),
+            (b"Keyed", None),
+        ] {
+            let handle = bindings
+                .handles
+                .get(name)
+                .copied()
+                .ok_or_else(|| Error::Invalid("image binding missing".into()))?;
+            let image = output
+                .current_owned_object(handle)?
+                .ok_or_else(|| Error::Invalid("image missing".into()))?;
+            let dictionary = image
+                .as_dictionary()
+                .ok_or_else(|| Error::Invalid("image dictionary missing".into()))?;
+            assert_eq!(source_filter(&output, dictionary)?.as_deref(), expected);
+            if expected.is_none() {
+                assert_eq!(output.decoded_stream_data(handle)?, pixels);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn direct_jpeg_transcode_only_requantizes_safe_finer_sources() -> Result<()> {
         let q100 = rgb_jpeg(100)?;
         let q85 = rgb_jpeg(85)?;
