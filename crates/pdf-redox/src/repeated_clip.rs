@@ -7,7 +7,7 @@
 //! exact, resource-free clip prefix and rewrites a run so the clip is established
 //! once while each original body remains isolated in its own `q`/`Q` scope.
 
-use crate::content::page_content_if_present;
+use crate::content::verified_page_content_if_present;
 use crate::content_stream::trivia_only;
 
 use crate::{
@@ -391,7 +391,7 @@ pub fn hoist_repeated_clip_prefixes(
 ) -> Result<PageRewriteResult<RepeatedClipStats>> {
     let mut result: PageRewriteResult<RepeatedClipStats> = PageRewriteResult::default();
     for &page in pages {
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         let Some(blocks) = Scanner::scan(&decoded) else {

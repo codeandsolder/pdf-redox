@@ -1,4 +1,4 @@
-use crate::content::page_content_if_present;
+use crate::content::verified_page_content_if_present;
 use crate::content_stream::trivia_only;
 use crate::{
     EditDocument, ObjectHandle, OwnedDictionary, OwnedObject, Result, StreamData,
@@ -937,7 +937,7 @@ fn apply_local_page_rewrites(
 ) -> Result<LocalPageRewriteStats> {
     let mut stats = LocalPageRewriteStats::default();
     for &page in pages {
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         if decoded.len() < MIN_PAGE_CONTENT_BYTES {
@@ -1211,7 +1211,11 @@ fn compact_collinear_form_paths(
         let Some(object) = document.current_value(handle)? else {
             continue;
         };
-        let decoded = document.decoded_stream_value(&object)?;
+        let Some(decoded) =
+            crate::content::content_evidence(document.verified_lossless_stream_value(&object))?
+        else {
+            continue;
+        };
         if decoded.len() < MIN_PAGE_CONTENT_BYTES {
             continue;
         }
@@ -2041,7 +2045,7 @@ pub fn factor_repeated_stroke_forms(
     let mut occupied_names = BTreeSet::<Vec<u8>>::new();
 
     for &page in pages {
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         if decoded.len() < MIN_PAGE_CONTENT_BYTES {
@@ -2097,7 +2101,7 @@ pub fn factor_repeated_stroke_forms(
         .collect::<BTreeSet<_>>();
     let mut payloads = BTreeMap::new();
     for index in candidate_pages {
-        let Some(decoded) = page_content_if_present(document, page_data[index])? else {
+        let Some(decoded) = verified_page_content_if_present(document, page_data[index])? else {
             return Ok(StrokeFormFactorStats::default());
         };
         payloads.insert(index, decoded);
@@ -2410,7 +2414,7 @@ fn factor_polyline_outlined_glyphs(
 ) -> Result<OutlinedGlyphFactorStats> {
     let mut stats = OutlinedGlyphFactorStats::default();
     for &page in pages {
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         if decoded.len() < MIN_PAGE_CONTENT_BYTES {
@@ -2493,7 +2497,7 @@ pub fn batch_page_paints(
     let mut stats = PaintBatchStats::default();
     for &page in pages {
         evidence.pages.remove(&page);
-        let Some(decoded) = page_content_if_present(document, page)? else {
+        let Some(decoded) = verified_page_content_if_present(document, page)? else {
             continue;
         };
         if decoded.len() < MIN_PAGE_CONTENT_BYTES {
@@ -3211,7 +3215,7 @@ mod tests {
         assert_eq!(stats.forms_created, 1);
         assert_eq!(stats.occurrences_replaced, 100);
         assert!(stats.estimated_flate_bytes_saved >= MIN_STROKE_FORM_ESTIMATED_SAVINGS);
-        let rewritten = page_content_if_present(&document, pages[0])?
+        let rewritten = verified_page_content_if_present(&document, pages[0])?
             .ok_or_else(|| crate::Error::Invalid("missing rewritten stroke page".into()))?;
         assert_eq!(operator_count(&rewritten, b"Do"), 100);
         assert!(
@@ -3219,7 +3223,7 @@ mod tests {
                 .windows(b"/PdfRedoxStroke1".len())
                 .any(|name| name == b"/PdfRedoxStroke1")
         );
-        let untouched = page_content_if_present(&document, pages[1])?
+        let untouched = verified_page_content_if_present(&document, pages[1])?
             .ok_or_else(|| crate::Error::Invalid("missing non-candidate page".into()))?;
         assert_eq!(untouched.as_slice(), other.as_slice());
         Ok(())

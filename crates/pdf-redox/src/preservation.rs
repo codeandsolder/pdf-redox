@@ -1273,7 +1273,11 @@ fn plan_page_contents(
             "page content changed during read-only planning".into(),
         ));
     };
-    let decoded = match crate::content::decoded_content_value(document, old) {
+    let decoded = match crate::content::decoded_content_value_with_mode(
+        document,
+        old,
+        crate::source::ContentDecodeMode::VerifiedLosslessFilters,
+    ) {
         Ok(decoded) => decoded,
         Err(Error::Invalid(_)) => return Ok(None),
         Err(error) => return Err(error),

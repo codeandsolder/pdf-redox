@@ -1,8 +1,8 @@
 use crate::{
     EditDocument, ObjectHandle, OwnedDictionary, OwnedObject, Result, StreamData,
     content::{
-        PageRewriteResult, form_content, form_resources, page_content, page_resources,
-        replace_page_content,
+        PageRewriteResult, form_resources, page_resources, replace_page_content,
+        verified_form_content, verified_page_content,
     },
     cos_fingerprint::{hash_len_prefixed, hash_resolved_owned_dictionary},
 };
@@ -43,6 +43,22 @@ struct DetachedInlineImageRewrite {
 pub enum ContentTarget {
     Page(ObjectHandle),
     Form(ObjectHandle),
+}
+
+impl ContentTarget {
+    fn resources(self, document: &EditDocument) -> Result<Option<OwnedDictionary>> {
+        match self {
+            Self::Page(page) => page_resources(document, page),
+            Self::Form(form) => form_resources(document, form),
+        }
+    }
+
+    fn verified_content(self, document: &EditDocument) -> Result<Option<std::sync::Arc<Vec<u8>>>> {
+        match self {
+            Self::Page(page) => verified_page_content(document, page),
+            Self::Form(form) => verified_form_content(document, form),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -342,16 +358,11 @@ fn summary_for_target(
     document: &EditDocument,
     target: ContentTarget,
 ) -> Result<Option<TargetSummary>> {
-    let resources = match target {
-        ContentTarget::Page(page) => page_resources(document, page)?,
-        ContentTarget::Form(form) => form_resources(document, form)?,
-    };
-    let Some(resources) = resources else {
+    let Some(resources) = target.resources(document)? else {
         return Ok(None);
     };
-    let content = match target {
-        ContentTarget::Page(page) => page_content(document, page)?,
-        ContentTarget::Form(form) => form_content(document, form)?,
+    let Some(content) = target.verified_content(document)? else {
+        return Ok(None);
     };
     let counts = inspect_inline_images(document, &resources, &content)?;
     Ok(Some(TargetSummary {
@@ -577,16 +588,11 @@ pub fn externalize_fragmented_inline_target(
     min_occurrences: usize,
 ) -> Result<FragmentedInlineExternalization> {
     let mut result = FragmentedInlineExternalization::default();
-    let resources = match target {
-        ContentTarget::Page(page) => page_resources(document, page)?,
-        ContentTarget::Form(form) => form_resources(document, form)?,
-    };
-    let Some(resources) = resources else {
+    let Some(resources) = target.resources(document)? else {
         return Ok(result);
     };
-    let content = match target {
-        ContentTarget::Page(page) => page_content(document, page)?,
-        ContentTarget::Form(form) => form_content(document, form)?,
+    let Some(content) = target.verified_content(document)? else {
+        return Ok(result);
     };
     let names = direct_resource_names(document, &resources)?;
     let rewrite = rewrite_inline_images(document, &resources, &content, names, None)?;
@@ -693,11 +699,7 @@ pub fn cleanup_fragmented_inline_staging(
     let mut result = FragmentedInlineCleanup::default();
     for staged in staging {
         let target = staged.target;
-        let mut resources = match target {
-            ContentTarget::Page(page) => page_resources(document, page)?,
-            ContentTarget::Form(form) => form_resources(document, form)?,
-        }
-        .unwrap_or_default();
+        let mut resources = target.resources(document)?.unwrap_or_default();
         let Some(value) = resources.get(b"XObject".as_slice()).cloned() else {
             continue;
         };
@@ -715,9 +717,8 @@ pub fn cleanup_fragmented_inline_staging(
                 replacements.insert(image.name.clone(), image.original_inline.clone());
             }
         }
-        let content = match target {
-            ContentTarget::Page(page) => page_content(document, page)?,
-            ContentTarget::Form(form) => form_content(document, form)?,
+        let Some(content) = target.verified_content(document)? else {
+            continue;
         };
         let Some((rewritten, restored)) = restore_staged_inline_references(&content, &replacements)
         else {
@@ -775,6 +776,8 @@ pub fn cleanup_fragmented_inline_staging(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::content::form_content;
+    use crate::content::page_content;
 
     #[test]
     fn duplicate_externalization_reports_only_page_rewrites() -> Result<()> {

@@ -9,8 +9,8 @@
 use crate::{
     EditDocument, ObjectHandle, OwnedDictionary, OwnedObject, Result,
     content::{
-        form_content, form_resources, page_box_numbers_matching, resolved_dictionary,
-        resolved_finite_number_array, resolved_name, resolved_number,
+        form_resources, page_box_numbers_matching, resolved_dictionary,
+        resolved_finite_number_array, resolved_name, resolved_number, verified_form_content,
     },
     content_stream::{instruction_number_array, operand_name, operand_number},
     geometry::{Matrix, Rect},
@@ -64,9 +64,9 @@ impl PageRepresentationSummary {
         }
     }
 
-    pub fn record_unknown_page(&mut self) {
+    pub fn record_unknown_page(&mut self, reason: &'static str) {
         self.unknown_pages = self.unknown_pages.saturating_add(1);
-        *self.unknown_reasons.entry("missing-page-box").or_default() += 1;
+        *self.unknown_reasons.entry(reason).or_default() += 1;
     }
 
     pub const fn finish_document(&mut self) {
@@ -627,7 +627,10 @@ impl<'a> PageClassifier<'a> {
 
             let resources = form_resources(self.document, handle)?
                 .unwrap_or_else(|| inherited_resources.clone());
-            let content = form_content(self.document, handle)?;
+            let Some(content) = verified_form_content(self.document, handle)? else {
+                self.facts.complete = false;
+                return Ok(());
+            };
             if self.scan_content(&content, &resources)? {
                 self.facts.complete = false;
             }

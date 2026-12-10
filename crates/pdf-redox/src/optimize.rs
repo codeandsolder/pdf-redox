@@ -1357,7 +1357,6 @@ fn optimize_pdf_with_document(
             ..
         } => optimize_images(
             &mut document,
-            &stable_pages,
             ImageOptimizationOptions {
                 keep_inline_images: true,
                 jpeg_quality: *jpeg_quality,

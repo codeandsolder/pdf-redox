@@ -272,7 +272,7 @@ pub fn normalize_content_stream(
                 output.push(b' ');
             }
             first = false;
-            let raw = input.get(span).unwrap_or_default();
+            let raw = input.get(span)?;
             let end = raw
                 .iter()
                 .rposition(|byte| !matches!(byte, 0x00 | 0x09 | 0x0a | 0x0c | 0x0d | 0x20))

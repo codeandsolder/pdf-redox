@@ -3,10 +3,7 @@
 
 use crate::{
     EditDocument, Error, ObjectHandle, OwnedDictionary, OwnedObject, Result,
-    content::{
-        decoded_content_value, effective_page_resources, install_page_resource_bindings,
-        resolved_dictionary,
-    },
+    content::{effective_page_resources, install_page_resource_bindings, resolved_dictionary},
     digest::sha256_hex,
 };
 use serde::{Deserialize, Serialize};
@@ -420,9 +417,11 @@ pub fn apply_ocr_overlay(
             return Err(invalid("invalid page"));
         };
         let decoded = match dict.get(b"Contents".as_slice()) {
-            Some(contents) => {
-                decoded_content_value(&doc, crate::source::CurrentValue::Owned(contents))?
-            }
+            Some(contents) => crate::content::decoded_content_value_with_mode(
+                &doc,
+                crate::source::CurrentValue::Owned(contents),
+                crate::source::ContentDecodeMode::VerifiedLosslessFilters,
+            )?,
             None => std::sync::Arc::default(),
         };
         // Insert before original painting so overlays inherit neither the
