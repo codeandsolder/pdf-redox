@@ -261,7 +261,7 @@ fn config_from_args(args: &Args) -> Config {
                 jpeg_quality: quality,
                 ..
             } => *quality = jpeg_quality,
-            pdf_redox::ImagePolicy::Preserve => {}
+            pdf_redox::ImagePolicy::Preserve {} => {}
         }
     }
     if let Some(max_image_ppi) = args.max_image_ppi {
@@ -636,7 +636,7 @@ mod tests {
             let quality = match cfg.image_policy {
                 pdf_redox::ImagePolicy::Perceptual { jpeg_quality, .. }
                 | pdf_redox::ImagePolicy::Print { jpeg_quality, .. } => jpeg_quality,
-                pdf_redox::ImagePolicy::Preserve => {
+                pdf_redox::ImagePolicy::Preserve {} => {
                     return Err(std::io::Error::other(format!(
                         "{profile} unexpectedly preserves images"
                     ))
