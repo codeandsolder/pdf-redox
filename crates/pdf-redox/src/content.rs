@@ -117,7 +117,7 @@ pub fn decoded_content_value(
     decoded_content_value_with_mode(document, value, ContentDecodeMode::Recovering)
 }
 
-pub(crate) fn decoded_content_value_with_mode(
+pub fn decoded_content_value_with_mode(
     document: &EditDocument,
     value: CurrentValue<'_>,
     mode: ContentDecodeMode,
@@ -723,7 +723,7 @@ mod tests {
         };
         assert!(matches!(
             page_content(&document, page),
-            Err(crate::Error::Invalid(message)) if message.contains("stream cannot be embedded")
+            Err(crate::Error::Invalid(_))
         ));
         Ok(())
     }

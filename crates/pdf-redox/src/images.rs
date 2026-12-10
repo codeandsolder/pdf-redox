@@ -1249,7 +1249,7 @@ fn transcode_source_safe(
         return Ok(false);
     };
     if pipeline.contains_dct() {
-        let Ok(Some(jpeg)) = pipeline.dct_payload(document, source_bytes) else {
+        let Some(jpeg) = pipeline.dct_payload(document, source_bytes) else {
             return Ok(false);
         };
         if !device_color || jpeg.has_parameters() {

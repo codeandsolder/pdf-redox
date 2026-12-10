@@ -1029,7 +1029,7 @@ const MAX_DECODED_CONTENT_STREAM_BYTES: usize = 64 * 1024 * 1024;
 /// Recovery is appropriate for display, but recovered Flate bytes must not
 /// become evidence that a glyph-use scan saw the entire original stream.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContentDecodeMode {
+pub enum ContentDecodeMode {
     Recovering,
     VerifiedFlate,
 }

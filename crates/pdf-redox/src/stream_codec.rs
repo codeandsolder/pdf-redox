@@ -62,18 +62,18 @@ impl FilterStage<'_> {
 fn inflate_verified(encoded: &[u8]) -> Result<Vec<u8>> {
     use zlib_rs::{Inflate, InflateFlush, Status};
     let limit = hayro_syntax::Limits::DEFAULT.max_decoded_stream_size;
-    let mut decoder = Inflate::new(true, 15);
+    let mut inflater = Inflate::new(true, 15);
     let mut decoded = Vec::new();
     let mut chunk = vec![0_u8; 32 * 1024];
     let mut consumed = 0;
     loop {
-        let before_out = decoder.total_out();
-        let status = decoder
+        let before_out = inflater.total_out();
+        let status = inflater
             .decompress(&encoded[consumed..], &mut chunk, InflateFlush::NoFlush)
             .map_err(|error| Error::Invalid(format!("invalid zlib stream: {error:?}")))?;
-        let next = usize::try_from(decoder.total_in())
+        let next = usize::try_from(inflater.total_in())
             .map_err(|_| Error::Invalid("zlib input count overflow".into()))?;
-        let produced = usize::try_from(decoder.total_out() - before_out)
+        let produced = usize::try_from(inflater.total_out() - before_out)
             .map_err(|_| Error::Invalid("zlib output count overflow".into()))?;
         let total = decoded
             .len()
@@ -190,15 +190,16 @@ impl FilterStage<'_> {
             // applies the predictor to the independently verified payload.
             drop(decoded);
         }
-        let decoded = if let Some(params) = image {
-            hayro_syntax::object::stream::decode_standalone_image_stream(
-                &dictionary,
-                encoded,
-                params,
-            )
-        } else {
-            hayro_syntax::object::stream::decode_standalone_stream(&dictionary, encoded)
-        };
+        let decoded = image.map_or_else(
+            || hayro_syntax::object::stream::decode_standalone_stream(&dictionary, encoded),
+            |params| {
+                hayro_syntax::object::stream::decode_standalone_image_stream(
+                    &dictionary,
+                    encoded,
+                    params,
+                )
+            },
+        );
         decoded
             .map_err(|error| Error::Invalid(format!("failed to decode stream filter: {error:?}")))
     }
@@ -315,9 +316,9 @@ impl<'a> FilterPipeline<'a> {
         mut self,
         document: &'a EditDocument,
         mut bytes: Cow<'a, [u8]>,
-    ) -> Result<Option<DctPayload<'a>>> {
+    ) -> Option<DctPayload<'a>> {
         let Some(terminal) = self.stages.pop() else {
-            return Ok(None);
+            return None;
         };
         if terminal.name != b"DCTDecode"
             || self.stages.iter().any(|stage| {
@@ -331,20 +332,20 @@ impl<'a> FilterPipeline<'a> {
                 )
             })
         {
-            return Ok(None);
+            return None;
         }
         let wrapped = !self.stages.is_empty();
         for stage in self.stages {
             let Ok(decoded) = stage.decode_verified(document, bytes.as_ref(), None) else {
-                return Ok(None);
+                return None;
             };
             bytes = Cow::Owned(decoded);
         }
-        Ok(Some(DctPayload {
+        Some(DctPayload {
             bytes,
             terminal,
             wrapped,
-        }))
+        })
     }
 }
 
@@ -690,7 +691,7 @@ impl<'a> InlineFilterConfiguration<'a> {
         let Some(pipeline) = self.pipeline(document)? else {
             return Ok(None);
         };
-        pipeline.dct_payload(document, bytes)
+        Ok(pipeline.dct_payload(document, bytes))
     }
 
     pub fn is_direct(&self) -> bool {
@@ -1178,7 +1179,10 @@ mod tests {
         trailing.extend_from_slice(b"trailing data");
         assert!(inflate_verified(&trailing).is_err());
         assert!(inflate_verified(b"").is_err());
-        assert!(inflate_verified(&encode_flate(b"", crate::FlateLevel::SIZE)?)?.is_empty());
+        assert_eq!(
+            inflate_verified(&encode_flate(b"", crate::FlateLevel::SIZE)?)?,
+            [] as [u8; 0]
+        );
         Ok(())
     }
 
