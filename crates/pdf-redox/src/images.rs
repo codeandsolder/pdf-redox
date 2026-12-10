@@ -1231,6 +1231,43 @@ fn meets_image_optimization_size(
         && (options.min_area == 0 || area > u64::from(options.min_area))
 }
 
+/// A wrapped JPEG must pass exactly the same quantization and color
+/// interpretation checks as a JPEG stored without an outer codec.
+fn transcode_source_safe(
+    document: &EditDocument,
+    dictionary: &OwnedDictionary,
+    source_bytes: std::borrow::Cow<'_, [u8]>,
+    device_color: bool,
+    components: usize,
+    jpeg_quality: u8,
+) -> Result<bool> {
+    let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)
+    else {
+        return Ok(false);
+    };
+    let Some(pipeline) = config.pipeline(document)? else {
+        return Ok(false);
+    };
+    if pipeline.contains_dct() {
+        let Ok(Some(jpeg)) = pipeline.dct_payload(document, source_bytes) else {
+            return Ok(false);
+        };
+        if !device_color || jpeg.has_parameters() {
+            return Ok(false);
+        }
+        for key in [b"Decode".as_slice(), b"Mask".as_slice()] {
+            if resolved_non_null(document, dictionary.get(key))? {
+                return Ok(false);
+            }
+        }
+        if !direct_jpeg_is_strictly_finer_than_target(jpeg.bytes.as_ref(), components, jpeg_quality)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn transcode_image(
     document: &EditDocument,
     image: &OwnedObject,
@@ -1262,32 +1299,15 @@ fn transcode_image(
     let source_filter = source_filter(document, dictionary)?;
     let source_bytes = data.bytes(document.source())?;
     let original = u64::try_from(source_bytes.len()).unwrap_or(u64::MAX);
-    let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)
-    else {
+    if !transcode_source_safe(
+        document,
+        dictionary,
+        source_bytes,
+        device_color_info.is_some(),
+        components,
+        options.jpeg_quality,
+    )? {
         return Ok(None);
-    };
-    let Some(pipeline) = config.pipeline(document)? else {
-        return Ok(None);
-    };
-    if pipeline.contains_dct() {
-        let Ok(Some(jpeg)) = pipeline.dct_payload(document, source_bytes) else {
-            return Ok(None);
-        };
-        if device_color_info.is_none() || jpeg.has_parameters() {
-            return Ok(None);
-        }
-        for key in [b"Decode".as_slice(), b"Mask".as_slice()] {
-            if resolved_non_null(document, dictionary.get(key))? {
-                return Ok(None);
-            }
-        }
-        if !direct_jpeg_is_strictly_finer_than_target(
-            jpeg.bytes.as_ref(),
-            components,
-            options.jpeg_quality,
-        ) {
-            return Ok(None);
-        }
     }
     let Some(decoded) = decoded_pixels(document, image, width, height, components)? else {
         return Ok(None);

@@ -125,7 +125,7 @@ pub struct DctPayload<'a> {
 }
 
 impl DctPayload<'_> {
-    pub fn has_parameters(&self) -> bool {
+    pub const fn has_parameters(&self) -> bool {
         self.terminal.parameters.is_some()
     }
 
