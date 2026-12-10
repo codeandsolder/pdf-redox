@@ -172,20 +172,16 @@ impl<'a> BorrowedResourceUsage<'a> {
             .is_some_and(|resources| resources.is_dictionary()))
     }
 
-    fn stream(
-        &mut self,
-        stream: CurrentValue<'a>,
-        inherited_local_resources: bool,
-    ) -> Result<bool> {
+    fn stream(&mut self, stream: &CurrentValue<'a>) -> Result<bool> {
         if !stream.is_stream() {
             return Ok(false);
         }
-        if inherited_local_resources || self.has_local_resources(&stream)? {
+        if self.has_local_resources(stream)? {
             return Ok(true);
         }
         let Some(content) = content_evidence(
             self.document
-                .content_snapshot_with_mode(&stream, ContentDecodeMode::VerifiedLosslessFilters),
+                .content_snapshot_with_mode(stream, ContentDecodeMode::VerifiedLosslessFilters),
         )?
         else {
             return Ok(false);
@@ -202,7 +198,9 @@ impl<'a> BorrowedResourceUsage<'a> {
         if !font.resolved_name_is(document, b"Subtype", b"Type3")? {
             return Ok(true);
         }
-        let local = self.has_local_resources(font)?;
+        if self.has_local_resources(font)? {
+            return Ok(true);
+        }
         let Some(charprocs) = font.resolved_entry(document, b"CharProcs")? else {
             return Ok(false);
         };
@@ -213,7 +211,7 @@ impl<'a> BorrowedResourceUsage<'a> {
             let Some(stream) = document.resolve_current_value(value)? else {
                 return Ok(false);
             };
-            if !self.stream(stream, local)? {
+            if !self.stream(&stream)? {
                 return Ok(false);
             }
         }
@@ -242,7 +240,7 @@ impl<'a> BorrowedResourceUsage<'a> {
             let Some(group) = mask.resolved_entry(document, b"G")? else {
                 return Ok(false);
             };
-            if !self.stream(group, false)? {
+            if !self.stream(&group)? {
                 return Ok(false);
             }
         }
@@ -278,7 +276,7 @@ impl<'a> BorrowedResourceUsage<'a> {
                     continue;
                 };
                 if value.is_stream() {
-                    if !self.stream(value, false)? {
+                    if !self.stream(&value)? {
                         return Ok(false);
                     }
                 } else if let Some(entries) = value.dictionary_entries() {
@@ -286,7 +284,7 @@ impl<'a> BorrowedResourceUsage<'a> {
                         let Some(stream) = document.resolve_current_value(value)? else {
                             return Ok(false);
                         };
-                        if !self.stream(stream, false)? {
+                        if !self.stream(&stream)? {
                             return Ok(false);
                         }
                     }
@@ -344,7 +342,7 @@ impl<'a> BorrowedResourceUsage<'a> {
             };
             let complete = match category.as_slice() {
                 b"XObject" if value.resolved_name_is(document, b"Subtype", b"Form")? => {
-                    self.stream(value, false)?
+                    self.stream(&value)?
                 }
                 b"Font" => self.font(&value)?,
                 b"ExtGState" => self.graphics_state(&value)?,
@@ -362,16 +360,22 @@ impl<'a> BorrowedResourceUsage<'a> {
 /// their resources at paint time. A local Form may inherit an arbitrary font
 /// selection from its callers, including a font not bound in its own map.
 #[derive(Default)]
-struct InheritedGlyphUsage {
-    cached: Option<Option<DetachedResourceUsage>>,
+enum InheritedGlyphUsage {
+    #[default]
+    Uncomputed,
+    Incomplete,
+    Complete(DetachedResourceUsage),
 }
 
 impl InheritedGlyphUsage {
     fn get(&mut self, document: &EditDocument) -> Result<Option<&DetachedResourceUsage>> {
-        if self.cached.is_none() {
-            self.cached = Some(Self::collect(document)?);
+        if matches!(self, Self::Uncomputed) {
+            *self = Self::collect(document)?.map_or(Self::Incomplete, Self::Complete);
         }
-        Ok(self.cached.as_ref().and_then(Option::as_ref))
+        Ok(match self {
+            Self::Complete(usage) => Some(usage),
+            Self::Uncomputed | Self::Incomplete => None,
+        })
     }
 
     fn collect(document: &EditDocument) -> Result<Option<DetachedResourceUsage>> {
