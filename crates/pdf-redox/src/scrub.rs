@@ -20,7 +20,14 @@ pub struct ScrubStats {
 
 impl ScrubStats {
     fn bump(&mut self, key: &str) {
-        *self.removed.entry(key.to_owned()).or_default() += 1;
+        self.add(key, 1);
+    }
+
+    fn add(&mut self, key: &str, count: usize) {
+        if count != 0 {
+            let total = self.removed.entry(key.to_owned()).or_default();
+            *total = total.saturating_add(count);
+        }
     }
 }
 
@@ -180,6 +187,9 @@ pub fn scrub_edit_document_cos_privacy(
 ) -> Result<ScrubStats> {
     let mut stats = ScrubStats::default();
     if cfg.level == PrivacyLevel::None {
+        if cfg.strip_jpeg_metadata {
+            scrub_jpeg_metadata(document, false, &mut stats)?;
+        }
         return Ok(stats);
     }
 
@@ -207,7 +217,11 @@ pub fn scrub_edit_document_cos_privacy(
         stats.bump("signature-values");
     }
     if cfg.strip_jpeg_metadata {
-        scrub_jpeg_metadata(document, cfg.aggressive_jpeg_app_scrub, &mut stats)?;
+        scrub_jpeg_metadata(
+            document,
+            cfg.level == PrivacyLevel::BestEffort && cfg.aggressive_jpeg_app_scrub,
+            &mut stats,
+        )?;
     }
 
     Ok(stats)
@@ -216,34 +230,31 @@ pub fn scrub_edit_document_cos_privacy(
 fn count_embedded_file_name_tree_entries(
     document: &EditDocument,
     value: &OwnedObject,
-    seen: &mut BTreeSet<CowObjectHandle>,
 ) -> Result<usize> {
-    let object = match value {
-        OwnedObject::Reference(handle) => {
-            if !seen.insert(*handle) {
-                return Ok(0);
+    let mut pending = vec![CurrentValue::Owned(value)];
+    let mut seen = BTreeSet::new();
+    let mut count = 0usize;
+    while let Some(node) = pending.pop() {
+        if let Some(handle) = node.reference() {
+            if seen.insert(handle)
+                && let Some(target) = document.current_value(handle)?
+            {
+                pending.push(target);
             }
-            let Some(object) = document.current_owned_object(*handle)? else {
-                return Ok(0);
-            };
-            object
+            continue;
         }
-        other => other.clone(),
-    };
-    let Some(dictionary) = object.as_dictionary() else {
-        return Ok(0);
-    };
-    let mut count = 0;
-    if let Some(names) = dictionary.get(b"Names".as_slice())
-        && let Some(OwnedObject::Array(values)) = document.resolve_owned_value(names)?
-    {
-        count += values.len() / 2;
-    }
-    if let Some(kids) = dictionary.get(b"Kids".as_slice())
-        && let Some(OwnedObject::Array(values)) = document.resolve_owned_value(kids)?
-    {
-        for kid in &values {
-            count += count_embedded_file_name_tree_entries(document, kid, seen)?;
+        if !node.is_dictionary() {
+            continue;
+        }
+        if let Some(names) = node.resolved_entry(document, b"Names")?
+            && let Some(items) = names.array_items()
+        {
+            count = count.saturating_add(items.count() / 2);
+        }
+        if let Some(kids) = node.resolved_entry(document, b"Kids")?
+            && let Some(items) = kids.array_items()
+        {
+            pending.extend(items);
         }
     }
     Ok(count)
@@ -273,7 +284,7 @@ fn scrub_catalog_attachments(document: &mut EditDocument, stats: &mut ScrubStats
             _ => None,
         };
         let embedded_count = if let Some(value) = embedded_value.as_ref() {
-            count_embedded_file_name_tree_entries(document, value, &mut BTreeSet::new())?
+            count_embedded_file_name_tree_entries(document, value)?
         } else {
             0
         };
@@ -284,9 +295,7 @@ fn scrub_catalog_attachments(document: &mut EditDocument, stats: &mut ScrubStats
                         && dictionary.remove(b"EmbeddedFiles".as_slice()).is_some()
                     {
                         stats.bump("embedded-file-name-tree");
-                        for _ in 0..embedded_count {
-                            stats.bump("embedded-file");
-                        }
+                        stats.add("embedded-file", embedded_count);
                     }
                 }
                 CowObjectHandle::New(id) => {
@@ -295,9 +304,7 @@ fn scrub_catalog_attachments(document: &mut EditDocument, stats: &mut ScrubStats
                         && dictionary.remove(b"EmbeddedFiles".as_slice()).is_some()
                     {
                         stats.bump("embedded-file-name-tree");
-                        for _ in 0..embedded_count {
-                            stats.bump("embedded-file");
-                        }
+                        stats.add("embedded-file", embedded_count);
                     }
                 }
             },
@@ -309,9 +316,7 @@ fn scrub_catalog_attachments(document: &mut EditDocument, stats: &mut ScrubStats
                     && names.remove(b"EmbeddedFiles".as_slice()).is_some()
                 {
                     stats.bump("embedded-file-name-tree");
-                    for _ in 0..embedded_count {
-                        stats.bump("embedded-file");
-                    }
+                    stats.add("embedded-file", embedded_count);
                 }
             }
             _ => {}
@@ -477,21 +482,34 @@ fn scrub_jpeg_metadata(
     aggressive: bool,
     stats: &mut ScrubStats,
 ) -> Result<()> {
-    let handles = document.reachable_output_objects()?;
-    for handle in handles {
-        let Some(OwnedObject::Stream { dictionary, data }) =
-            document.current_owned_object(handle)?
-        else {
+    for handle in document.reachable_streams()? {
+        let Some(stream) = document.current_value(handle)? else {
             continue;
         };
-        let Some(filter) = dictionary.get(b"Filter".as_slice()) else {
-            continue;
-        };
-        if !matches!(document.resolve_owned_value(filter)?, Some(OwnedObject::Name(name)) if name == b"DCTDecode")
-        {
+        // A DCT filter can be a name or the sole entry of a filter array.
+        // Do not interpret external-file stream bytes as inline JPEG data.
+        if crate::stream_codec::InlineFilterConfiguration::from_stream(&stream).is_err() {
             continue;
         }
-        let raw = data.bytes(document.source())?;
+        let Some(mut filter) = stream.resolved_entry(document, b"Filter")? else {
+            continue;
+        };
+        if let Some(mut filters) = filter.array_items() {
+            let Some(first) = filters.next() else {
+                continue;
+            };
+            if filters.next().is_some() {
+                continue;
+            }
+            let Some(resolved) = document.resolve_current_value(first)? else {
+                continue;
+            };
+            filter = resolved;
+        }
+        if !matches!(filter.name(), Some(b"DCTDecode" | b"DCT")) {
+            continue;
+        }
+        let raw = stream.stream_bytes(document.source())?;
         let Some((clean, removed)) = strip_jpeg_metadata(raw.as_ref(), aggressive) else {
             continue;
         };
@@ -731,6 +749,117 @@ mod tests {
                 .as_dictionary()
                 .is_some_and(|dictionary| dictionary.contains_key(b"OpenAction".as_slice()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn attachment_removal_counts_deep_shared_and_cyclic_name_tree_once() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 4 0 R /Dests << /Names [(keep) [3 0 R /Fit]] >> >> >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        )?;
+        for id in 4..256 {
+            let body = format!("<< /Kids [{} 0 R] >>", id + 1);
+            pdf.object(id, body.as_bytes())?;
+        }
+        pdf.object(256, b"<< /Kids [4 0 R 257 0 R 258 0 R] >>")?;
+        pdf.object(257, b"<< /Names [(one) 259 0 R (two) 259 0 R] >>")?;
+        pdf.object(258, b"<< /Kids [257 0 R] >>")?;
+        pdf.object(
+            259,
+            b"<< /Type /Filespec /F (private.txt) /EF << /F 260 0 R >> >>",
+        )?;
+        pdf.stream(260, b"/Type /EmbeddedFile", b"private attachment contents")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let stats = scrub_edit_document_cos_privacy(
+            &mut document,
+            &PrivacyConfig {
+                level: PrivacyLevel::BestEffort,
+                remove_attachments: true,
+                ..PrivacyConfig::default()
+            },
+        )?;
+        assert_eq!(stats.removed.get("embedded-file-name-tree"), Some(&1));
+        assert_eq!(stats.removed.get("embedded-file"), Some(&2));
+        let rewritten_bytes = document.write_compact()?;
+        assert!(
+            !rewritten_bytes
+                .windows(b"private attachment contents".len())
+                .any(|window| window == b"private attachment contents")
+        );
+        let rewritten = EditDocument::from_bytes(rewritten_bytes)?;
+        let catalog = rewritten
+            .current_value(CowObjectHandle::Existing(rewritten.source().catalog_id()))?
+            .ok_or_else(|| Error::Invalid("missing catalog".to_owned()))?;
+        let names = catalog
+            .resolved_entry(&rewritten, b"Names")?
+            .ok_or_else(|| Error::Invalid("missing names".to_owned()))?;
+        assert!(names.dictionary_entry(b"EmbeddedFiles").is_none());
+        assert!(names.dictionary_entry(b"Dests").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_jpeg_scrub_handles_single_filters_without_removing_document_metadata() -> Result<()>
+    {
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xe1, 0, 6, b'E', b'X', b'I', b'F', 0xff, 0xda, 0, 2, 0x11, 0x22,
+            0xff, 0xd9,
+        ];
+        let clean = [0xff, 0xd8, 0xff, 0xda, 0, 2, 0x11, 0x22, 0xff, 0xd9];
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R /Extra [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] /Metadata 10 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        )?;
+        pdf.stream(4, b"/Filter /DCTDecode", &jpeg)?;
+        pdf.stream(5, b"/Filter /DCT", &jpeg)?;
+        pdf.stream(6, b"/Filter [9 0 R]", &jpeg)?;
+        pdf.stream(7, b"/Filter [/FlateDecode /DCTDecode]", &jpeg)?;
+        pdf.stream(8, b"/Filter /DCTDecode /F (external.jpg)", &jpeg)?;
+        pdf.object(9, b"/DCTDecode")?;
+        pdf.stream(10, b"/Type /Metadata /Subtype /XML", b"<private/>")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let stats = scrub_edit_document_cos_privacy(
+            &mut document,
+            &PrivacyConfig {
+                strip_jpeg_metadata: true,
+                ..PrivacyConfig::default()
+            },
+        )?;
+        assert_eq!(stats.jpeg_metadata_bytes_removed, 24);
+        assert_eq!(stats.removed.get("jpeg-metadata-stream"), Some(&3));
+        let rewritten = EditDocument::from_bytes(document.write_compact()?)?;
+        let catalog = rewritten
+            .current_value(CowObjectHandle::Existing(rewritten.source().catalog_id()))?
+            .ok_or_else(|| Error::Invalid("missing catalog".to_owned()))?;
+        assert!(catalog.dictionary_entry(b"Metadata").is_some());
+        let extras = catalog
+            .resolved_entry(&rewritten, b"Extra")?
+            .and_then(|value| value.array_items())
+            .ok_or_else(|| Error::Invalid("missing extra streams".to_owned()))?;
+        let mut checked = 0;
+        for (index, reference) in extras.enumerate() {
+            let stream = rewritten
+                .resolve_current_value(reference)?
+                .ok_or_else(|| Error::Invalid("missing extra stream".to_owned()))?;
+            let payload = stream.stream_bytes(rewritten.source())?;
+            assert_eq!(
+                payload.as_ref(),
+                if index < 3 {
+                    clean.as_slice()
+                } else {
+                    jpeg.as_slice()
+                }
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 5);
         Ok(())
     }
 
