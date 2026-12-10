@@ -2145,17 +2145,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deep_role_projection_preserves_reference_context_without_recursive_topology() -> Result<()> {
-        let handle = |number| CowObjectHandle::Existing(crate::ObjectId::new(number, 0));
-        let page = handle(1);
-        let content = handle(2);
-        let hidden = handle(3);
-        let thumbnail = handle(4);
-        let alias = handle(5);
+    fn deeply_nested_thumbnail(target: CowObjectHandle) -> OwnedObject {
         let mut deep = OwnedObject::Dictionary(OwnedDictionary::from([(
             b"Thumb".to_vec(),
-            OwnedObject::Reference(alias),
+            OwnedObject::Reference(target),
         )]));
         for index in 0..20_000 {
             deep = if index % 2 == 0 {
@@ -2164,6 +2157,18 @@ mod tests {
                 OwnedObject::Dictionary(OwnedDictionary::from([(b"Nested".to_vec(), deep)]))
             };
         }
+        deep
+    }
+
+    #[test]
+    fn deep_role_projection_preserves_reference_context_without_recursive_topology() -> Result<()> {
+        let handle = |number| CowObjectHandle::Existing(crate::ObjectId::new(number, 0));
+        let page = handle(1);
+        let content = handle(2);
+        let hidden = handle(3);
+        let thumbnail = handle(4);
+        let alias = handle(5);
+        let deep = deeply_nested_thumbnail(alias);
         let page_object = OwnedObject::Dictionary(OwnedDictionary::from([
             (
                 b"Contents".to_vec(),
