@@ -801,7 +801,7 @@ fn report_panel(s: &State) -> View {
         return prose("Run Optimize to generate a report for this comparison.").boxed();
     };
     let options: View = match s.report_mode {
-        ReportMode::Metrics => checkbox("Include zero / empty values", s.report_include_inactive,
+        ReportMode::Metrics => checkbox("Include zero / false / empty values", s.report_include_inactive,
             State::set_report_include_inactive).boxed(),
         ReportMode::Timings => prose("Ranked by measured wall time; bars are relative to the slowest stage, not total elapsed time.").boxed(),
         ReportMode::Json => label("Complete structured report").boxed(),
@@ -927,12 +927,34 @@ fn difference_footer(s: &State) -> impl WidgetView<State> + use<> {
         "Updating registered comparison…".to_owned()
     } else if let Some(difference) = &s.difference {
         let stats = &difference.stats;
+        let overlap = if stats.compared == 0 {
+            "no overlapping samples".to_owned()
+        } else {
+            format!(
+                "{} / {} RGB pixels changed · max Δ {} / 255",
+                stats.changed, stats.compared, stats.max_delta
+            )
+        };
         format!(
-            "Loaded tiles: {} / {} RGB pixels changed · max Δ {} / 255 · {} before-only · {} after-only",
-            stats.changed, stats.compared, stats.max_delta, stats.before_only, stats.after_only
+            "Loaded tiles: {overlap} · {} before-only · {} after-only",
+            stats.before_only, stats.after_only
         )
     } else {
         "Comparison raster unavailable".to_owned()
+    };
+    let extents = s
+        .docs
+        .each_ref()
+        .map(|doc| doc.as_ref().and_then(|doc| doc.pages.get(s.page)));
+    let summary = if let [Some(before), Some(after)] = extents
+        && before != after
+    {
+        format!(
+            "{summary}\nPage sizes: {:.2} × {:.2} pt → {:.2} × {:.2} pt",
+            before.width, before.height, after.width, after.height
+        )
+    } else {
+        summary
     };
     flex_col((
         flex_row((

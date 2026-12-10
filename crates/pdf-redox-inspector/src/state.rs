@@ -298,11 +298,7 @@ impl State {
         if page < self.count() && page != self.page {
             self.page = page;
             self.page_input = (page + 1).to_string();
-            self.pending_hidden = None;
-            self.pages = [None, None];
-            self.difference = None;
-            self.clear_selection();
-            self.refresh();
+            self.invalidate();
             self.schedule();
         }
     }
@@ -989,6 +985,41 @@ mod tests {
         assert_eq!(before.transform, after.transform);
         state.go(1);
         assert!(state.difference.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn revisiting_a_page_during_another_render_reissues_the_lost_view()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.docs[0] = Some(document("original.pdf", 2));
+        state.canvas_size = Size::new(1200.0, 800.0);
+        state.schedule();
+        let Request::Render(first) = rx.try_recv()? else {
+            return Err("expected first render".into());
+        };
+        let empty_result = || {
+            Box::new(crate::worker::RenderResult {
+                pages: [None, None],
+                difference: None,
+                errors: Vec::new(),
+            })
+        };
+        state.receive(Reply::Rendered(first.clone(), empty_result()));
+        state.go(1);
+        let Request::Render(second) = rx.try_recv()? else {
+            return Err("expected second render".into());
+        };
+        assert_eq!(second.page, 1);
+        state.go(0);
+        state.receive(Reply::Rendered(second, empty_result()));
+        let Request::Render(revisited) = rx.try_recv()? else {
+            return Err("expected replacement render".into());
+        };
+        assert_eq!(revisited, first);
         Ok(())
     }
 }
