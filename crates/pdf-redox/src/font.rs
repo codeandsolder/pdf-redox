@@ -131,21 +131,15 @@ fn descriptor_base_font_name(
 }
 
 pub fn sparse_cid_union_skeleton_hash(bytes: &[u8]) -> Option<[u8; 32]> {
-    use write_fonts::read::{FontRef, TableProvider};
+    use write_fonts::read::FontRef;
 
     let font = FontRef::new(bytes).ok()?;
     if font.table_directory().sfnt_version() != 0x0001_0000 {
         return None;
     }
     let mut tables = Vec::new();
-    let mut seen = BTreeSet::new();
     let mut required = [false; 6];
-    for record in font.table_directory().table_records() {
-        let tag = record.tag();
-        if !seen.insert(tag) {
-            return None;
-        }
-        let data = font.data_for_tag(tag)?.as_bytes();
+    for (tag, data) in crate::font_subset::validated_tables(&font)? {
         match &tag.to_be_bytes() {
             b"glyf" => {
                 required[0] = true;
@@ -1624,51 +1618,85 @@ fn scan_tiling_pattern_font_usage(
     Ok(false)
 }
 
+struct GlyphUsageScope {
+    identity: HashMap<Vec<u8>, CidFontGlyphSpec>,
+    winansi: HashMap<Vec<u8>, CowObjectHandle>,
+    neutral_ext_gstates: BTreeSet<Vec<u8>>,
+}
+
+impl GlyphUsageScope {
+    fn new(
+        document: &EditDocument,
+        resources: &OwnedDictionary,
+        usage: &mut FontUsageAccumulator,
+    ) -> Result<Self> {
+        Ok(Self {
+            identity: eligible_identity_fonts(document, resources, &mut usage.identity_unsafe)?,
+            winansi: eligible_winansi_fonts(document, resources, &mut usage.winansi_unsafe)?,
+            neutral_ext_gstates: font_neutral_ext_gstates(document, resources)?,
+        })
+    }
+
+    fn scan(&self, content: &[u8], usage: &mut FontUsageAccumulator) -> bool {
+        usage.scan_scope(
+            content,
+            &self.identity,
+            &self.winansi,
+            &self.neutral_ext_gstates,
+        )
+    }
+
+    fn poison(&self, usage: &mut FontUsageAccumulator) {
+        poison_font_usage_scope(&self.identity, &self.winansi, usage);
+    }
+}
+
+/// A CharProc can override its Type 3 font's resources. Resolve the effective
+/// dictionary per stream, rather than assuming every glyph shares one scope.
 fn scan_type3_charproc_font_usage(
     document: &EditDocument,
     usage: &mut FontUsageAccumulator,
 ) -> Result<bool> {
     for font in type3_font_dictionaries(document)? {
-        let Some(resources_value) = font.get(b"Resources".as_slice()) else {
-            // PDF 1.x permits legacy Type 3 fonts without /Resources to use
-            // the resource dictionary of the page on which the font is used.
-            // Without a call graph, we cannot attribute that inherited scope.
+        let font_resources = resolved_dictionary(document, font.get(b"Resources".as_slice()))?;
+        let mut font_scope = None;
+        let Some(char_procs) = resolved_dictionary(document, font.get(b"CharProcs".as_slice()))?
+        else {
+            // Without the procedure dictionary, its glyph usage cannot be
+            // attributed to a resource scope.
             return Ok(true);
-        };
-        let Some(resources) = resolved_dictionary(document, Some(resources_value))? else {
-            return Ok(true);
-        };
-        let identity_eligible =
-            eligible_identity_fonts(document, &resources, &mut usage.identity_unsafe)?;
-        let winansi_eligible =
-            eligible_winansi_fonts(document, &resources, &mut usage.winansi_unsafe)?;
-        if identity_eligible.is_empty() && winansi_eligible.is_empty() {
-            continue;
-        }
-        let font_neutral_ext_gstates = font_neutral_ext_gstates(document, &resources)?;
-        let Some(char_procs_value) = font.get(b"CharProcs".as_slice()) else {
-            poison_font_usage_scope(&identity_eligible, &winansi_eligible, usage);
-            continue;
-        };
-        let Some(char_procs) = resolved_dictionary(document, Some(char_procs_value))? else {
-            poison_font_usage_scope(&identity_eligible, &winansi_eligible, usage);
-            continue;
         };
         for value in char_procs.values() {
             let Some(stream) = document.resolve_current_value(CurrentValue::Owned(value))? else {
-                poison_font_usage_scope(&identity_eligible, &winansi_eligible, usage);
-                break;
+                return Ok(true);
+            };
+            let local_resources = stream
+                .resolved_entry(document, b"Resources")?
+                .filter(CurrentValue::is_dictionary)
+                .and_then(|value| crate::source::into_owned_dictionary(value.into_cow()));
+            let local_scope;
+            let scope = if let Some(resources) = local_resources {
+                local_scope = GlyphUsageScope::new(document, &resources, usage)?;
+                &local_scope
+            } else if let Some(resources) = &font_resources {
+                if font_scope.is_none() {
+                    font_scope = Some(GlyphUsageScope::new(document, resources, usage)?);
+                }
+                let Some(scope) = &font_scope else {
+                    return Ok(true);
+                };
+                scope
+            } else {
+                // A glyph without local or font resources inherits its caller's
+                // dictionary. Until the call graph proves all caller contexts,
+                // the retain-GID proof must not omit those uses.
+                return Ok(true);
             };
             let Ok(content) = document.decoded_stream_value(&stream) else {
-                poison_font_usage_scope(&identity_eligible, &winansi_eligible, usage);
-                break;
+                scope.poison(usage);
+                continue;
             };
-            if usage.scan_scope(
-                &content,
-                &identity_eligible,
-                &winansi_eligible,
-                &font_neutral_ext_gstates,
-            ) {
+            if scope.scan(&content, usage) {
                 return Ok(true);
             }
         }
@@ -4002,6 +4030,90 @@ mod tests {
         let program = CowObjectHandle::Existing(ObjectId::new(9, 0));
         assert_eq!(identity.get(&program), Some(&BTreeSet::from([3_u16])));
         assert!(winansi.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn type3_charproc_uses_its_own_resources_before_font_or_page_resources() -> Result<()> {
+        for local_resources in [true, false] {
+            let mut document = EditDocument::from_bytes(type3_font_usage_fixture(local_resources))?;
+            let font_handle = CowObjectHandle::Existing(ObjectId::new(5, 0));
+            let original_program = CowObjectHandle::Existing(ObjectId::new(9, 0));
+            let new_program = CowObjectHandle::New(document.add_object(OwnedObject::Stream {
+                dictionary: OwnedDictionary::new(),
+                data: StreamData::Owned(vec![42].into()),
+            }));
+            // The font's local /F1 (when present) and the CharProc's local
+            // /F1 must be distinct. The same glyph code selects different
+            // programs depending on which scope is active.
+            let mut descriptor = document
+                .current_owned_object(CowObjectHandle::Existing(ObjectId::new(8, 0)))?
+                .ok_or_else(|| Error::Invalid("fixture descriptor missing".into()))?;
+            descriptor
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("invalid descriptor".into()))?
+                .insert(b"FontFile2".to_vec(), OwnedObject::Reference(new_program));
+            let descriptor = CowObjectHandle::New(document.add_object(descriptor));
+            let mut descendant = document
+                .current_owned_object(CowObjectHandle::Existing(ObjectId::new(7, 0)))?
+                .ok_or_else(|| Error::Invalid("fixture descendant missing".into()))?;
+            descendant
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("invalid descendant".into()))?
+                .insert(
+                    b"FontDescriptor".to_vec(),
+                    OwnedObject::Reference(descriptor),
+                );
+            let descendant = CowObjectHandle::New(document.add_object(descendant));
+            let mut font = document
+                .current_owned_object(CowObjectHandle::Existing(ObjectId::new(6, 0)))?
+                .ok_or_else(|| Error::Invalid("fixture font missing".into()))?;
+            font.as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("invalid font".into()))?
+                .insert(
+                    b"DescendantFonts".to_vec(),
+                    OwnedObject::array(vec![OwnedObject::Reference(descendant)]),
+                );
+            let font = CowObjectHandle::New(document.add_object(font));
+            let local_scope = OwnedObject::Dictionary(OwnedDictionary::from([(
+                b"Font".to_vec(),
+                OwnedObject::Dictionary(OwnedDictionary::from([(
+                    b"F1".to_vec(),
+                    OwnedObject::Reference(font),
+                )])),
+            )]));
+            document
+                .edit_object(ObjectId::new(10, 0))?
+                .as_dictionary_mut()
+                .ok_or_else(|| Error::Invalid("fixture CharProc missing".into()))?
+                .insert(b"Resources".to_vec(), local_scope);
+            let (identity, _) = font_glyph_usage(&document)?;
+            assert_eq!(identity.get(&new_program), Some(&BTreeSet::from([3])));
+            assert!(!identity.contains_key(&original_program));
+            // A second glyph, with no override, inherits the font's resource
+            // dictionary. Both usages have to be retained.
+            if local_resources {
+                let inherited_glyph =
+                    CowObjectHandle::New(document.add_object(OwnedObject::Stream {
+                        dictionary: OwnedDictionary::new(),
+                        data: StreamData::Owned(
+                            b"500 0 d0 BT /F1 10 Tf <0004> Tj ET".to_vec().into(),
+                        ),
+                    }));
+                let font_dict = document
+                    .edit_handle(font_handle)?
+                    .as_dictionary_mut()
+                    .ok_or_else(|| Error::Invalid("fixture Type3 font missing".into()))?;
+                let char_procs = font_dict
+                    .get_mut(b"CharProcs".as_slice())
+                    .and_then(OwnedObject::as_dictionary_mut)
+                    .ok_or_else(|| Error::Invalid("fixture CharProcs missing".into()))?;
+                char_procs.insert(b"B".to_vec(), OwnedObject::Reference(inherited_glyph));
+                let (identity, _) = font_glyph_usage(&document)?;
+                assert_eq!(identity.get(&new_program), Some(&BTreeSet::from([3])));
+                assert_eq!(identity.get(&original_program), Some(&BTreeSet::from([4])));
+            }
+        }
         Ok(())
     }
 

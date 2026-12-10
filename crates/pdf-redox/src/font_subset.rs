@@ -28,6 +28,40 @@ const PDF_RENDERING_UNUSED_TABLES: [Tag; 14] = [
     Tag::new(b"VDMX"),
 ];
 
+/// Validate directory structure before handing untrusted tables to a builder.
+/// The 16-bit `searchRange` field allows at most 4095 16-byte records.
+/// Do not let duplicate tags, invalid ranges or overlapping tables silently
+/// change the chosen table bytes or amplify a malformed input during rebuild.
+pub(crate) fn validated_tables<'a>(font: &FontRef<'a>) -> Option<Vec<(Tag, &'a [u8])>> {
+    let records = font.table_directory().table_records();
+    if records.is_empty() || records.len() > usize::from(u16::MAX) / 16 {
+        return None;
+    }
+    let bytes = font.data().as_bytes();
+    let mut seen = BTreeSet::new();
+    let mut ranges = Vec::with_capacity(records.len());
+    let mut tables = Vec::with_capacity(records.len());
+    for record in records {
+        let tag = record.tag();
+        let start = usize::try_from(record.offset()).ok()?;
+        let length = usize::try_from(record.length()).ok()?;
+        let end = start.checked_add(length)?;
+        if start == 0 || !seen.insert(tag) {
+            return None;
+        }
+        let data = bytes.get(start..end)?;
+        if !data.is_empty() {
+            ranges.push(start..end);
+        }
+        tables.push((tag, data));
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
+        return None;
+    }
+    Some(tables)
+}
+
 fn rebuild_font(
     font: &FontRef<'_>,
     mut retain: impl FnMut(Tag) -> bool,
@@ -35,16 +69,20 @@ fn rebuild_font(
     let mut builder = FontBuilder::new();
     let mut removed = 0_usize;
     let mut retained = 0_usize;
-    for record in font.table_directory().table_records() {
-        let tag = record.tag();
-        let data = font.data_for_tag(tag)?;
+    let mut output_size = 12_u64;
+    for (tag, data) in validated_tables(font)? {
         if retain(tag) {
-            builder.add_raw_with_checksum(tag, data, record.checksum());
-            retained = retained.saturating_add(1);
+            // Recompute checksums from actual table contents. Embedded
+            // subsets frequently have stale directory checksum fields.
+            builder.add_raw(tag, data);
+            output_size = output_size
+                .checked_add(16 + (u64::try_from(data.len()).ok()?.checked_add(3)? & !3))?;
+            retained += 1;
         } else {
-            removed = removed.saturating_add(data.len());
+            removed += data.len();
         }
     }
+    u32::try_from(output_size).ok()?;
     (retained > 0).then(|| (builder.build(), removed))
 }
 
@@ -122,10 +160,30 @@ pub fn strip_cidfont_type2_cmap(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
 /// other table from the canonical source font.
 pub fn replace_glyf_and_loca(bytes: &[u8], glyf: Vec<u8>, loca: Vec<u8>) -> Option<Vec<u8>> {
     let font = FontRef::new(bytes).ok()?;
+    let tables = validated_tables(&font)?;
+    if !tables.iter().any(|(tag, _)| *tag == Tag::new(b"glyf"))
+        || !tables.iter().any(|(tag, _)| *tag == Tag::new(b"loca"))
+    {
+        return None;
+    }
     let mut builder = FontBuilder::new();
+    // Reject a replacement whose expanded aligned SFNT cannot be represented
+    // by the builder's 32-bit offsets. Other tables are copied exactly.
+    let mut output_size = 12_u64 + u64::try_from(tables.len()).ok()? * 16;
+    for (tag, data) in tables {
+        let len = match &tag.to_be_bytes() {
+            b"glyf" => glyf.len(),
+            b"loca" => loca.len(),
+            _ => {
+                builder.add_raw(tag, data);
+                data.len()
+            }
+        };
+        output_size = output_size.checked_add(u64::try_from(len).ok()?.checked_add(3)? & !3)?;
+    }
+    u32::try_from(output_size).ok()?;
     builder.add_raw(Tag::new(b"glyf"), glyf);
     builder.add_raw(Tag::new(b"loca"), loca);
-    builder.copy_missing_tables(font);
     Some(builder.build())
 }
 
@@ -173,8 +231,18 @@ fn plan_for_pdf_gids(font: &FontRef<'_>, requested_gids: &BTreeSet<u16>) -> Plan
 /// atomically (for example `CIDFontType2` with explicit `CIDToGIDMap` streams).
 pub fn compact_glyph_ids(bytes: &[u8], requested_gids: &BTreeSet<u16>) -> Option<DenseGlyphSubset> {
     let font = FontRef::new(bytes).ok()?;
+    validated_tables(&font)?;
     let original_glyph_count = usize::from(font.maxp().ok()?.num_glyphs());
-    let plan = plan_for_pdf_gids(&font, requested_gids);
+    if original_glyph_count == 0
+        || requested_gids
+            .iter()
+            .any(|&gid| usize::from(gid) >= original_glyph_count)
+    {
+        return None;
+    }
+    let mut retained = requested_gids.clone();
+    retained.insert(0);
+    let plan = plan_for_pdf_gids(&font, &retained);
     let old_to_new = plan
         .old_to_new_glyph_mapping()
         .map(|(old_gid, new_gid)| {
@@ -184,11 +252,95 @@ pub fn compact_glyph_ids(bytes: &[u8], requested_gids: &BTreeSet<u16>) -> Option
             ))
         })
         .collect::<Option<BTreeMap<_, _>>>()?;
+    if old_to_new.get(&0) != Some(&0)
+        || requested_gids
+            .iter()
+            .any(|gid| !old_to_new.contains_key(gid))
+    {
+        return None;
+    }
     let subset = subset_font(&font, &plan).ok()?;
+    let output = FontRef::new(&subset).ok()?;
+    let output_count = usize::from(output.maxp().ok()?.num_glyphs());
+    let mapped = old_to_new.values().copied().collect::<BTreeSet<_>>();
+    if output_count != old_to_new.len()
+        || mapped.len() != old_to_new.len()
+        || mapped.iter().any(|&gid| usize::from(gid) >= output_count)
+    {
+        return None;
+    }
     Some(DenseGlyphSubset {
         removed_decoded_bytes: bytes.len().saturating_sub(subset.len()),
         bytes: subset,
         old_to_new,
         original_glyph_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use write_fonts::read::tables::compute_checksum;
+
+    fn fixture() -> Vec<u8> {
+        let mut builder = FontBuilder::new();
+        builder.add_raw(Tag::new(b"head"), vec![0_u8; 54]);
+        builder.add_raw(Tag::new(b"glyf"), b"glyphs".as_slice());
+        builder.add_raw(Tag::new(b"loca"), b"offsets".as_slice());
+        builder.add_raw(Tag::new(b"GSUB"), b"layout".as_slice());
+        builder.build()
+    }
+
+    fn record(bytes: &[u8], tag: &[u8; 4]) -> Option<usize> {
+        let count = usize::from(u16::from_be_bytes(bytes.get(4..6)?.try_into().ok()?));
+        (0..count)
+            .map(|index| 12 + index * 16)
+            .find(|&offset| bytes.get(offset..offset + 4) == Some(tag))
+    }
+
+    fn required<T>(value: Option<T>) -> crate::Result<T> {
+        value.ok_or_else(|| crate::Error::Invalid("invalid SFNT test fixture or output".into()))
+    }
+
+    #[test]
+    fn font_rebuild_recomputes_stale_checksums() -> crate::Result<()> {
+        let mut input = fixture();
+        let glyph_record = required(record(&input, b"glyf"))?;
+        input[glyph_record + 4..glyph_record + 8].fill(0);
+        let (output, removed) = required(strip_pdf_unused_tables(&input))?;
+        assert_eq!(removed, b"layout".len());
+        assert_eq!(compute_checksum(&output), 0xB1B0_AFBA);
+        let font = required(FontRef::new(&output).ok())?;
+        assert_eq!(
+            required(font.data_for_tag(Tag::new(b"glyf")))?.as_bytes(),
+            b"glyphs"
+        );
+        let glyph = required(
+            font.table_directory()
+                .table_records()
+                .iter()
+                .find(|r| r.tag() == Tag::new(b"glyf")),
+        )?;
+        assert_eq!(glyph.checksum(), compute_checksum(b"glyphs"));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_table_directory_is_never_rebuilt_lossily() -> crate::Result<()> {
+        let original = fixture();
+        let glyph = required(record(&original, b"glyf"))?;
+        let loca = required(record(&original, b"loca"))?;
+        let mut duplicate = original.clone();
+        duplicate[loca..loca + 4].copy_from_slice(b"glyf");
+        let mut outside = original.clone();
+        outside[loca + 8..loca + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mut overlapping = original.clone();
+        overlapping[loca + 8..loca + 12].copy_from_slice(&original[glyph + 8..glyph + 12]);
+        for bytes in [duplicate, outside, overlapping] {
+            assert!(strip_pdf_unused_tables(&bytes).is_none());
+            assert!(replace_glyf_and_loca(&bytes, vec![1], vec![2]).is_none());
+            assert!(compact_glyph_ids(&bytes, &BTreeSet::from([0])).is_none());
+        }
+        Ok(())
+    }
 }
