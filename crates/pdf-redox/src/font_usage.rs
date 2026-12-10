@@ -609,7 +609,7 @@ impl GlyphUsageScanner<'_> {
                     for item in array.raw_iter() {
                         match item {
                             HayroMaybeRef::NotRef(HayroObject::String(value)) => {
-                                self.record(value.as_bytes())
+                                self.record(value.as_bytes());
                             }
                             HayroMaybeRef::NotRef(HayroObject::Number(_)) => {}
                             _ => self.poison(),
@@ -717,6 +717,24 @@ fn resolve_target(
     Ok(Some((target, value)))
 }
 
+fn dictionary_child_target(
+    parent: &DirectObjectTarget,
+    name: &[u8],
+    value: &CurrentValue<'_>,
+) -> DirectObjectTarget {
+    value.reference().map_or_else(
+        || {
+            let mut target = parent.clone();
+            target.path.push(DirectPathStep::DictKey(name.to_vec()));
+            target
+        },
+        |root| DirectObjectTarget {
+            root,
+            path: Vec::new(),
+        },
+    )
+}
+
 fn plan_charprocs(
     document: &EditDocument,
     target: &DirectObjectTarget,
@@ -730,18 +748,7 @@ fn plan_charprocs(
     let Some(raw_charprocs) = font.dictionary_entry(b"CharProcs") else {
         return Ok(false);
     };
-    let map_target = if let Some(root) = raw_charprocs.reference() {
-        DirectObjectTarget {
-            root,
-            path: Vec::new(),
-        }
-    } else {
-        let mut target = target.clone();
-        target
-            .path
-            .push(DirectPathStep::DictKey(b"CharProcs".to_vec()));
-        target
-    };
+    let map_target = dictionary_child_target(target, b"CharProcs", &raw_charprocs);
     let Some((map_target, map)) = resolve_target(document, map_target)? else {
         return Ok(false);
     };
@@ -749,18 +756,7 @@ fn plan_charprocs(
         return Ok(false);
     };
     for (name, raw_stream) in entries {
-        let stream_target = if let Some(root) = raw_stream.reference() {
-            DirectObjectTarget {
-                root,
-                path: Vec::new(),
-            }
-        } else {
-            let mut target = map_target.clone();
-            target
-                .path
-                .push(DirectPathStep::DictKey(name.as_ref().to_vec()));
-            target
-        };
+        let stream_target = dictionary_child_target(&map_target, name.as_ref(), &raw_stream);
         let Some(stream) = document.resolve_current_value(raw_stream)? else {
             return Ok(false);
         };
