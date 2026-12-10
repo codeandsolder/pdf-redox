@@ -880,18 +880,44 @@ mod tests {
     }
 
     #[test]
-    fn full_page_image_is_raster() -> Result<()> {
-        let input = one_page_pdf(
-            b"<< /XObject << /Im 5 0 R >> >>",
-            b"q 100 0 0 100 0 0 cm /Im Do Q",
-            |pdf| image_object(pdf, 5),
-        )?;
-        let analysis = analyze_pdf_preflight(&input)?;
-        assert_eq!(
-            analysis.document_representation,
-            DocumentRepresentation::Raster
-        );
-        assert_eq!(analysis.raster_page_count, 1);
+    fn raster_classification_depends_on_coverage_clipping_and_visible_paint() -> Result<()> {
+        use DocumentRepresentation::{Mixed, Native, Raster, Unknown};
+        let cases = [
+            ("full-page raster", b"q 100 0 0 100 0 0 cm /Im Do Q".as_slice(), Raster),
+            ("hidden OCR", b"q 100 0 0 100 0 0 cm /Im Do Q BT 3 Tr (ocr) Tj ET", Raster),
+            ("visible text", b"q 100 0 0 100 0 0 cm /Im Do Q BT (visible) Tj ET", Mixed),
+            ("small image and text", b"q 20 0 0 20 0 0 cm /Im Do Q BT (visible) Tj ET", Native),
+            ("tiled raster", b"q 50 0 0 50 0 0 cm /Im Do Q q 50 0 0 50 50 0 cm /Im Do Q q 50 0 0 50 0 50 cm /Im Do Q q 50 0 0 50 50 50 cm /Im Do Q", Raster),
+            ("rectangular clip", b"0 0 100 100 re W n q 100 0 0 100 0 0 cm /Im Do Q", Raster),
+            ("arbitrary clip", b"0 0 m 100 0 l 50 100 l h W n q 100 0 0 100 0 0 cm /Im Do Q", Unknown),
+        ];
+        for (case, content, expected) in cases {
+            let input = one_page_pdf(b"<< /XObject << /Im 5 0 R >> >>", content, |pdf| {
+                image_object(pdf, 5)
+            })?;
+            let report = analyze_pdf_preflight(&input)?.into_report();
+            assert_eq!(report.document_representation, expected, "{case}");
+            assert_eq!(
+                report.raster_page_count,
+                usize::from(expected == Raster),
+                "{case}"
+            );
+            assert_eq!(
+                report.mixed_page_count,
+                usize::from(expected == Mixed),
+                "{case}"
+            );
+            assert_eq!(
+                report.native_page_count,
+                usize::from(expected == Native),
+                "{case}"
+            );
+            assert_eq!(
+                report.unknown_page_count,
+                usize::from(expected == Unknown),
+                "{case}"
+            );
+        }
         Ok(())
     }
 
@@ -909,7 +935,7 @@ mod tests {
                 pdf.object(7, b"<< /Im 5 0 R >>")?;
                 pdf.object(8, b"<< /Opaque 6 0 R >>")
             })?;
-            let analysis = analyze_pdf_preflight(&input)?;
+            let analysis = analyze_pdf_preflight(&input)?.into_report();
             assert_eq!(
                 analysis.document_representation,
                 DocumentRepresentation::Raster
@@ -917,67 +943,6 @@ mod tests {
             assert_eq!(analysis.raster_page_count, 1);
             assert_eq!(analysis.page_content_xobject_paint_operator_count, 2);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn hidden_ocr_text_does_not_make_scan_mixed() -> Result<()> {
-        let input = one_page_pdf(
-            b"<< /XObject << /Im 5 0 R >> >>",
-            b"q 100 0 0 100 0 0 cm /Im Do Q BT 3 Tr (ocr) Tj ET",
-            |pdf| image_object(pdf, 5),
-        )?;
-        let analysis = analyze_pdf_preflight(&input)?;
-        assert_eq!(
-            analysis.document_representation,
-            DocumentRepresentation::Raster
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn visible_text_over_scan_is_mixed() -> Result<()> {
-        let input = one_page_pdf(
-            b"<< /XObject << /Im 5 0 R >> >>",
-            b"q 100 0 0 100 0 0 cm /Im Do Q BT (visible) Tj ET",
-            |pdf| image_object(pdf, 5),
-        )?;
-        let analysis = analyze_pdf_preflight(&input)?;
-        assert_eq!(
-            analysis.document_representation,
-            DocumentRepresentation::Mixed
-        );
-        assert_eq!(analysis.mixed_page_count, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn small_image_with_text_stays_native() -> Result<()> {
-        let input = one_page_pdf(
-            b"<< /XObject << /Im 5 0 R >> >>",
-            b"q 20 0 0 20 0 0 cm /Im Do Q BT (visible) Tj ET",
-            |pdf| image_object(pdf, 5),
-        )?;
-        let analysis = analyze_pdf_preflight(&input)?;
-        assert_eq!(
-            analysis.document_representation,
-            DocumentRepresentation::Native
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn tiled_images_can_prove_raster_coverage() -> Result<()> {
-        let input = one_page_pdf(
-            b"<< /XObject << /Im 5 0 R >> >>",
-            b"q 50 0 0 50 0 0 cm /Im Do Q q 50 0 0 50 50 0 cm /Im Do Q q 50 0 0 50 0 50 cm /Im Do Q q 50 0 0 50 50 50 cm /Im Do Q",
-            |pdf| image_object(pdf, 5),
-        )?;
-        let analysis = analyze_pdf_preflight(&input)?;
-        assert_eq!(
-            analysis.document_representation,
-            DocumentRepresentation::Raster
-        );
         Ok(())
     }
 
@@ -995,42 +960,11 @@ mod tests {
                 image_object(pdf, 6)
             },
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
         );
-        Ok(())
-    }
-
-    #[test]
-    fn rectangular_full_page_clip_keeps_raster_proof() -> Result<()> {
-        let input = one_page_pdf(
-            b"<< /XObject << /Im 5 0 R >> >>",
-            b"0 0 100 100 re W n q 100 0 0 100 0 0 cm /Im Do Q",
-            |pdf| image_object(pdf, 5),
-        )?;
-        let analysis = analyze_pdf_preflight(&input)?;
-        assert_eq!(
-            analysis.document_representation,
-            DocumentRepresentation::Raster
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn arbitrary_clip_keeps_raster_coverage_unproved() -> Result<()> {
-        let input = one_page_pdf(
-            b"<< /XObject << /Im 5 0 R >> >>",
-            b"0 0 m 100 0 l 50 100 l h W n q 100 0 0 100 0 0 cm /Im Do Q",
-            |pdf| image_object(pdf, 5),
-        )?;
-        let analysis = analyze_pdf_preflight(&input)?;
-        assert_ne!(
-            analysis.document_representation,
-            DocumentRepresentation::Raster
-        );
-        assert_eq!(analysis.unknown_page_count, 1);
         Ok(())
     }
 
@@ -1052,7 +986,7 @@ mod tests {
                 )
             },
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -1073,7 +1007,7 @@ mod tests {
                 )
             },
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -1094,7 +1028,7 @@ mod tests {
                 )
             },
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_eq!(
             analysis.document_representation,
             DocumentRepresentation::Raster
@@ -1109,7 +1043,7 @@ mod tests {
             b"0 0 50 100 re W n q 100 0 0 100 0 0 cm /Im Do Q",
             |pdf| image_object(pdf, 5),
         )?;
-        let analysis = analyze_pdf_preflight(&input)?;
+        let analysis = analyze_pdf_preflight(&input)?.into_report();
         assert_ne!(
             analysis.document_representation,
             DocumentRepresentation::Raster

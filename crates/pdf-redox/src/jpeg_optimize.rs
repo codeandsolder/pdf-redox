@@ -20,130 +20,91 @@ impl JpegEntropyStats {
     }
 }
 
-fn is_safe_lone_dct(document: &EditDocument, dictionary: &OwnedDictionary) -> Result<bool> {
-    if crate::stream_codec::has_external_file_stream_entries(dictionary) {
-        return Ok(false);
-    }
-
-    let Some(filter) = dictionary.get(b"Filter".as_slice()) else {
-        return Ok(false);
+fn jpeg_filter_config<'a>(
+    document: &EditDocument,
+    dictionary: &'a OwnedDictionary,
+) -> Result<Option<crate::stream_codec::InlineFilterConfiguration<'a>>> {
+    let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)
+    else {
+        return Ok(None);
     };
-    if !matches!(
-        document.resolve_owned_value(filter)?,
-        Some(OwnedObject::Name(name)) if matches!(name.as_slice(), b"DCTDecode" | b"DCT")
-    ) {
-        return Ok(false);
-    }
-
     let Some(subtype) = dictionary.get(b"Subtype".as_slice()) else {
-        return Ok(false);
+        return Ok(None);
     };
     Ok(matches!(
         document.resolve_owned_value(subtype)?,
         Some(OwnedObject::Name(name)) if name == b"Image"
-    ))
+    )
+    .then_some(config))
 }
 
-fn compatible_decode(data: &[u8]) -> Option<Vec<u8>> {
-    libjpeg_turbo_rs::decompress(data)
-        .ok()
-        .map(|image| image.data)
+fn image_decode_params(
+    document: &EditDocument,
+    dictionary: &OwnedDictionary,
+) -> Result<Option<hayro_syntax::object::stream::ImageDecodeParams>> {
+    use crate::source::{CurrentValue, NumericValue};
+    let integer = |key: &[u8]| -> Result<Option<i64>> {
+        let Some(value) = dictionary.get(key) else {
+            return Ok(None);
+        };
+        let Some(value) = document.resolve_current_value(CurrentValue::Owned(value))? else {
+            return Ok(None);
+        };
+        Ok(match value.number() {
+            Some(NumericValue::Integer(value)) => Some(value),
+            _ => None,
+        })
+    };
+    let Some(width) = integer(b"Width")?
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v != 0)
+    else {
+        return Ok(None);
+    };
+    let Some(height) = integer(b"Height")?
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v != 0)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(hayro_syntax::object::stream::ImageDecodeParams {
+        width,
+        height,
+        bpc: integer(b"BitsPerComponent")?.and_then(|v| u8::try_from(v).ok()),
+        // DCT determines component count from its frame. The standalone
+        // comparison above also proves unchanged dimensions and pixel format.
+        ..Default::default()
+    }))
 }
 
-fn is_app_or_com_marker(marker: u8) -> bool {
-    (0xe0..=0xef).contains(&marker) || marker == 0xfe
-}
-
-fn source_app_com_markers(data: &[u8]) -> Option<Vec<Vec<u8>>> {
-    if data.get(..2) != Some(&[0xff, 0xd8]) {
-        return None;
-    }
-    let mut position = 2usize;
-    let mut markers = Vec::new();
-    while position < data.len() {
-        let marker_start = position;
-        if data[position] != 0xff {
-            return None;
-        }
-        while data.get(position) == Some(&0xff) {
-            position += 1;
-        }
-        let marker = *data.get(position)?;
-        position += 1;
-        match marker {
-            0xda | 0xd9 => return Some(markers),
-            0x00 | 0xff => return None,
-            0x01 | 0xd0..=0xd8 => {}
-            _ => {
-                let length_bytes = data.get(position..position.checked_add(2)?)?;
-                let length = usize::from(u16::from_be_bytes([length_bytes[0], length_bytes[1]]));
-                if length < 2 {
-                    return None;
-                }
-                let end = position.checked_add(length)?;
-                if end > data.len() {
-                    return None;
-                }
-                if is_app_or_com_marker(marker) {
-                    markers.push(data[marker_start..end].to_vec());
-                }
-                position = end;
-            }
-        }
-    }
-    None
+fn compatible_decode(data: &[u8]) -> Option<libjpeg_turbo_rs::Image> {
+    libjpeg_turbo_rs::decompress(data).ok()
 }
 
 fn restore_source_app_com_markers(source: &[u8], transformed: &[u8]) -> Option<Vec<u8>> {
-    let source_markers = source_app_com_markers(source)?;
-    if transformed.get(..2) != Some(&[0xff, 0xd8]) {
-        return None;
-    }
-
+    use crate::jpeg::{append_excluding_markers, jpeg_metadata};
+    let original = jpeg_metadata(source)?;
+    let replacement = jpeg_metadata(transformed)?;
     let mut output = Vec::with_capacity(transformed.len());
-    output.extend_from_slice(&[0xff, 0xd8]);
-    for marker in source_markers {
-        output.extend_from_slice(&marker);
+    output.extend_from_slice(&source[..2]);
+    for marker in original.segments.iter().filter(|marker| !marker.after_scan) {
+        output.extend_from_slice(&source[marker.range.clone()]);
     }
-
-    let mut position = 2usize;
-    while position < transformed.len() {
-        let marker_start = position;
-        if transformed[position] != 0xff {
-            return None;
-        }
-        while transformed.get(position) == Some(&0xff) {
-            position += 1;
-        }
-        let marker = *transformed.get(position)?;
-        position += 1;
-        match marker {
-            0xda | 0xd9 => {
-                output.extend_from_slice(&transformed[marker_start..]);
-                return Some(output);
-            }
-            0x00 | 0xff => return None,
-            0x01 | 0xd0..=0xd8 => {
-                output.extend_from_slice(&transformed[marker_start..position]);
-            }
-            _ => {
-                let length_bytes = transformed.get(position..position.checked_add(2)?)?;
-                let length = usize::from(u16::from_be_bytes([length_bytes[0], length_bytes[1]]));
-                if length < 2 {
-                    return None;
-                }
-                let end = position.checked_add(length)?;
-                if end > transformed.len() {
-                    return None;
-                }
-                if !is_app_or_com_marker(marker) {
-                    output.extend_from_slice(&transformed[marker_start..end]);
-                }
-                position = end;
-            }
-        }
+    append_excluding_markers(
+        &mut output,
+        transformed,
+        2..replacement.eoi.start,
+        replacement.segments.iter(),
+    );
+    // Entropy optimization may collapse several scans into one. Keep late
+    // metadata after the scan rather than turning it into header metadata.
+    for marker in original.segments.iter().filter(|marker| marker.after_scan) {
+        output.extend_from_slice(&source[marker.range.clone()]);
     }
-    None
+    output.extend_from_slice(&transformed[replacement.eoi]);
+    // Never silently discard source bytes beyond the JPEG EOI marker.
+    output.extend_from_slice(&source[original.eoi.end..]);
+    Some(output)
 }
 
 pub fn optimized_jpeg_bytes(data: &[u8]) -> Option<Vec<u8>> {
@@ -161,13 +122,17 @@ pub fn optimized_jpeg_bytes(data: &[u8]) -> Option<Vec<u8>> {
     .ok()?;
     let optimized = restore_source_app_com_markers(data, &optimized)?;
 
-    // libjpeg-turbo-rs's coefficient reader accepts some entropy streams that
-    // Hayro's DCT compatibility path rejects. Require the before/after JPEGs
-    // to decode through the Hayro DCT pipeline and to produce the
-    // exact same pixels before considering the rewrite.
+    // The coefficient reader can accept streams rejected by the pixel decoder.
+    // Require both JPEGs to decode to exactly the same pixels before considering
+    // the rewrite.
     let before = compatible_decode(data)?;
     let after = compatible_decode(&optimized)?;
-    (before == after).then_some(optimized)
+    (before.width == after.width
+        && before.height == after.height
+        && before.pixel_format == after.pixel_format
+        && before.precision == after.precision
+        && before.data == after.data)
+        .then_some(optimized)
 }
 
 pub fn optimize_jpeg_entropy(
@@ -183,35 +148,50 @@ pub fn optimize_jpeg_entropy(
         let OwnedObject::Stream { dictionary, data } = object.as_ref() else {
             continue;
         };
-        if !is_safe_lone_dct(document, dictionary)? {
+        let Some(config) = jpeg_filter_config(document, dictionary)? else {
             continue;
-        }
-
+        };
         let raw = data.bytes(document.source())?;
-        if raw.len() < MIN_JPEG_BYTES {
+        let original_len = raw.len();
+        let Ok(Some(jpeg)) = config.dct_payload(document, raw) else {
+            continue;
+        };
+        if jpeg.bytes.len() < MIN_JPEG_BYTES {
             continue;
         }
         stats.streams_considered += 1;
 
-        let Some(optimized) = optimized_jpeg_bytes(raw.as_ref()) else {
+        let Some(optimized) = optimized_jpeg_bytes(jpeg.bytes.as_ref()) else {
             continue;
         };
-        let saving = raw.len().saturating_sub(optimized.len());
+        let saving = original_len.saturating_sub(optimized.len());
         if saving == 0
             || saving < min_savings_bytes
             || saving.saturating_mul(100)
-                < raw.len().saturating_mul(usize::from(min_savings_percent))
+                < original_len.saturating_mul(usize::from(min_savings_percent))
         {
             continue;
         }
 
-        let original_len = raw.len();
+        // A standalone JPEG decoder cannot certify the PDF-specific decode
+        // path (including ColorTransform and repaired image dimensions).
+        let Some(params) = image_decode_params(document, dictionary)? else {
+            continue;
+        };
+        if !matches!(
+            jpeg.image_decoding_matches(document, &optimized, &params),
+            Ok(true)
+        ) {
+            continue;
+        }
+
         let optimized_len = optimized.len();
+        let replacement = jpeg.replacement_filters();
         // Drop the borrowed image before replacing its encoded payload.
-        drop(raw);
         drop(object);
         let object = document.edit_handle(handle)?;
-        if let OwnedObject::Stream { data, .. } = object {
+        if let OwnedObject::Stream { dictionary, data } = object {
+            crate::stream_codec::install_replacement_filters(dictionary, replacement);
             *data = StreamData::Owned(optimized.into());
             stats.streams_optimized += 1;
             stats.original_encoded_bytes += original_len;
@@ -225,6 +205,16 @@ pub fn optimize_jpeg_entropy(
 mod tests {
     use super::*;
     use libjpeg_turbo_rs::{PixelFormat, Subsampling, compress, read_coefficients};
+
+    fn source_app_com_markers(data: &[u8]) -> Option<Vec<&[u8]>> {
+        Some(
+            crate::jpeg::jpeg_metadata(data)?
+                .segments
+                .into_iter()
+                .map(|marker| &data[marker.range])
+                .collect(),
+        )
+    }
 
     #[test]
     fn jpeg_rewrite_excludes_all_external_file_stream_entries() -> crate::Result<()> {
@@ -241,10 +231,10 @@ mod tests {
         let mut dictionary = OwnedDictionary::new();
         dictionary.insert(b"Filter".to_vec(), OwnedObject::Name(b"DCTDecode".to_vec()));
         dictionary.insert(b"Subtype".to_vec(), OwnedObject::Name(b"Image".to_vec()));
-        assert!(is_safe_lone_dct(&document, &dictionary)?);
+        assert!(jpeg_filter_config(&document, &dictionary)?.is_some());
         for key in [b"F".as_slice(), b"FFilter", b"FDecodeParms"] {
             dictionary.insert(key.to_vec(), OwnedObject::String(b"remote.jpeg".to_vec()));
-            assert!(!is_safe_lone_dct(&document, &dictionary)?);
+            assert!(jpeg_filter_config(&document, &dictionary)?.is_none());
             dictionary.remove(key);
         }
         Ok(())
@@ -287,7 +277,7 @@ mod tests {
         );
         assert_eq!(
             source_app_com_markers(&optimized),
-            Some(vec![adobe.to_vec()])
+            Some(vec![adobe.as_slice()])
         );
         Ok(())
     }

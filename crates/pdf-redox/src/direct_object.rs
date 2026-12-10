@@ -5,6 +5,7 @@ use crate::{
 use hayro_syntax::object::{
     Array as HayroArray, Dict as HayroDict, MaybeRef as HayroMaybeRef, Object as HayroObject,
 };
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DirectPathStep {
@@ -56,7 +57,15 @@ impl DirectObjectTarget {
         dictionary: DirectDictionaryView<'_, '_>,
         key: &[u8],
     ) -> Option<Self> {
-        let value = dictionary.raw_value(key)?;
+        Self::from_property_value(root, path, key, &dictionary.raw_value(key)?)
+    }
+
+    fn from_property_value(
+        root: CowObjectHandle,
+        path: &[DirectPathStep],
+        key: &[u8],
+        value: &CurrentValue<'_>,
+    ) -> Option<Self> {
         if let Some(target) = value.reference() {
             return Some(Self {
                 root: target,
@@ -74,6 +83,27 @@ impl DirectObjectTarget {
         Ok(document
             .current_value(self.root)?
             .and_then(|root| value_at_direct_path(root, &self.path)))
+    }
+
+    /// Follow an indirect reference chain, retaining the actual editable
+    /// location of the final value rather than the location of its alias.
+    pub fn resolve(mut self, document: &EditDocument) -> Result<Option<(Self, CurrentValue<'_>)>> {
+        let Some(mut value) = self.current(document)? else {
+            return Ok(None);
+        };
+        let mut seen = BTreeSet::new();
+        while let Some(handle) = value.reference() {
+            if !seen.insert(handle) {
+                return Ok(None);
+            }
+            let Some(next) = document.current_value(handle)? else {
+                return Ok(None);
+            };
+            self.root = handle;
+            self.path.clear();
+            value = next;
+        }
+        Ok(Some((self, value)))
     }
 
     pub fn dictionary<'a>(&self, document: &'a EditDocument) -> Result<Option<CurrentValue<'a>>> {
@@ -101,6 +131,147 @@ impl DirectObjectTarget {
         Ok(self
             .edit(document)?
             .and_then(OwnedObject::as_dictionary_mut))
+    }
+}
+
+/// Dictionary keys in PDF name maps are identifiers, not semantic properties.
+/// Record the locations independently of their direct/indirect representation
+/// before applying property-based edits to the graph.
+#[derive(Default)]
+pub struct NameMapTargets {
+    maps: BTreeSet<(DirectObjectTarget, DirectObjectTarget)>,
+    resources: BTreeSet<(DirectObjectTarget, DirectObjectTarget)>,
+    appearances: BTreeSet<(DirectObjectTarget, DirectObjectTarget)>,
+}
+
+impl NameMapTargets {
+    pub fn record(
+        &mut self,
+        root: CowObjectHandle,
+        path: &[DirectPathStep],
+        dictionary: DirectDictionaryView<'_, '_>,
+    ) {
+        let owner = || DirectObjectTarget {
+            root,
+            path: path.to_vec(),
+        };
+        for key in [
+            b"CharProcs".as_slice(),
+            b"Colorants",
+            b"RoleMap",
+            b"ClassMap",
+            b"Dests",
+            b"Extensions",
+        ] {
+            if let Some(target) =
+                DirectObjectTarget::from_dictionary_property(root, path, dictionary, key)
+            {
+                self.maps.insert((owner(), target));
+            }
+        }
+        for key in [b"Resources".as_slice(), b"DR"] {
+            if let Some(target) =
+                DirectObjectTarget::from_dictionary_property(root, path, dictionary, key)
+            {
+                self.resources.insert((owner(), target));
+            }
+        }
+        if let Some(target) =
+            DirectObjectTarget::from_dictionary_property(root, path, dictionary, b"AP")
+        {
+            self.appearances.insert((owner(), target));
+        }
+    }
+
+    pub fn finish(mut self, document: &EditDocument) -> Result<BTreeSet<DirectObjectTarget>> {
+        for (containers, keys) in [
+            (
+                self.resources,
+                [
+                    b"Font".as_slice(),
+                    b"XObject",
+                    b"ExtGState",
+                    b"ColorSpace",
+                    b"Pattern",
+                    b"Shading",
+                    b"Properties",
+                ]
+                .as_slice(),
+            ),
+            (self.appearances, [b"N".as_slice(), b"R", b"D"].as_slice()),
+        ] {
+            for (owner, target) in containers {
+                let Some((target, dictionary)) = target.resolve(document)? else {
+                    continue;
+                };
+                if !dictionary.is_dictionary() {
+                    continue;
+                }
+                for key in keys {
+                    if let Some(child) = dictionary.dictionary_entry(key)
+                        && let Some(map) = DirectObjectTarget::from_property_value(
+                            target.root,
+                            &target.path,
+                            key,
+                            &child,
+                        )
+                    {
+                        self.maps.insert((owner.clone(), map));
+                    }
+                }
+            }
+        }
+        // A name map may itself contain a name such as /Dests or /CharProcs.
+        // Such keys must not classify their values as another map. Resolve
+        // roles from the property-owner graph, not traversal order.
+        let mut incoming = BTreeMap::<DirectObjectTarget, usize>::new();
+        let mut outgoing = BTreeMap::<DirectObjectTarget, Vec<DirectObjectTarget>>::new();
+        for (owner, target) in self.maps {
+            // An appearance entry may reference a stream, whose dictionary
+            // still contains semantic properties.
+            let Some((target, value)) = target.resolve(document)? else {
+                continue;
+            };
+            if !value.is_dictionary() {
+                continue;
+            }
+            *incoming.entry(target.clone()).or_default() += 1;
+            incoming.entry(owner.clone()).or_default();
+            outgoing.entry(owner).or_default().push(target);
+        }
+
+        let mut queue: VecDeque<_> = incoming
+            .iter()
+            .filter(|&(_, count)| *count == 0)
+            .map(|(target, _)| (target.clone(), false))
+            .collect();
+        let mut roles = BTreeMap::new();
+        while let Some((owner, is_map)) = queue.pop_front() {
+            if roles.contains_key(&owner) {
+                continue;
+            }
+            roles.insert(owner.clone(), is_map);
+            for target in outgoing.remove(&owner).into_iter().flatten() {
+                if roles.contains_key(&target) {
+                    continue;
+                }
+                if !is_map {
+                    queue.push_back((target, true));
+                } else if let Some(count) = incoming.get_mut(&target) {
+                    *count -= 1;
+                    if *count == 0 {
+                        queue.push_back((target, false));
+                    }
+                }
+            }
+        }
+
+        // If a malformed graph gives a cycle no independently established
+        // semantic owner, preserve its names rather than guess their role.
+        Ok(incoming
+            .into_keys()
+            .filter(|target| roles.get(target).copied().unwrap_or(true))
+            .collect())
     }
 }
 
