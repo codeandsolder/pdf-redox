@@ -1988,11 +1988,10 @@ mod tests {
         );
         dictionary.insert(
             b"DecodeParms".to_vec(),
-            OwnedObject::array(vec![OwnedObject::Dictionary(
-                [(b"ColorTransform".to_vec(), OwnedObject::Integer(0))]
-                    .into_iter()
-                    .collect(),
-            )]),
+            OwnedObject::array(vec![OwnedObject::Dictionary(OwnedDictionary::from([(
+                b"ColorTransform".to_vec(),
+                OwnedObject::Integer(0),
+            )]))]),
         );
         let params = hayro_syntax::object::stream::ImageDecodeParams {
             width: 64,
