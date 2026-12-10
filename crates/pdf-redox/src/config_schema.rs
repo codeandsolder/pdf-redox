@@ -277,3 +277,58 @@ impl Config {
         crate::optimize::validate_config(self)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn serialized_leaves(
+        value: &serde_json::Value,
+        group: &str,
+        keys: &mut BTreeSet<(String, String)>,
+    ) {
+        let Some(map) = value.as_object() else { return };
+        for (key, value) in map {
+            let nested = match (group, key.as_str()) {
+                ("General", "preservation") => Some("Preservation"),
+                ("General", "raster_layout") => Some("Raster layout"),
+                ("General", "privacy") => Some("Privacy"),
+                ("General", "hidden_text") => Some("Hidden text"),
+                ("General", "image_policy") => Some("Image policy"),
+                _ => None,
+            };
+            if let Some(nested) = nested {
+                serialized_leaves(value, nested, keys);
+            } else {
+                keys.insert((group.to_owned(), key.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn all_serialized_fields_are_visited_once_in_each_preset()
+    -> std::result::Result<(), serde_json::Error> {
+        for mut config in [
+            Config::optimize_only(),
+            Config::optimize_only().for_processing(),
+            Config::perceptual(),
+            Config::print(),
+        ] {
+            let serialized = serde_json::to_value(&config)?;
+            let mut expected = BTreeSet::new();
+            serialized_leaves(&serialized, "General", &mut expected);
+            let mut visited = BTreeMap::new();
+            config.visit_fields(&mut |meta, _field| {
+                assert!(!meta.description.trim().is_empty(), "{meta:?}");
+                *visited
+                    .entry((meta.group.to_owned(), meta.key.to_owned()))
+                    .or_insert(0_u32) += 1;
+            });
+            assert!(visited.values().all(|count| *count == 1));
+            assert_eq!(visited.into_keys().collect::<BTreeSet<_>>(), expected);
+            assert_eq!(serde_json::to_value(&config)?, serialized);
+        }
+        Ok(())
+    }
+}
