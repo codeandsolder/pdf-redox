@@ -1,4 +1,7 @@
-use crate::tiles::{EDGE, GUTTER, TileKey};
+use crate::{
+    report_view::ReportView,
+    tiles::{EDGE, GUTTER, TileKey},
+};
 use hayro::hayro_interpret::PaintAddress;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use pdf_redox::{
@@ -91,7 +94,7 @@ pub enum Request {
 #[derive(Debug)]
 pub enum Reply {
     Opened(Side, DocumentInfo),
-    Optimized(DocumentInfo, Box<OptimizationReport>),
+    Optimized(DocumentInfo, Result<Box<ReportView>, String>),
     Rendered(RenderKey, Box<RenderResult>),
     Object(Side, ObjectId, Result<CosInspection, String>),
     Picked(u64, Side, usize, Result<Option<usize>, String>),
@@ -673,7 +676,12 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
                 Ok((document, report)) => {
                     let info = DocumentInfo::new(&document);
                     documents[1] = Some(document);
-                    Reply::Optimized(info, Box::new(report))
+                    Reply::Optimized(
+                        info,
+                        ReportView::new(&report)
+                            .map(Box::new)
+                            .map_err(|error| error.to_string()),
+                    )
                 }
                 Err(error) => Reply::Failed(error),
             },

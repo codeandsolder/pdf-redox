@@ -44,8 +44,12 @@ The inspector never overwrites an existing file.
 - Paint selection reveals the corresponding row and expands its ancestors.
   The COS tab lists indirect objects, lets you follow references, and shows
   dictionary and array entries without recursively traversing indirect cycles.
-- The Report tab contains the optimizer's structured report. Filter report lines
-  and hidden-text findings by text, categories or other displayed metadata.
+- The Report tab shows exact input/output sizes and signed size change, a
+  searchable schema-driven metric explorer, ranked stage timings, and full
+  JSON. Metrics retain unambiguous JSON Pointer paths, including nested
+  maps and arrays; zero, false, null and empty values can be revealed.
+  Timing bars are relative to the slowest measured stage, not a sum of
+  possibly overlapping stage times. Search also filters hidden-text findings.
 - Browse all interpreted decoded streams from the Source tab, with stream
   identity, byte length, and navigation between streams.
 - Searchable configuration controls come from typed core `Config` declarations.

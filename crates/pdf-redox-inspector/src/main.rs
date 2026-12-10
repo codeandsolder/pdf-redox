@@ -1,6 +1,7 @@
 mod camera;
 mod config_editor;
 mod content_view;
+mod report_view;
 mod state;
 mod tiles;
 mod ui;

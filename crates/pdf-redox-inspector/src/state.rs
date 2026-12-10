@@ -3,6 +3,7 @@ use crate::{
     camera::{Camera, Pane},
     config_editor::ConfigEditor,
     content_view::ContentView,
+    report_view::{ReportMode, ReportView},
     worker::{
         DocumentInfo, PickRequest, RenderKey, RenderedPage, Reply, Request, Side,
         difference::RenderedDifference,
@@ -86,7 +87,9 @@ pub struct State {
     pub jump: Option<usize>,
     pub jump_revision: u64,
     pub revision: u64,
-    pub report: Vec<String>,
+    pub report: Option<ReportView>,
+    pub report_mode: ReportMode,
+    pub report_include_inactive: bool,
     pub initial_after: Option<PathBuf>,
 }
 
@@ -143,7 +146,9 @@ impl State {
             jump: None,
             jump_revision: 0,
             revision: 0,
-            report: Vec::new(),
+            report: None,
+            report_mode: ReportMode::Metrics,
+            report_include_inactive: false,
             initial_after: None,
         }
     }
@@ -383,13 +388,23 @@ impl State {
                     .then_some(i)
                 }));
         }
-        if self.tab == Tab::Report {
-            self.report_rows
-                .extend(self.report.iter().enumerate().filter_map(|(i, line)| {
-                    (query.is_empty() || line.to_lowercase().contains(query)).then_some(i)
-                }));
+        if self.tab == Tab::Report
+            && let Some(report) = &self.report
+        {
+            self.report_rows =
+                report.filter(self.report_mode, &self.query, self.report_include_inactive);
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn set_report_mode(&mut self, mode: ReportMode) {
+        self.report_mode = mode;
+        self.refresh();
+    }
+
+    pub fn set_report_include_inactive(&mut self, include: bool) {
+        self.report_include_inactive = include;
+        self.refresh();
     }
 
     pub fn filter(&mut self, query: String) {
@@ -736,7 +751,7 @@ impl State {
         self.docs[side.index()] = Some(info);
         self.active = side;
         self.clamp_page();
-        self.report.clear();
+        self.report = None;
         self.status = format!("Opened {side:?}");
         self.invalidate();
         if side == Side::Before
@@ -753,14 +768,17 @@ impl State {
                 self.busy = false;
                 self.docs[1] = Some(info);
                 self.clamp_page();
-                self.status = format!(
-                    "Saved {} bytes ({:.2}%)",
-                    report.saved_bytes, report.saved_percent
-                );
-                self.report = serde_json::to_string_pretty(&report).map_or_else(
-                    |e| vec![e.to_string()],
-                    |s| s.lines().map(str::to_owned).collect(),
-                );
+                self.report = match report {
+                    Ok(report) => {
+                        self.status = report.size_change();
+                        Some(*report)
+                    }
+                    Err(error) => {
+                        self.status =
+                            format!("Optimization completed; could not display report: {error}");
+                        None
+                    }
+                };
                 self.invalidate();
             }
             Reply::Rendered(key, result) => {
@@ -914,19 +932,36 @@ mod tests {
         let (requests, _rx) = tokio::sync::mpsc::unbounded_channel();
         let (_, replies) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::new(runtime.handle().clone(), requests, replies);
-        state.report = vec![
-            "input_bytes".to_owned(),
-            "JPEG savings".to_owned(),
-            "jpeg count".to_owned(),
-        ];
+        state.report = Some(ReportView::new(&pdf_redox::OptimizationReport {
+            jpeg_entropy_streams_considered: 12,
+            jpeg_entropy_streams_optimized: 5,
+            ..pdf_redox::OptimizationReport::default()
+        })?);
         state.set_tab(Tab::Report);
         state.filter(" JPEG ".to_owned());
-        assert_eq!(state.report_rows, vec![1, 2]);
+        let report = state.report.as_ref().ok_or("report missing")?;
+        let visible = state
+            .report_rows
+            .iter()
+            .map(|&index| report.metrics[index].path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible,
+            [
+                "/jpeg_entropy_streams_considered",
+                "/jpeg_entropy_streams_optimized"
+            ]
+        );
         state.filter("unmatched".to_owned());
         assert!(state.report_rows.is_empty());
         state.set_tab(Tab::Paint);
         state.set_tab(Tab::Report);
-        assert_eq!(state.report_rows, vec![0, 1, 2]);
+        assert!(state.report_rows.len() >= 2);
+        state.filter("jpeg_entropy_streams".to_owned());
+        state.set_report_mode(ReportMode::Json);
+        assert_eq!(state.report_rows.len(), 2);
+        state.set_report_mode(ReportMode::Metrics);
+        assert_eq!(state.report_rows.len(), 2);
         Ok(())
     }
 

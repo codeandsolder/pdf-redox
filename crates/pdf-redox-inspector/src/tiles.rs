@@ -112,7 +112,12 @@ pub fn registered_visible(
     extents.map(|extent| {
         keys.iter()
             .copied()
-            .filter(|key| extent.is_some_and(|extent| key.rect().overlaps(extent)))
+            .filter(|key| {
+                extent.is_some_and(|extent| {
+                    let intersection = key.rect().intersect(extent);
+                    intersection.width() > 0.0 && intersection.height() > 0.0
+                })
+            })
             .collect()
     })
 }

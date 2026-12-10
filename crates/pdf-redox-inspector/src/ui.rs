@@ -1,6 +1,7 @@
 use crate::{
     camera::Camera,
     config_editor::{Field, FieldKey, FieldValue, Preset},
+    report_view::ReportMode,
     state::{ComparisonMode, State, Tab, object_name},
     worker::{RenderedPage, Side},
 };
@@ -14,8 +15,8 @@ use yarugc_app::{
     peniko::{Fill, ImageBrush},
     style::Style as _,
     view::{
-        FlexExt, canvas, checkbox, flex_col, flex_row, label, portal, prose, slider, split, task,
-        text_button, text_input, virtual_scroll,
+        FlexExt, canvas, checkbox, flex_col, flex_row, label, portal, progress_bar, prose, slider,
+        split, task, text_button, text_input, virtual_scroll,
     },
     yarugc_widgets::{
         imaging::{ClipRef, Painter, record::Scene},
@@ -761,6 +762,77 @@ fn content_panel(s: &State) -> View {
     .boxed()
 }
 
+fn report_row(s: &mut State, row: usize) -> View {
+    let (Some(report), Some(&index)) = (&s.report, s.report_rows.get(row)) else {
+        return label("").boxed();
+    };
+    match s.report_mode {
+        ReportMode::Metrics => {
+            let Some(metric) = report.metrics.get(index) else {
+                return label("").boxed();
+            };
+            flex_col((
+                prose(metric.path.clone()),
+                prose(metric.value.clone()).text_color(Color::from_rgb8(130, 180, 240)),
+            ))
+            .gap(2.px())
+            .boxed()
+        }
+        ReportMode::Timings => {
+            let Some(timing) = report.timings.get(index) else {
+                return label("").boxed();
+            };
+            flex_col((
+                flex_row((
+                    prose(humanize(&timing.stage)).flex(1.0),
+                    label(format!("{:.3} ms", timing.millis)),
+                )),
+                progress_bar(Some(timing.relative)),
+            ))
+            .gap(2.px())
+            .boxed()
+        }
+        ReportMode::Json => prose(report.json.get(index).cloned().unwrap_or_default()).boxed(),
+    }
+}
+
+fn report_panel(s: &State) -> View {
+    let Some(report) = &s.report else {
+        return prose("Run Optimize to generate a report for this comparison.").boxed();
+    };
+    let options: View = match s.report_mode {
+        ReportMode::Metrics => checkbox("Include zero / empty values", s.report_include_inactive,
+            State::set_report_include_inactive).boxed(),
+        ReportMode::Timings => prose("Ranked by measured wall time; bars are relative to the slowest stage, not total elapsed time.").boxed(),
+        ReportMode::Json => label("Complete structured report").boxed(),
+    };
+    flex_col((
+        prose(format!(
+            "Input: {} B · Output: {} B",
+            report.input_bytes, report.output_bytes
+        )),
+        label(report.size_change()),
+        flex_row((
+            text_button("Metrics", |s: &mut State| {
+                s.set_report_mode(ReportMode::Metrics)
+            })
+            .disabled(s.report_mode == ReportMode::Metrics),
+            text_button("Timings", |s: &mut State| {
+                s.set_report_mode(ReportMode::Timings)
+            })
+            .disabled(s.report_mode == ReportMode::Timings),
+            text_button("JSON", |s: &mut State| s.set_report_mode(ReportMode::Json))
+                .disabled(s.report_mode == ReportMode::Json),
+        )),
+        options,
+        virtual_scroll(s.report_rows.len(), report_row)
+            .extent_revision(s.revision)
+            .flex(1.0),
+    ))
+    .gap(4.px())
+    .boxed()
+}
+
 fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
     let list: View = match s.tab {
         Tab::Paint => virtual_scroll(s.rows.len(), paint_row)
@@ -777,17 +849,7 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
         Tab::Hidden => virtual_scroll(s.hidden_rows.len(), hidden_row)
             .extent_revision(s.revision)
             .boxed(),
-        Tab::Report => virtual_scroll(s.report_rows.len(), |s: &mut State, i| {
-            prose(
-                s.report_rows
-                    .get(i)
-                    .and_then(|&row| s.report.get(row))
-                    .cloned()
-                    .unwrap_or_default(),
-            )
-        })
-        .extent_revision(s.revision)
-        .boxed(),
+        Tab::Report => report_panel(s),
     };
     let catalog = s.docs[s.active.index()].as_ref().map(|d| d.catalog);
     let dictionary_id = s.pages[s.active.index()]
