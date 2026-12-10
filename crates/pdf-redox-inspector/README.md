@@ -20,8 +20,21 @@ The inspector never overwrites an existing file.
   Pane headings show loaded filenames and identify missing comparison pages.
 - Hide **Config** and/or **Inspector** to give the page canvas more room, without
   discarding optimizer settings or the active inspection.
-- Both views share PDF-point coordinates, pan and zoom. Toggle **Side by side**
-  to switch between split and registered single-page comparison.
+- **Split**, **Single**, and **Difference** share PDF-point coordinates, pan and
+  zoom. Single mode switches between registered before and after rasters.
+- Difference mode compares the actual white-composited RGB raster samples at
+  the same tile level and page coordinates. Unchanged pixels retain faint
+  grayscale context; red highlights every changed RGB sample, including
+  single-code-value changes. Blue and orange mark page area present only
+  before or after, respectively. A purple outline marks the selected paint
+  on the active inspection side; forensic overlays do not affect statistics.
+- Difference statistics cover the currently loaded tile cores, clipped to
+  the corresponding page extents, not a whole-document equivalence proof.
+  Tile gutters are excluded from the counts. Both sides use identical
+  raster-group dimensions in comparison mode, even for differently sized
+  pages; the cache checks the group layout before reusing a tile. Choose
+  **Before** or **After** to control which paint tree is inspected by clicks.
+  If either page is missing, the comparison explicitly reports it.
 - Drag to pan and scroll to zoom around the cursor. By default, clicks select
   paints whose omission changes the composited pixel. Repeated clicks cycle
   through contributing paints. Disable **Visible contribution** for structural

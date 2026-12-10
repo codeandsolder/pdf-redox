@@ -116,13 +116,13 @@ fn sample(
         let (reference, ms) = timed(|| standalone(document, index, &keys));
         baseline.push(ms);
         document.tiles.clear();
-        let (actual, ms) = timed(|| render(document, index, &keys));
+        let (actual, ms) = timed(|| render(document, index, &keys, None));
         let actual = actual?.ok_or("No page")?;
         grouped.push(ms);
         for (reference, (_, actual)) in reference.iter().zip(&actual.tiles) {
             differences.compare(reference, actual);
         }
-        let (warm, ms) = timed(|| render(document, index, &keys));
+        let (warm, ms) = timed(|| render(document, index, &keys, None));
         std::hint::black_box(warm?);
         cached.push(ms);
     }
@@ -135,7 +135,7 @@ fn sample(
         .collect();
     let (reference, baseline_pan_ms) = timed(|| standalone(document, index, &pan_new));
     std::hint::black_box(reference);
-    let (panned, pan_ms) = timed(|| render(document, index, &pan_keys));
+    let (panned, pan_ms) = timed(|| render(document, index, &pan_keys, None));
     std::hint::black_box(panned?);
     Ok(
         json!({"density":scale,"tiles":keys.len(),"standalone_ms":baseline,"group_ms":grouped,"cached_ms":cached,

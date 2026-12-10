@@ -1,7 +1,7 @@
 use crate::{
     camera::Camera,
     config_editor::{Field, FieldKey, FieldValue, Preset},
-    state::{State, Tab, object_name},
+    state::{ComparisonMode, State, Tab, object_name},
     worker::{RenderedPage, Side},
 };
 use pdf_redox::config_schema::HIDDEN_CATEGORIES;
@@ -11,7 +11,7 @@ use yarugc_app::{
     AnyWidgetView, Color, WidgetView,
     core::fork,
     kurbo::{Affine, Axis, Rect, Size, Stroke},
-    peniko::Fill,
+    peniko::{Fill, ImageBrush},
     style::Style as _,
     view::{
         FlexExt, canvas, checkbox, flex_col, flex_row, label, portal, prose, slider, split, task,
@@ -143,6 +143,50 @@ fn draw_overlays(
     }
 }
 
+fn draw_tiles(
+    painter: &mut Painter<'_, Scene>,
+    transform: Affine,
+    tiles: &[(crate::tiles::TileKey, ImageBrush)],
+) {
+    for (key, image) in tiles {
+        let clip = transform.transform_rect_bbox(key.rect());
+        painter.with_fill_clip(clip, |painter| {
+            painter.draw_image(image, transform * key.page_to_tile().inverse());
+        });
+    }
+}
+
+fn draw_difference(state: &State, painter: &mut Painter<'_, Scene>) {
+    let Some(viewport) = state.pane(state.active) else {
+        return;
+    };
+    let Some(difference) = &state.difference else {
+        return;
+    };
+    painter.with_fill_clip(viewport.rect, |painter| {
+        let rect = viewport.transform.transform_rect_bbox(difference.extent);
+        painter.with_fill_clip(rect, |painter| {
+            draw_tiles(painter, viewport.transform, &difference.tiles);
+        });
+        // The heatmap itself never includes forensic overlays. A distinct
+        // outline indicates the selected paint without changing its colors.
+        if matches!(state.tab, Tab::Paint | Tab::Content)
+            && let Some(bounds) = state.pages[state.active.index()]
+                .as_ref()
+                .and_then(|page| page.inspection.nodes.get(state.selection?))
+                .and_then(|node| node.bounds)
+        {
+            painter
+                .stroke(
+                    viewport.transform.transform_rect_bbox(bounds),
+                    &Stroke::new(1.5),
+                    Color::from_rgb8(130, 55, 215),
+                )
+                .draw();
+        }
+    });
+}
+
 fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
     if state.canvas_size != size || state.device_scale.to_bits() != device_scale.to_bits() {
         state.canvas_size = size;
@@ -156,8 +200,12 @@ fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
             Color::from_rgb8(31, 35, 43),
         )
         .draw();
+    if state.mode == ComparisonMode::Difference {
+        draw_difference(state, &mut painter);
+        return;
+    }
     for side in [Side::Before, Side::After] {
-        if !state.split && side != state.active {
+        if state.mode == ComparisonMode::Single && side != state.active {
             continue;
         }
         let Some(viewport) = state.pane(side) else {
@@ -173,15 +221,7 @@ fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
             painter.with_fill_clip(rect, |painter| {
                 painter.fill(rect, Color::WHITE).draw();
                 if !state.geometry_only {
-                    for (key, image) in &page.tiles {
-                        let clip = viewport.transform.transform_rect_bbox(key.rect());
-                        painter.with_fill_clip(clip, |painter| {
-                            painter.draw_image(
-                                image,
-                                viewport.transform * key.page_to_tile().inverse(),
-                            );
-                        });
-                    }
+                    draw_tiles(painter, viewport.transform, &page.tiles);
                 }
                 draw_overlays(
                     state,
@@ -194,7 +234,7 @@ fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
             });
         });
     }
-    if state.split {
+    if state.mode == ComparisonMode::Split {
         painter
             .fill(
                 Rect::new(
@@ -210,6 +250,7 @@ fn draw(state: &mut State, scene: &mut Scene, size: Size, device_scale: f64) {
 }
 
 fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
+    let difference = s.mode == ComparisonMode::Difference;
     flex_col((
         flex_row((
             text_input(s.open_path.clone(), |s: &mut State, v| s.open_path = v).flex(1.0),
@@ -249,30 +290,41 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
                 s.camera = Camera::default();
                 s.schedule();
             }),
-            checkbox("Side by side", s.split, |s: &mut State, v| {
-                s.split = v;
-                s.schedule();
-            }),
+            text_button("Split", |s: &mut State| s.set_mode(ComparisonMode::Split))
+                .disabled(s.mode == ComparisonMode::Split),
+            text_button("Single", |s: &mut State| s.set_mode(ComparisonMode::Single))
+                .disabled(s.mode == ComparisonMode::Single),
+            text_button("Difference", |s: &mut State| {
+                s.set_mode(ComparisonMode::Difference)
+            })
+            .disabled(s.mode == ComparisonMode::Difference),
             text_button("Before", |s: &mut State| s.set_side(Side::Before))
                 .disabled(s.active == Side::Before),
             text_button("After", |s: &mut State| s.set_side(Side::After))
                 .disabled(s.active == Side::After),
         )),
         flex_row((
-            checkbox("Object colors", s.colors, |s: &mut State, v| s.colors = v),
+            checkbox("Object colors", s.colors, |s: &mut State, v| s.colors = v)
+                .disabled(difference),
             checkbox("Geometry only", s.geometry_only, |s: &mut State, v| {
                 s.geometry_only = v;
-            }),
-            checkbox("Bounds", s.bounds, |s: &mut State, v| s.bounds = v),
+            })
+            .disabled(difference),
+            checkbox("Bounds", s.bounds, |s: &mut State, v| s.bounds = v).disabled(difference),
             checkbox("Invisible text", s.invisible, |s: &mut State, v| {
                 s.invisible = v;
-            }),
+            })
+            .disabled(difference),
             checkbox(
                 "Visible contribution",
                 s.visible_pick,
                 |s: &mut State, v| s.visible_pick = v,
             ),
-            label("Drag to pan · Wheel to zoom · Click to inspect / cycle"),
+            label(if difference {
+                "Drag / zoom · Click inspects the active side"
+            } else {
+                "Drag to pan · Wheel to zoom · Click to inspect / cycle"
+            }),
         )),
     ))
     .gap(4.px())
@@ -806,6 +858,31 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
     .padding(6.px())
 }
 
+fn difference_footer(s: &State) -> impl WidgetView<State> + use<> {
+    let summary = if !s.has_page(Side::Before) || !s.has_page(Side::After) {
+        "Difference requires both pages at the current page number".to_owned()
+    } else if s.render_pending() || s.busy {
+        "Updating registered comparison…".to_owned()
+    } else if let Some(difference) = &s.difference {
+        let stats = &difference.stats;
+        format!(
+            "Loaded tiles: {} / {} RGB pixels changed · max Δ {} / 255 · {} before-only · {} after-only",
+            stats.changed, stats.compared, stats.max_delta, stats.before_only, stats.after_only
+        )
+    } else {
+        "Comparison raster unavailable".to_owned()
+    };
+    flex_col((
+        flex_row((
+            prose("Equal").text_color(Color::from_rgb8(210, 210, 210)),
+            prose("Changed").text_color(Color::from_rgb8(255, 75, 75)),
+            prose("Before only").text_color(Color::from_rgb8(45, 115, 255)),
+            prose("After only").text_color(Color::from_rgb8(255, 145, 30)),
+        )),
+        prose(summary),
+    ))
+}
+
 fn canvas_panel(s: &State) -> impl WidgetView<State> + use<> {
     let pane_title = |side: Side| {
         s.docs[side.index()].as_ref().map_or_else(
@@ -827,10 +904,16 @@ fn canvas_panel(s: &State) -> impl WidgetView<State> + use<> {
             },
         )
     };
-    let heading: View = if s.split {
+    let heading: View = if s.mode == ComparisonMode::Split {
         flex_row((
             label(pane_title(Side::Before)).flex(1.0),
             label(pane_title(Side::After)).flex(1.0),
+        ))
+        .boxed()
+    } else if s.mode == ComparisonMode::Difference {
+        flex_row((
+            label("DIFFERENCE").flex(1.0),
+            label(format!("Inspecting {:?}", s.active)),
         ))
         .boxed()
     } else {
@@ -847,12 +930,17 @@ fn canvas_panel(s: &State) -> impl WidgetView<State> + use<> {
     .into_iter()
     .map(|kind| prose(format!("{kind:?}")).text_color(tint(kind)).boxed())
     .collect::<Vec<_>>();
+    let footer: View = if s.mode == ComparisonMode::Difference {
+        difference_footer(s).boxed()
+    } else {
+        flex_row(legend).boxed()
+    };
     flex_col((
         heading,
         canvas(|s: &mut State, ctx, scene, size| draw(s, scene, size, ctx.scale_factor()))
             .on_input(State::input)
             .flex(1.0),
-        flex_row(legend),
+        footer,
     ))
     .padding(4.px())
 }

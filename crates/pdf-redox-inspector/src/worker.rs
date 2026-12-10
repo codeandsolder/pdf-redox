@@ -7,7 +7,7 @@ use pdf_redox::{
 };
 use std::{collections::HashMap, fs, io::Write as _, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use yarugc_app::kurbo::Point;
+use yarugc_app::kurbo::{Point, Rect};
 use yarugc_app::peniko::{ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,10 +47,7 @@ impl DocumentInfo {
                 .syntax()
                 .pages()
                 .iter()
-                .map(|p| {
-                    let (w, h) = p.render_dimensions();
-                    yarugc_app::kurbo::Size::new(f64::from(w), f64::from(h))
-                })
+                .map(|p| page_extent(p).size())
                 .collect(),
             catalog: source.catalog_id(),
             objects,
@@ -67,6 +64,7 @@ pub struct RenderedPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderKey {
     pub page: usize,
+    pub difference: bool,
     pub tiles: [Vec<TileKey>; 2],
 }
 
@@ -94,12 +92,19 @@ pub enum Request {
 pub enum Reply {
     Opened(Side, DocumentInfo),
     Optimized(DocumentInfo, Box<OptimizationReport>),
-    Rendered(RenderKey, Box<[Option<RenderedPage>; 2]>, Vec<String>),
+    Rendered(RenderKey, Box<RenderResult>),
     Object(Side, ObjectId, Result<CosInspection, String>),
     Picked(u64, Side, usize, Result<Option<usize>, String>),
     Hidden(Result<Vec<HiddenTextFinding>, String>),
     Saved(PathBuf),
     Failed(String),
+}
+
+#[derive(Debug)]
+pub struct RenderResult {
+    pub pages: [Option<RenderedPage>; 2],
+    pub difference: Option<difference::RenderedDifference>,
+    pub errors: Vec<String>,
 }
 
 struct Document {
@@ -184,10 +189,16 @@ struct CachedTile {
     region: RasterRegion,
 }
 
+fn page_extent(page: &hayro::hayro_syntax::page::Page<'_>) -> Rect {
+    let (width, height) = page.render_dimensions();
+    Rect::new(0.0, 0.0, f64::from(width), f64::from(height))
+}
+
 fn render(
     document: &mut Document,
     page_index: usize,
     keys: &[TileKey],
+    sampling_extent: Option<Rect>,
 ) -> Result<Option<RenderedPage>, String> {
     let Some(page) = document.source.syntax().pages().get(page_index) else {
         return Ok(None);
@@ -211,7 +222,7 @@ fn render(
         .clone();
     fill_tiles(
         page,
-        inspection.extent,
+        sampling_extent.unwrap_or(inspection.extent),
         keys,
         &mut document.tiles,
         document.clock,
@@ -260,8 +271,13 @@ fn fill_tiles<'a>(
     let mut missing = keys
         .iter()
         .copied()
-        .filter(|key| !tiles.contains_key(key))
-        .map(|key| RasterRegion::containing(key, extent))
+        .filter_map(|key| {
+            let region = RasterRegion::containing(key, extent);
+            (!tiles
+                .get(&key)
+                .is_some_and(|cached| cached.region == region))
+            .then_some(region)
+        })
         .collect::<Vec<_>>();
     missing.sort_unstable_by_key(|region| (region.first.level, region.first.y, region.first.x));
     missing.dedup();
@@ -278,7 +294,10 @@ fn fill_tiles<'a>(
                 None,
             );
             for (key, x, y) in region.tiles() {
-                if tiles.contains_key(&key) {
+                if tiles
+                    .get(&key)
+                    .is_some_and(|cached| cached.region == region)
+                {
                     continue;
                 }
                 let dimension = EDGE + 2 * GUTTER;
@@ -570,6 +589,69 @@ fn save(documents: &[Option<Document>; 2], path: &PathBuf) -> Result<(), String>
         .map_err(|e| e.to_string())
 }
 
+fn common_sampling_extent(documents: &[Option<Document>; 2], page: usize) -> Option<Rect> {
+    let extents = documents.each_ref().map(|document| {
+        document
+            .as_ref()?
+            .source
+            .syntax()
+            .pages()
+            .get(page)
+            .map(page_extent)
+    });
+    let [Some(before), Some(after)] = extents else {
+        return None;
+    };
+    (before.is_finite()
+        && after.is_finite()
+        && before.width() > 0.0
+        && before.height() > 0.0
+        && after.width() > 0.0
+        && after.height() > 0.0)
+        .then(|| before.union(after))
+}
+
+fn render_documents(documents: &mut [Option<Document>; 2], key: &RenderKey) -> RenderResult {
+    // Use identical group dimensions for both pages, including partial edge
+    // groups on unequal page sizes. The cached region must match that layout.
+    let extent = if key.difference {
+        common_sampling_extent(documents, key.page)
+    } else {
+        None
+    };
+    let mut pages = [None, None];
+    let mut errors = Vec::new();
+    for (i, document) in documents.iter_mut().enumerate() {
+        if let Some(document) = document {
+            match render(document, key.page, &key.tiles[i], extent) {
+                Ok(page) => pages[i] = page,
+                Err(error) => errors.push(format!(
+                    "{}: {error}",
+                    if i == 0 { "Before" } else { "After" }
+                )),
+            }
+        }
+    }
+    let difference = if key.difference
+        && let [Some(before), Some(after)] = &pages
+    {
+        match difference::build(before, after) {
+            Ok(difference) => Some(difference),
+            Err(error) => {
+                errors.push(error);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    RenderResult {
+        pages,
+        difference,
+        errors,
+    }
+}
+
 pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<Reply>) {
     // All parsed PDFs and interpreter state stay on one worker thread. UI
     // messages contain only owned, thread-safe inspection/rendering results.
@@ -596,20 +678,8 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
                 Err(error) => Reply::Failed(error),
             },
             Request::Render(key) => {
-                let mut pages = [None, None];
-                let mut errors = Vec::new();
-                for (i, document) in documents.iter_mut().enumerate() {
-                    if let Some(document) = document {
-                        match render(document, key.page, &key.tiles[i]) {
-                            Ok(page) => pages[i] = page,
-                            Err(error) => errors.push(format!(
-                                "{}: {error}",
-                                if i == 0 { "Before" } else { "After" }
-                            )),
-                        }
-                    }
-                }
-                Reply::Rendered(key, Box::new(pages), errors)
+                let result = render_documents(&mut documents, &key);
+                Reply::Rendered(key, Box::new(result))
             }
             Request::Object(side, id) => {
                 let result = documents[side.index()]
@@ -652,21 +722,14 @@ mod tests {
     use pdf_redox::inspection::PaintKind;
     use std::io::Write;
 
-    fn fixture() -> std::io::Result<Vec<u8>> {
-        fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
-            let mut out = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
-            out.extend_from_slice(data);
-            out.extend_from_slice(b"\nendstream");
-            out
-        }
-        let objects = [
-            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im 5 0 R >> >> >>".to_vec(),
-            stream("", b"0 0 1 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /Im Do Q 0 1 0 rg 0 0 40 40 re f"),
-            stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R", &[255,0,0,255,0,0]),
-            stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[0,255]),
-        ];
+    fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\nendstream");
+        out
+    }
+
+    fn pdf(objects: &[Vec<u8>]) -> std::io::Result<Vec<u8>> {
         let mut pdf = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::new();
         for (i, body) in objects.iter().enumerate() {
@@ -686,6 +749,85 @@ mod tests {
             offsets.len() + 1
         )?;
         Ok(pdf)
+    }
+
+    fn fixture() -> std::io::Result<Vec<u8>> {
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im 5 0 R >> >> >>".to_vec(),
+            stream("", b"0 0 1 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /Im Do Q 0 1 0 rg 0 0 40 40 re f"),
+            stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R", &[255,0,0,255,0,0]),
+            stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[0,255]),
+        ];
+        pdf(&objects)
+    }
+
+    fn comparison_document(
+        width: u16,
+        height: u16,
+        content: &[u8],
+    ) -> Result<Document, Box<dyn std::error::Error>> {
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Contents 4 0 R >>"
+            )
+            .into_bytes(),
+            stream("", content),
+        ];
+        Ok(Document {
+            source: SourcePdf::from_bytes(pdf(&objects)?)?,
+            path: None,
+            inspection: None,
+            tiles: HashMap::new(),
+            clock: 0,
+        })
+    }
+
+    #[test]
+    fn comparison_distinguishes_a_localized_paint_change_from_an_expanded_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let original = b"0 0 0 rg 10 10 20 20 re f";
+        let modified = b"0 0 0 rg 10 10 20 20 re f 1 0 0 rg 40 10 10 10 re f";
+        let mut before = comparison_document(300, 100, original)?;
+        let after = comparison_document(700, 100, modified)?;
+        let viewport = Rect::new(0.0, 0.0, 700.0, 100.0);
+        let before_extent = Rect::new(0.0, 0.0, 300.0, 100.0);
+        let before_keys = crate::tiles::visible(0, 1.0, viewport, before_extent);
+        let after_keys = crate::tiles::visible(0, 1.0, viewport, viewport);
+        // Warm the cache at the original page's narrower edge group.
+        render(&mut before, 0, &before_keys, None)?;
+        let mut documents = [Some(before), Some(after)];
+        let key = RenderKey {
+            page: 0,
+            difference: true,
+            tiles: [before_keys, after_keys],
+        };
+        let result = render_documents(&mut documents, &key);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let result = result.difference.ok_or("missing comparison")?;
+        assert_eq!(result.stats.compared, 30_000);
+        assert_eq!(result.stats.changed, 100);
+        assert_eq!(result.stats.max_delta, 255);
+        assert_eq!(result.stats.before_only, 0);
+        assert_eq!(result.stats.after_only, 40_000);
+        // Reopening the exact same PDF must yield no changed or exclusive pixels.
+        documents[1] = Some(comparison_document(300, 100, original)?);
+        let key = RenderKey {
+            page: 0,
+            difference: true,
+            tiles: [key.tiles[0].clone(), key.tiles[0].clone()],
+        };
+        let result = render_documents(&mut documents, &key);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let result = result.difference.ok_or("missing identical comparison")?;
+        assert_eq!(result.stats.compared, 30_000);
+        assert_eq!(result.stats.changed, 0);
+        assert_eq!(result.stats.max_delta, 0);
+        assert_eq!(result.stats.before_only + result.stats.after_only, 0);
+        Ok(())
     }
 
     #[test]
@@ -715,7 +857,7 @@ mod tests {
                 point,
                 previous: None,
             };
-            render(&mut document, 0, &[tile])?;
+            render(&mut document, 0, &[tile], None)?;
             let cached = document.tiles.get(&tile).ok_or("missing tile")?;
             let offset = sample_offset(tile.page_to_tile() * point, EDGE + 2 * GUTTER)
                 .ok_or("invalid sample")?;
@@ -749,7 +891,7 @@ mod tests {
             clock: 0,
         };
         let tile = TileKey::at(0, 1.0, Point::new(25.0, 25.0));
-        let rendered = render(&mut document, 0, &[tile])?.ok_or("missing rendered page")?;
+        let rendered = render(&mut document, 0, &[tile], None)?.ok_or("missing rendered page")?;
         let nodes = &rendered.inspection.nodes;
         let pick_at = |point| {
             pick(
@@ -774,6 +916,9 @@ mod tests {
         Ok(())
     }
 }
+
+#[path = "difference.rs"]
+pub mod difference;
 
 #[path = "benchmark.rs"]
 mod benchmark;

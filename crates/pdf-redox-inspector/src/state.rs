@@ -3,7 +3,10 @@ use crate::{
     camera::{Camera, Pane},
     config_editor::ConfigEditor,
     content_view::ContentView,
-    worker::{DocumentInfo, PickRequest, RenderKey, RenderedPage, Reply, Request, Side},
+    worker::{
+        DocumentInfo, PickRequest, RenderKey, RenderedPage, Reply, Request, Side,
+        difference::RenderedDifference,
+    },
 };
 use pdf_redox::{HiddenTextFinding, ObjectId, cos_inspection::CosInspection};
 use std::{collections::BTreeSet, path::PathBuf};
@@ -25,6 +28,13 @@ pub enum Tab {
     Content,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComparisonMode {
+    Split,
+    Single,
+    Difference,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Independent user-controlled display switches are orthogonal."
@@ -37,7 +47,8 @@ pub struct State {
     pub pages: [Option<RenderedPage>; 2],
     pub page: usize,
     pub active: Side,
-    pub split: bool,
+    pub mode: ComparisonMode,
+    pub difference: Option<RenderedDifference>,
     pub camera: Camera,
     pub canvas_size: Size,
     pub device_scale: f64,
@@ -93,7 +104,8 @@ impl State {
             pages: [None, None],
             page: 0,
             active: Side::Before,
-            split: true,
+            mode: ComparisonMode::Split,
+            difference: None,
             camera: Camera::default(),
             canvas_size: Size::ZERO,
             device_scale: 1.0,
@@ -192,8 +204,31 @@ impl State {
     }
 
     pub fn pane(&self, side: Side) -> Option<Pane> {
-        self.camera
-            .pane(self.canvas_size, self.split, side, self.extent())
+        self.camera.pane(
+            self.canvas_size,
+            self.mode == ComparisonMode::Split,
+            side,
+            self.extent(),
+        )
+    }
+
+    pub fn set_mode(&mut self, mode: ComparisonMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.difference = None;
+            self.rendered = None;
+            self.schedule();
+        }
+    }
+
+    pub const fn render_pending(&self) -> bool {
+        self.rendering.is_some()
+    }
+
+    pub fn has_page(&self, side: Side) -> bool {
+        self.docs[side.index()]
+            .as_ref()
+            .is_some_and(|doc| self.page < doc.pages.len())
     }
 
     pub fn schedule(&mut self) {
@@ -202,9 +237,10 @@ impl State {
         }
         let key = RenderKey {
             page: self.page,
+            difference: self.mode == ComparisonMode::Difference,
             tiles: std::array::from_fn(|i| {
                 let side = if i == 0 { Side::Before } else { Side::After };
-                if !self.split && side != self.active {
+                if self.mode == ComparisonMode::Single && side != self.active {
                     return Vec::new();
                 }
                 let Some(extent) = self.docs[i].as_ref().and_then(|d| d.pages.get(self.page))
@@ -243,6 +279,7 @@ impl State {
             self.page_input = (page + 1).to_string();
             self.pending_hidden = None;
             self.pages = [None, None];
+            self.difference = None;
             self.clear_selection();
             self.refresh();
             self.schedule();
@@ -552,7 +589,7 @@ impl State {
     pub fn input(&mut self, event: CanvasInput) {
         match event {
             CanvasInput::Click(point) => {
-                let side = if self.split {
+                let side = if self.mode == ComparisonMode::Split {
                     if point.x < self.canvas_size.width / 2.0 {
                         Side::Before
                     } else {
@@ -569,7 +606,9 @@ impl State {
                     return;
                 };
                 let point = viewport.transform.inverse() * point;
-                if self.visible_pick && !self.geometry_only && !self.invisible {
+                let difference = self.mode == ComparisonMode::Difference;
+                let invisible = !difference && self.invisible;
+                if self.visible_pick && !invisible && (difference || !self.geometry_only) {
                     self.pick_ticket = self.pick_ticket.wrapping_add(1);
                     let tile = page
                         .tiles
@@ -594,7 +633,7 @@ impl State {
                     }));
                     return;
                 }
-                let hits = page.inspection.hit_test(point, self.invisible);
+                let hits = page.inspection.hit_test(point, invisible);
                 let next = self
                     .selection
                     .and_then(|id| hits.iter().position(|hit| *hit == id))
@@ -612,9 +651,11 @@ impl State {
                 }
             }
             CanvasInput::Scroll { position, delta } => {
-                let side = if self.split && position.x >= self.canvas_size.width / 2.0 {
+                let side = if self.mode == ComparisonMode::Split
+                    && position.x >= self.canvas_size.width / 2.0
+                {
                     Side::After
-                } else if self.split {
+                } else if self.mode == ComparisonMode::Split {
                     Side::Before
                 } else {
                     self.active
@@ -640,6 +681,7 @@ impl State {
 
     fn invalidate(&mut self) {
         self.pages = [None, None];
+        self.difference = None;
         self.rendered = None;
         self.pending_hidden = None;
         self.clear_selection();
@@ -705,8 +747,13 @@ impl State {
                 );
                 self.invalidate();
             }
-            Reply::Rendered(key, pages, errors) => {
+            Reply::Rendered(key, result) => {
                 self.rendering = None;
+                let crate::worker::RenderResult {
+                    pages,
+                    difference,
+                    errors,
+                } = *result;
                 if key.page == self.page {
                     let active = self.active.index();
                     let changed = match (&self.pages[active], &pages[active]) {
@@ -716,7 +763,12 @@ impl State {
                         (None, None) => false,
                         _ => true,
                     };
-                    self.pages = *pages;
+                    self.pages = pages;
+                    self.difference = if self.mode == ComparisonMode::Difference {
+                        difference
+                    } else {
+                        None
+                    };
                     self.rendered = Some(key);
                     if !errors.is_empty() {
                         self.status = errors.join(" · ");
@@ -859,6 +911,33 @@ mod tests {
         state.set_tab(Tab::Paint);
         state.set_tab(Tab::Report);
         assert_eq!(state.report_rows, vec![0, 1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn comparison_mode_requests_registered_tiles_for_both_sides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.docs = [
+            Some(document("original.pdf", 2)),
+            Some(document("optimized.pdf", 2)),
+        ];
+        state.canvas_size = Size::new(1200.0, 800.0);
+        state.set_mode(ComparisonMode::Difference);
+        let Request::Render(key) = rx.try_recv()? else {
+            return Err("expected comparison render request".into());
+        };
+        assert!(key.difference);
+        assert!(!key.tiles[0].is_empty());
+        assert_eq!(key.tiles[0], key.tiles[1]);
+        let before = state.pane(Side::Before).ok_or("before pane")?;
+        let after = state.pane(Side::After).ok_or("after pane")?;
+        assert_eq!(before.transform, after.transform);
+        state.go(1);
+        assert!(state.difference.is_none());
         Ok(())
     }
 }
