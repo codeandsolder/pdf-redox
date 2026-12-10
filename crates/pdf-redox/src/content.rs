@@ -481,9 +481,12 @@ pub fn install_page_resource_bindings<'a>(
         );
         resources.insert(resource_type.to_vec(), OwnedObject::Dictionary(entries));
         let object = document.edit_handle(page)?;
-        if let Some(dictionary) = object.as_dictionary_mut() {
-            dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
-        }
+        let OwnedObject::Dictionary(dictionary) = object else {
+            return Err(crate::Error::Invalid(
+                "resource target is not a page dictionary".into(),
+            ));
+        };
+        dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
     }
     Ok(())
 }
@@ -493,15 +496,12 @@ pub fn replace_page_content_with_handle(
     page: ObjectHandle,
     bytes: Vec<u8>,
 ) -> Result<ObjectHandle> {
-    let stream = ObjectHandle::New(document.add_object(OwnedObject::Stream {
-        dictionary: OwnedDictionary::new(),
-        data: StreamData::Owned(bytes.into()),
-    }));
-    let object = document.edit_handle(page)?;
-    if let Some(dictionary) = object.as_dictionary_mut() {
-        dictionary.insert(b"Contents".to_vec(), OwnedObject::Reference(stream));
-    }
-    Ok(stream)
+    document.install_page_content_stream(
+        page,
+        OwnedDictionary::new(),
+        StreamData::Owned(bytes.into()),
+        None,
+    )
 }
 
 pub fn replace_page_content(
@@ -526,15 +526,9 @@ pub fn replace_page_content_flate(
         b"Filter".to_vec(),
         OwnedObject::Name(b"FlateDecode".to_vec()),
     );
-    let stream = ObjectHandle::New(document.add_object(OwnedObject::Stream {
-        dictionary,
-        data: StreamData::Owned(encoded.into()),
-    }));
-    let object = document.edit_handle(page)?;
-    if let Some(dict) = object.as_dictionary_mut() {
-        dict.insert(b"Contents".to_vec(), OwnedObject::Reference(stream));
-    }
-    Ok(())
+    document
+        .install_page_content_stream(page, dictionary, StreamData::Owned(encoded.into()), None)
+        .map(|_| ())
 }
 
 pub fn normalize_page_contents(document: &mut EditDocument, pages: &[ObjectHandle]) -> Result<()> {
@@ -760,6 +754,78 @@ mod tests {
         }
         let decoded = decoded_content_value(&document, CurrentValue::Owned(&content))?;
         assert_eq!(decoded.as_slice(), b"q Q");
+        Ok(())
+    }
+
+    #[test]
+    fn page_content_install_rejects_non_dictionary_without_allocating() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R >>",
+        )?;
+        pdf.stream(4, b"", b"q Q")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let page = ObjectHandle::Existing(ObjectId::new(3, 0));
+        let stream = ObjectHandle::Existing(ObjectId::new(4, 0));
+        let checkpoint = document.new_object_checkpoint();
+        let before = document.write_compact()?;
+        for target in [stream, ObjectHandle::Existing(ObjectId::new(99, 0))] {
+            assert!(
+                replace_page_content_with_handle(&mut document, target, b"BT ET".to_vec()).is_err()
+            );
+            assert!(
+                replace_page_content_flate(
+                    &mut document,
+                    target,
+                    b"BT ET",
+                    crate::FlateLevel::SIZE
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(document.new_object_checkpoint(), checkpoint);
+        assert!(document.overlay().is_empty());
+        assert_eq!(document.write_compact()?, before);
+        assert_eq!(page_content(&document, page)?.as_slice(), b"q Q");
+        Ok(())
+    }
+
+    #[test]
+    fn page_content_install_updates_overlay_added_page_and_resource_binding() -> Result<()> {
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let mut dictionary = OwnedDictionary::new();
+        dictionary.insert(b"Type".to_vec(), OwnedObject::Name(b"Page".to_vec()));
+        let page = ObjectHandle::New(document.add_object(OwnedObject::Dictionary(dictionary)));
+        let mut resources = OwnedDictionary::new();
+        resources.insert(
+            b"ProcSet".to_vec(),
+            OwnedObject::array(vec![OwnedObject::Name(b"PDF".to_vec())]),
+        );
+        let installed = document.install_page_content_stream(
+            page,
+            OwnedDictionary::new(),
+            StreamData::Owned(b"q Q".to_vec().into()),
+            Some(resources),
+        )?;
+        assert_eq!(page_content(&document, page)?.as_slice(), b"q Q");
+        assert_eq!(document.decoded_stream_data(installed)?, b"q Q");
+        let page_value = document
+            .current_value(page)?
+            .ok_or_else(|| crate::Error::Invalid("installed page missing".into()))?;
+        assert_eq!(
+            page_value
+                .dictionary_entry(b"Contents")
+                .and_then(|value| value.reference()),
+            Some(installed)
+        );
+        assert!(page_value.dictionary_entry(b"Resources").is_some());
         Ok(())
     }
 

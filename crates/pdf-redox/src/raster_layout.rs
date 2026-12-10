@@ -4940,24 +4940,24 @@ fn install_target(
 ) -> Result<()> {
     match target {
         ContentTarget::Page(page) => {
-            let stream = ObjectHandle::New(document.add_object(OwnedObject::Stream {
-                dictionary: OwnedDictionary::new(),
-                data: StreamData::Owned(content),
-            }));
-            let object = document.edit_handle(page)?;
-            if let Some(dictionary) = object.as_dictionary_mut() {
-                dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
-                dictionary.insert(b"Contents".to_vec(), OwnedObject::Reference(stream));
-            }
+            document.install_page_content_stream(
+                page,
+                OwnedDictionary::new(),
+                StreamData::Owned(content),
+                Some(resources),
+            )?;
         }
         ContentTarget::Form(form) => {
-            let object = document.edit_handle(form)?;
-            if let OwnedObject::Stream { dictionary, data } = object {
-                dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
-                dictionary.remove(b"Filter".as_slice());
-                dictionary.remove(b"DecodeParms".as_slice());
-                *data = StreamData::Owned(content);
+            if !document.stream_subtype_is(form, b"Form")? {
+                return Err(Error::Invalid("raster target is not a Form stream".into()));
             }
+            let OwnedObject::Stream { dictionary, data } = document.edit_handle(form)? else {
+                return Err(Error::Invalid("raster target is not a Form stream".into()));
+            };
+            dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
+            dictionary.remove(b"Filter".as_slice());
+            dictionary.remove(b"DecodeParms".as_slice());
+            *data = StreamData::Owned(content);
         }
     }
     Ok(())

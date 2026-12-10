@@ -1418,6 +1418,42 @@ impl EditDocument {
         }
     }
 
+    /// Install a new content stream and optionally replacement resources into
+    /// a page dictionary. Validate the target before allocating the stream;
+    /// after the page is materialized, no fallible operation may intervene
+    /// between publishing the reference and committing the allocation.
+    pub(crate) fn install_page_content_stream(
+        &mut self,
+        page: ObjectHandle,
+        stream_dictionary: OwnedDictionary,
+        data: StreamData,
+        resources: Option<OwnedDictionary>,
+    ) -> Result<ObjectHandle> {
+        if !self
+            .current_value(page)?
+            .is_some_and(|value| value.is_dictionary())
+        {
+            return Err(Error::Invalid(
+                "content target is not a page dictionary".into(),
+            ));
+        }
+        let stream = ObjectHandle::New(NewObjectId(self.overlay.added.len()));
+        let OwnedObject::Dictionary(dictionary) = self.edit_handle(page)? else {
+            return Err(Error::Invalid(
+                "content target did not materialize as a dictionary".into(),
+            ));
+        };
+        if let Some(resources) = resources {
+            dictionary.insert(b"Resources".to_vec(), OwnedObject::Dictionary(resources));
+        }
+        dictionary.insert(b"Contents".to_vec(), OwnedObject::Reference(stream));
+        self.overlay.added.push(OwnedObject::Stream {
+            dictionary: stream_dictionary,
+            data,
+        });
+        Ok(stream)
+    }
+
     /// Decode a source or overlay stream through the current filter graph.
     /// Read only the filter configuration and encoded payload.
     pub(crate) fn decoded_stream_value(&self, stream: &CurrentValue<'_>) -> Result<Vec<u8>> {
