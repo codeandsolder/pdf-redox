@@ -647,19 +647,14 @@ fn union_sparse_cid_font_programs(
 
         let encoded_len = encoded.len();
         drop(object);
-        replace_current_stream_data(document, canonical.program, encoded, true)?;
-        // Keep Length1 truthful for the newly synthesized program. Existing
-        // single-program table stripping intentionally preserves candidate-32
-        // behavior; this only applies to the union stream.
-        let object = document.edit_handle(canonical.program)?;
-        if let Some(dictionary) = object.as_dictionary_mut() {
-            dictionary.insert(
-                b"Length1".to_vec(),
-                OwnedObject::Integer(i64::try_from(union_font.len()).map_err(|_| {
-                    Error::Invalid("union font Length1 exceeds PDF integer range".to_owned())
-                })?),
-            );
-        }
+        replace_font_program_data(
+            document,
+            canonical.program,
+            encoded,
+            true,
+            union_font.len(),
+            true,
+        )?;
 
         let expected_redirects = indices
             .iter()
@@ -1864,6 +1859,7 @@ struct FontUsageGraphVisitor<'a> {
     descriptor_program_edges: &'a mut Vec<(CowObjectHandle, CowObjectHandle)>,
     dense_users: &'a mut HashMap<CowObjectHandle, DenseCidProgramUsers>,
     references: &'a mut FontReferenceInventory,
+    fontfile2_programs: &'a mut BTreeSet<CowObjectHandle>,
 }
 
 impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
@@ -1884,6 +1880,9 @@ impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
                         .descriptor_programs
                         .push((root, program, key == b"FontFile2"));
                     self.descriptor_program_edges.push((root, program));
+                    if key == b"FontFile2" {
+                        self.fontfile2_programs.insert(program);
+                    }
                 }
             }
         }
@@ -1910,6 +1909,9 @@ impl DirectObjectVisitor for FontUsageGraphVisitor<'_> {
                         dictionary.direct_dictionary_reference(b"FontDescriptor", key)
                     {
                         merge_program_usage(self.program_usage, program, usage);
+                        if key == b"FontFile2" {
+                            self.fontfile2_programs.insert(program);
+                        }
                         *self.references.direct_programs.entry(program).or_default() += 1;
                         if usage.cidfont_type2 && key == b"FontFile2" {
                             *self.references.dense_programs.entry(program).or_default() += 1;
@@ -1961,6 +1963,7 @@ pub struct FontUsageGraph {
     direct_program_usage: HashMap<CowObjectHandle, FontProgramUsage>,
     dense_cid_program_users: HashMap<CowObjectHandle, DenseCidProgramUsers>,
     exclusive_programs: BTreeSet<CowObjectHandle>,
+    fontfile2_programs: BTreeSet<CowObjectHandle>,
 }
 
 impl FontUsageGraph {
@@ -1999,6 +2002,7 @@ pub fn collect_font_usage_graph(document: &EditDocument) -> Result<FontUsageGrap
             descriptor_program_edges: &mut graph.descriptor_program_edges,
             dense_users: &mut graph.dense_cid_program_users,
             references: &mut references,
+            fontfile2_programs: &mut graph.fontfile2_programs,
         },
     )?;
     graph.exclusive_programs = references.validate(&mut graph.dense_cid_program_users);
@@ -2018,19 +2022,58 @@ fn replace_current_stream_data(
     encoded: Vec<u8>,
     plain_flate: bool,
 ) -> Result<()> {
-    let object = document.edit_handle(handle)?;
-    match object {
-        OwnedObject::Stream { dictionary, data } => {
-            if plain_flate {
-                set_plain_flate(dictionary);
-            }
-            *data = StreamData::Owned(encoded.into());
-            Ok(())
-        }
-        _ => Err(Error::Invalid(
-            "font program reference does not resolve to a stream".to_owned(),
-        )),
+    replace_encoded_stream(document, handle, encoded, plain_flate, None)
+}
+
+struct FontProgramLength {
+    decoded: i64,
+    required: bool,
+}
+
+fn replace_font_program_data(
+    document: &mut EditDocument,
+    handle: CowObjectHandle,
+    encoded: Vec<u8>,
+    plain_flate: bool,
+    decoded_len: usize,
+    require_length1: bool,
+) -> Result<()> {
+    let length1 = i64::try_from(decoded_len)
+        .map_err(|_| Error::Invalid("font program Length1 exceeds PDF integer range".to_owned()))?;
+    replace_encoded_stream(
+        document,
+        handle,
+        encoded,
+        plain_flate,
+        Some(FontProgramLength {
+            decoded: length1,
+            required: require_length1,
+        }),
+    )
+}
+
+fn replace_encoded_stream(
+    document: &mut EditDocument,
+    handle: CowObjectHandle,
+    encoded: Vec<u8>,
+    plain_flate: bool,
+    font_length1: Option<FontProgramLength>,
+) -> Result<()> {
+    let OwnedObject::Stream { dictionary, data } = document.edit_handle(handle)? else {
+        return Err(Error::Invalid(
+            "font program or map reference does not resolve to a stream".to_owned(),
+        ));
+    };
+    if plain_flate {
+        set_plain_flate(dictionary);
     }
+    if let Some(length1) = font_length1
+        && (length1.required || dictionary.contains_key(b"Length1".as_slice()))
+    {
+        dictionary.insert(b"Length1".to_vec(), OwnedObject::Integer(length1.decoded));
+    }
+    *data = StreamData::Owned(encoded.into());
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2089,23 +2132,6 @@ fn encode_like_stream(
     Ok(encode_flate(decoded, flate_level)
         .ok()
         .map(|encoded| (encoded, true)))
-}
-
-fn set_font_program_length1(
-    document: &mut EditDocument,
-    handle: CowObjectHandle,
-    decoded_len: usize,
-) -> Result<()> {
-    let decoded_len = i64::try_from(decoded_len)
-        .map_err(|_| Error::Invalid("dense font program length exceeds i64".to_owned()))?;
-    let object = document.edit_handle(handle)?;
-    let OwnedObject::Stream { dictionary, .. } = object else {
-        return Err(Error::Invalid(
-            "dense font program reference does not resolve to a stream".to_owned(),
-        ));
-    };
-    dictionary.insert(b"Length1".to_vec(), OwnedObject::Integer(decoded_len));
-    Ok(())
 }
 
 /// Densely renumber TrueType GIDs for `CIDFontType2` programs whose every PDF
@@ -2268,8 +2294,14 @@ fn dense_compact_cidfont_type2_programs_with_usage(
         drop(program_decoded);
         drop(program_raw);
         drop(program_object);
-        replace_current_stream_data(document, program, encoded_program, program_plain_flate)?;
-        set_font_program_length1(document, program, dense.bytes.len())?;
+        replace_font_program_data(
+            document,
+            program,
+            encoded_program,
+            program_plain_flate,
+            dense.bytes.len(),
+            true,
+        )?;
         for (map, encoded, _, plain_flate) in encoded_maps {
             replace_current_stream_data(document, map, encoded, plain_flate)?;
         }
@@ -2400,7 +2432,14 @@ pub fn strip_font_editing_tables(
         stats.original_encoded_bytes += raw_len;
         stats.optimized_encoded_bytes += encoded.len();
         stats.decoded_table_bytes_removed += removed_decoded_bytes;
-        replace_current_stream_data(document, program, encoded, true)?;
+        replace_font_program_data(
+            document,
+            program,
+            encoded,
+            true,
+            candidate.len(),
+            graph.fontfile2_programs.contains(&program),
+        )?;
     }
 
     Ok(stats)
@@ -2414,7 +2453,6 @@ struct CidCmapStripCandidate {
     dictionary: OwnedDictionary,
     raw_len: usize,
     cmap_len: usize,
-    had_length1: bool,
 }
 
 fn cid_cmap_hint_has_material_opportunity(
@@ -2503,7 +2541,6 @@ fn cid_cmap_strip_candidate(
         dictionary: dictionary.clone(),
         raw_len: raw.len(),
         cmap_len,
-        had_length1: dictionary.contains_key(b"Length1".as_slice()),
     }))
 }
 
@@ -2583,10 +2620,14 @@ pub fn strip_cidfont_type2_cmaps_after_dedup(
         stats.optimized_encoded_bytes += encoded.len();
         drop(raw);
         drop(program_object);
-        replace_current_stream_data(document, info.program, encoded, plain_flate)?;
-        if info.had_length1 {
-            set_font_program_length1(document, info.program, candidate.len())?;
-        }
+        replace_font_program_data(
+            document,
+            info.program,
+            encoded,
+            plain_flate,
+            candidate.len(),
+            graph.fontfile2_programs.contains(&info.program),
+        )?;
     }
     Ok(stats)
 }
@@ -2695,6 +2736,13 @@ pub fn probe_profitable_font_outline_subset(
     }))
 }
 
+struct FontOutlineCandidate {
+    encoded: Vec<u8>,
+    decoded_len: usize,
+    glyph_bytes_removed: usize,
+    table_bytes_removed: usize,
+}
+
 pub fn subset_font_outlines_after_dedup(
     document: &mut EditDocument,
     pages: &[CowObjectHandle],
@@ -2742,7 +2790,7 @@ pub fn subset_font_outlines_after_dedup(
             usage.cidfont_type0_only(),
             usage.cidfont_type2_only(),
         );
-        let mut best = None::<(Vec<u8>, usize, usize)>;
+        let mut best = None::<FontOutlineCandidate>;
         for (mut subset, glyph_subset_removed_bytes) in variants {
             let removed_decoded_bytes =
                 if let Some((trimmed, removed)) = sfnt_for_pdf_rendering(&subset) {
@@ -2757,23 +2805,36 @@ pub fn subset_font_outlines_after_dedup(
             if encoded.len() >= raw_len
                 || best
                     .as_ref()
-                    .is_some_and(|(bytes, _, _)| bytes.len() <= encoded.len())
+                    .is_some_and(|current| current.encoded.len() <= encoded.len())
             {
                 continue;
             }
-            best = Some((encoded, glyph_subset_removed_bytes, removed_decoded_bytes));
+            best = Some(FontOutlineCandidate {
+                encoded,
+                decoded_len: subset.len(),
+                glyph_bytes_removed: glyph_subset_removed_bytes,
+                table_bytes_removed: removed_decoded_bytes,
+            });
         }
-        let Some((encoded, glyph_subset_removed_bytes, removed_decoded_bytes)) = best else {
+        let Some((encoded, glyph_subset_removed_bytes, removed_decoded_bytes, decoded_len)) = best
+        else {
             continue;
         };
 
         stats.programs_optimized += 1;
         stats.programs_glyph_subset += 1;
         stats.original_encoded_bytes += raw_len;
-        stats.optimized_encoded_bytes += encoded.len();
-        stats.decoded_table_bytes_removed += removed_decoded_bytes;
-        stats.glyph_subset_decoded_bytes_removed += glyph_subset_removed_bytes;
-        replace_current_stream_data(document, program, encoded, true)?;
+        stats.optimized_encoded_bytes += best.encoded.len();
+        stats.decoded_table_bytes_removed += best.table_bytes_removed;
+        stats.glyph_subset_decoded_bytes_removed += best.glyph_bytes_removed;
+        replace_font_program_data(
+            document,
+            program,
+            best.encoded,
+            true,
+            best.decoded_len,
+            graph.fontfile2_programs.contains(&program),
+        )?;
     }
 
     Ok(stats)
@@ -3633,6 +3694,55 @@ mod tests {
         let mut reparsed = EditDocument::from_bytes(output)?;
         let second = strip_font_editing_tables(&mut reparsed, crate::FlateLevel::SIZE)?;
         assert_eq!(second.programs_optimized, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn font_table_rewrite_updates_decoded_length_and_preserves_non_font_consumers() -> Result<()> {
+        let input = hayro_font_fixture_with_filter_array(true)?;
+        let mut document = EditDocument::from_bytes(input.clone())?;
+        let graph = collect_font_usage_graph(&document)?;
+        let program = graph
+            .fontfile2_programs
+            .iter()
+            .copied()
+            .next()
+            .ok_or_else(|| Error::Invalid("fixture font program missing".into()))?;
+        document
+            .edit_handle(program)?
+            .as_dictionary_mut()
+            .ok_or_else(|| Error::Invalid("fixture stream missing".into()))?
+            .insert(b"Length1".to_vec(), OwnedObject::Integer(1));
+        assert_eq!(
+            strip_font_editing_tables(&mut document, crate::FlateLevel::SIZE)?.programs_optimized,
+            1
+        );
+        let decoded = document.decoded_stream_data(program)?;
+        let stream = document
+            .current_value(program)?
+            .ok_or_else(|| Error::Invalid("rewritten font missing".into()))?;
+        assert_eq!(
+            stream
+                .resolved_entry(&document, b"Length1")?
+                .and_then(|value| value.number()),
+            Some(crate::source::NumericValue::Integer(
+                i64::try_from(decoded.len())
+                    .map_err(|_| Error::Invalid("fixture length overflow".into()))?
+            ))
+        );
+        let mut document = EditDocument::from_bytes(input)?;
+        let catalog = document.source().catalog_id();
+        document
+            .edit_object(catalog)?
+            .as_dictionary_mut()
+            .ok_or_else(|| Error::Invalid("fixture catalog missing".into()))?
+            .insert(b"Private".to_vec(), OwnedObject::Reference(program));
+        let before = document.write_compact()?;
+        assert_eq!(
+            strip_font_editing_tables(&mut document, crate::FlateLevel::SIZE)?.programs_optimized,
+            0
+        );
+        assert_eq!(document.write_compact()?, before);
         Ok(())
     }
 
@@ -4601,8 +4711,7 @@ mod tests {
             };
             let encoded = crate::stream_codec::encode_flate(&sparse, crate::FlateLevel::SIZE)
                 .map_err(|error| Error::Invalid(format!("fixture flate encode failed: {error}")))?;
-            replace_current_stream_data(&mut document, program, encoded, true)?;
-            set_font_program_length1(&mut document, program, sparse.len())?;
+            replace_font_program_data(&mut document, program, encoded, true, sparse.len(), true)?;
         }
 
         let dedup = crate::dedup::canonicalize_font_program_streams(&mut document)?;
