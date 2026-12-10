@@ -76,11 +76,47 @@ fn header_filters(header: &[u8]) -> Option<Vec<Range<usize>>> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InlineEncoding {
+    OriginalOrDct,
+    AsciiHex,
+}
+
+/// An ASCIIHex wrapper contains no literal EI token. Use it only when
+/// unwrapped binary data would confuse the inline-image boundary parser.
+fn ascii_hex_payload(data: &[u8]) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut output = Vec::new();
+    for &byte in data {
+        output.extend_from_slice(&[HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]);
+    }
+    output.push(b'>');
+    output
+}
+
+fn ascii_hex_filters(mut terminal: OwnedDictionary) -> OwnedDictionary {
+    terminal.insert(
+        b"Filter".to_vec(),
+        OwnedObject::array(vec![
+            OwnedObject::Name(b"ASCIIHexDecode".to_vec()),
+            OwnedObject::Name(b"DCTDecode".to_vec()),
+        ]),
+    );
+    if let Some(parameters) = terminal.remove(b"DecodeParms".as_slice()) {
+        terminal.insert(
+            b"DecodeParms".to_vec(),
+            OwnedObject::array(vec![OwnedObject::Null, parameters]),
+        );
+    }
+    terminal
+}
+
 fn rewrite_instruction(
     document: &EditDocument,
     content: &[u8],
     instruction: &Instruction<'_, '_>,
     aggressive: bool,
+    encoding: InlineEncoding,
 ) -> Result<Option<InlineRewrite>> {
     if &instruction.operator[..] != b"BI" {
         return Ok(None);
@@ -104,7 +140,9 @@ fn rewrite_instruction(
     if span.start != operator.start
         || operator.end > start
         || end > span.end
-        || content.get(start..end) != Some(raw)
+        || !content
+            .get(start..end)
+            .is_some_and(|slice| std::ptr::eq(slice, raw))
         || !content.get(end..span.end).is_some_and(|suffix| {
             suffix.starts_with(b"EI")
                 && suffix[2..]
@@ -130,8 +168,15 @@ fn rewrite_instruction(
         return Ok(None);
     };
 
+    let (replacement, payload) = match encoding {
+        InlineEncoding::OriginalOrDct => (jpeg.replacement_filters(), clean),
+        InlineEncoding::AsciiHex => (
+            Some(ascii_hex_filters(jpeg.into_terminal_filter_dictionary())),
+            ascii_hex_payload(&clean),
+        ),
+    };
     let mut output = content[span.start..operator.end].to_vec();
-    if let Some(replacement) = jpeg.replacement_filters() {
+    if let Some(replacement) = replacement {
         let Some(first) = filter_spans.first() else {
             return Ok(None);
         };
@@ -156,8 +201,8 @@ fn rewrite_instruction(
     } else {
         output.extend_from_slice(header);
     }
-    output.extend_from_slice(&clean);
-    if !clean
+    output.extend_from_slice(&payload);
+    if !payload
         .last()
         .is_some_and(|byte| matches!(byte, 0 | 9 | 10 | 12 | 13 | 32))
     {
@@ -206,20 +251,29 @@ fn boundaries_preserved(input: &[u8], output: &[u8], rewrites: &[InlineRewrite])
         && replacements.next().is_none()
 }
 
-fn scrub_content(
+enum RewriteAttempt {
+    Unchanged,
+    AmbiguousBoundary,
+    Rewritten(Vec<u8>, InlineJpegStats),
+}
+
+fn scrub_content_with_encoding(
     document: &EditDocument,
     input: &[u8],
     aggressive: bool,
-) -> Result<Option<(Vec<u8>, InlineJpegStats)>> {
+    encoding: InlineEncoding,
+) -> Result<RewriteAttempt> {
     let mut iter = UntypedIter::new(input);
     let mut rewrites = Vec::new();
     while let Some(instruction) = iter.next() {
-        if let Some(rewrite) = rewrite_instruction(document, input, &instruction, aggressive)? {
+        if let Some(rewrite) =
+            rewrite_instruction(document, input, &instruction, aggressive, encoding)?
+        {
             rewrites.push(rewrite);
         }
     }
     if rewrites.is_empty() || !iter.is_at_end() {
-        return Ok(None);
+        return Ok(RewriteAttempt::Unchanged);
     }
     let replacements: Vec<_> = rewrites
         .iter()
@@ -232,16 +286,41 @@ fn scrub_content(
         })
         .collect();
     let Some(output) = apply_replacements(input, &replacements) else {
-        return Ok(None);
+        return Ok(RewriteAttempt::AmbiguousBoundary);
     };
     if !boundaries_preserved(input, &output, &rewrites) {
-        return Ok(None);
+        return Ok(RewriteAttempt::AmbiguousBoundary);
     }
     let stats = InlineJpegStats {
         images: rewrites.len(),
         bytes: rewrites.iter().map(|rewrite| rewrite.removed).sum(),
     };
-    Ok(Some((output, stats)))
+    Ok(RewriteAttempt::Rewritten(output, stats))
+}
+
+fn scrub_content(
+    document: &EditDocument,
+    input: &[u8],
+    aggressive: bool,
+) -> Result<Option<(Vec<u8>, InlineJpegStats)>> {
+    let attempt = match scrub_content_with_encoding(
+        document,
+        input,
+        aggressive,
+        InlineEncoding::OriginalOrDct,
+    )? {
+        RewriteAttempt::AmbiguousBoundary => {
+            // A binary payload can look like the terminator to a heuristic
+            // parser. Retry with a textual, reversible wrapper instead of
+            // leaving otherwise valid metadata behind.
+            scrub_content_with_encoding(document, input, aggressive, InlineEncoding::AsciiHex)?
+        }
+        other => other,
+    };
+    Ok(match attempt {
+        RewriteAttempt::Rewritten(bytes, stats) => Some((bytes, stats)),
+        RewriteAttempt::Unchanged | RewriteAttempt::AmbiguousBoundary => None,
+    })
 }
 
 /// Rewrite only content reached through semantic page/resource/appearance
@@ -381,12 +460,7 @@ mod tests {
     #[test]
     fn wrapped_inline_jpeg_rewrites_only_filter_slots_and_retains_terminal_parameters() -> Result<()>
     {
-        let mut hex = Vec::new();
-        for byte in JPEG {
-            use std::io::Write as _;
-            write!(&mut hex, "{byte:02X}").map_err(|error| Error::Invalid(error.to_string()))?;
-        }
-        hex.push(b'>');
+        let hex = ascii_hex_payload(JPEG);
         let content = inline(
             b"/#46 [/AHx /DCT] % keep this\n /I true /DP [null << /ColorTransform 0 >>]",
             &hex,
@@ -417,6 +491,43 @@ mod tests {
             }
         }
         Err(Error::Invalid("inline image missing".into()))
+    }
+
+    #[test]
+    fn ambiguous_binary_inline_boundary_uses_lossless_textual_wrapper() -> Result<()> {
+        // This payload is structurally recognizable as a JPEG marker stream
+        // but includes a sequence that resembles an inline image delimiter
+        // and a second BI header. The original ASCIIHex wrapper is unambiguous.
+        let mut jpeg = JPEG[..JPEG.len() - 2].to_vec();
+        jpeg.extend_from_slice(b"EI BI /W 1 /H 1 /CS /G /BPC 8 ID x");
+        jpeg.extend_from_slice(&[0xff, 0xd9]);
+        let encoded = ascii_hex_payload(&jpeg);
+        let content = inline(b"/F [/AHx /DCT]", &encoded);
+        let mut document = fixture(&content)?;
+        assert_eq!(scrub(&mut document)?.jpeg_metadata_bytes_removed, 8);
+        let output = crate::content::page_content(&document, document.page_handles()?[0])?;
+        let mut iter = UntypedIter::new(&output);
+        let mut found = 0;
+        while let Some(instruction) = iter.next() {
+            if &instruction.operator[..] != b"BI" {
+                continue;
+            }
+            let Some(Object::Stream(stream)) = instruction.operands().next() else {
+                return Err(Error::Invalid("inline image missing".into()));
+            };
+            let config = InlineFilterConfiguration::from_inline_image(stream.dict())
+                .ok_or_else(|| Error::Invalid("missing filters".into()))?;
+            let payload = config
+                .dct_payload(&document, stream.raw_data())?
+                .ok_or_else(|| Error::Invalid("missing JPEG".into()))?;
+            let (expected, _) = strip_jpeg_metadata(&jpeg, false)
+                .ok_or_else(|| Error::Invalid("fixture JPEG has no metadata".into()))?;
+            assert_eq!(payload.bytes.as_ref(), expected);
+            found += 1;
+        }
+        assert_eq!(found, 1);
+        assert!(iter.is_at_end());
+        Ok(())
     }
 
     #[test]

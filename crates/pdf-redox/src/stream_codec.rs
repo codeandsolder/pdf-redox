@@ -148,15 +148,18 @@ impl DctPayload<'_> {
     /// Keep a lone DCT filter exactly as written. For a wrapped stream,
     /// replace the complete pipeline by its terminal DCT stage only.
     pub fn replacement_filters(self) -> Option<OwnedDictionary> {
-        if !self.wrapped {
-            return None;
-        }
+        self.wrapped.then(|| self.into_terminal_filter_dictionary())
+    }
+
+    /// The terminal JPEG decoder and its own parameter dictionary,
+    /// independent of the original reversible wrapper chain.
+    pub fn into_terminal_filter_dictionary(self) -> OwnedDictionary {
         let mut dictionary =
             OwnedDictionary::from([(b"Filter".to_vec(), OwnedObject::Name(b"DCTDecode".to_vec()))]);
         if let Some(value) = self.terminal.parameters {
             dictionary.insert(b"DecodeParms".to_vec(), value.into_cow().into_owned());
         }
-        Some(dictionary)
+        dictionary
     }
 }
 
