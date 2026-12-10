@@ -447,7 +447,11 @@ mod tests {
                 empty.as_slice()
             },
         )?;
-        pdf.stream(10, b"/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /XObject << /Shared 5 0 R /Other 6 0 R >> >>", if kind == b"pattern" { paint.as_slice() } else { empty.as_slice() })?;
+        if kind == b"shading" {
+            pdf.object(10, b"<< /Type /Pattern /PatternType 2 /ExtGState << /SMask << /S /Alpha /G 13 0 R >> >> /Shading << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 1] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >>")?;
+        } else {
+            pdf.stream(10, b"/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /XObject << /Shared 5 0 R /Other 6 0 R >> >>", if kind == b"pattern" { paint.as_slice() } else { empty.as_slice() })?;
+        }
         pdf.stream(
             11,
             b"",
@@ -459,9 +463,13 @@ mod tests {
         )?;
         pdf.object(
             12,
-            b"<< /Type /ExtGState /SMask << /S /Alpha /G 13 0 R >> >>",
+            if kind == b"shading" {
+                b"<< /Type /ExtGState /ca 1 >>".as_slice()
+            } else {
+                b"<< /Type /ExtGState /SMask << /S /Alpha /G 13 0 R >> >>".as_slice()
+            },
         )?;
-        pdf.stream(13, b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Group << /S /Transparency >> /Resources << /XObject << /Inner 14 0 R >> >>", if kind == b"mask" { b"/Inner Do".as_slice() } else { empty.as_slice() })?;
+        pdf.stream(13, b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Group << /S /Transparency >> /Resources << /XObject << /Inner 14 0 R >> >>", if matches!(kind, b"mask" | b"shading") { b"/Inner Do".as_slice() } else { empty.as_slice() })?;
         pdf.stream(14, b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Shared 5 0 R >> >>", paint)?;
         let nested_dictionary = if invalid_matrix {
             b"/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [1 0] /Resources << /XObject << /Shared 5 0 R >> >>".as_slice()
@@ -487,6 +495,7 @@ mod tests {
             b"glyph",
             b"pattern",
             b"mask",
+            b"shading",
             b"none",
         ] {
             let mut document = EditDocument::from_bytes(image_fixture(kind, false)?)?;

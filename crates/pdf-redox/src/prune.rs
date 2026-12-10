@@ -322,7 +322,10 @@ impl<'a> BorrowedResourceUsage<'a> {
             let Some((category, name)) = self.pending.pop() else {
                 break;
             };
-            if !matches!(category.as_slice(), b"XObject" | b"Font" | b"ExtGState") {
+            if !matches!(
+                category.as_slice(),
+                b"XObject" | b"Font" | b"ExtGState" | b"Pattern"
+            ) {
                 continue;
             }
             let Some(map) = resources.get(category.as_slice()) else {
@@ -346,6 +349,14 @@ impl<'a> BorrowedResourceUsage<'a> {
                 }
                 b"Font" => self.font(&value)?,
                 b"ExtGState" => self.graphics_state(&value)?,
+                b"Pattern" if value.is_dictionary() => {
+                    // Shading patterns can have their own graphics state,
+                    // including a soft-mask Form that borrows this scope.
+                    match value.resolved_entry(document, b"ExtGState")? {
+                        Some(state) if !state.is_null() => self.graphics_state(&state)?,
+                        _ => true,
+                    }
+                }
                 _ => true,
             };
             if !complete {
@@ -627,16 +638,23 @@ mod resource_retention_tests {
     use super::*;
     use crate::{ObjectId, test_support::ClassicPdfBuilder};
 
-    fn borrowed_scope_fixture(corrupt_glyph: bool) -> Result<Vec<u8>> {
+    fn borrowed_scope_fixture(corrupt_glyph: bool, shading: bool) -> Result<Vec<u8>> {
         let mut pdf = ClassicPdfBuilder::new();
         pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
         pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
-        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [13 0 R] /Resources << /Font << /F3 5 0 R >> /ExtGState << /GS 8 0 R >> /XObject << /GlyphImage 10 0 R /MaskImage 11 0 R /AnnotImage 12 0 R /LocalForm 15 0 R /Unused 16 0 R >> >> >>")?;
-        pdf.stream(
-            4,
-            b"",
-            b"BT /F3 12 Tf (A) Tj ET q /GS gs 0 0 10 10 re f Q /LocalForm Do",
-        )?;
+        let paint = if shading {
+            pdf.object(18, b"<< /Type /Pattern /PatternType 2 /ExtGState 8 0 R /Shading << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 1] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >>")?;
+            b"BT /F3 12 Tf (A) Tj ET q /Pattern cs /P scn 0 0 10 10 re f Q /LocalForm Do".as_slice()
+        } else {
+            b"BT /F3 12 Tf (A) Tj ET q /GS gs 0 0 10 10 re f Q /LocalForm Do".as_slice()
+        };
+        let pattern = if shading {
+            "/Pattern << /P 18 0 R >>"
+        } else {
+            ""
+        };
+        pdf.object(3, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [13 0 R] /Resources << /Font << /F3 5 0 R >> /ExtGState << /GS 8 0 R >> {pattern} /XObject << /GlyphImage 10 0 R /MaskImage 11 0 R /AnnotImage 12 0 R /LocalForm 15 0 R /Unused 16 0 R >> >> >>").as_bytes())?;
+        pdf.stream(4, b"", paint)?;
         pdf.object(5, b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /FirstChar 65 /LastChar 65 /Widths [1] /Encoding << /Differences [65 /A] >> /CharProcs << /A 6 0 R >> >>")?;
         let glyph =
             crate::stream_codec::encode_flate(b"1 0 d0 /GlyphImage Do", crate::FlateLevel::SIZE)?;
@@ -674,7 +692,8 @@ mod resource_retention_tests {
     fn pruning_retains_implicit_resource_bindings_in_all_paths() -> Result<()> {
         for corrupt in [false, true] {
             for cached in [false, true] {
-                let mut document = EditDocument::from_bytes(borrowed_scope_fixture(corrupt)?)?;
+                let mut document =
+                    EditDocument::from_bytes(borrowed_scope_fixture(corrupt, false)?)?;
                 let pages = document.page_handles()?;
                 let page = pages[0];
                 let form = ObjectHandle::Existing(ObjectId::new(15, 0));
@@ -719,7 +738,7 @@ mod resource_retention_tests {
                 assert!(names.contains_key(b"GlyphImage".as_slice()));
                 assert_eq!(names.contains_key(b"Unused".as_slice()), corrupt);
             }
-            let document = EditDocument::from_bytes(borrowed_scope_fixture(corrupt)?)?;
+            let document = EditDocument::from_bytes(borrowed_scope_fixture(corrupt, false)?)?;
             let page = document.page_handles()?[0];
             let resources = page_resources(&document, page)?
                 .ok_or_else(|| crate::Error::Invalid("page resources missing".into()))?;
@@ -741,6 +760,20 @@ mod resource_retention_tests {
                 if corrupt { 5 } else { 4 }
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_retains_mask_bindings_used_only_by_shading_patterns() -> Result<()> {
+        let mut document = EditDocument::from_bytes(borrowed_scope_fixture(false, true)?)?;
+        let pages = document.page_handles()?;
+        let stats = prune_resources(&mut document, &pages)?;
+        assert_eq!(stats.ext_gstates, 1);
+        let output = EditDocument::from_bytes(crate::writer::write_pdf(&document)?)?;
+        let bindings =
+            crate::content::page_xobject_bindings(&output, output.page_handles()?[0])?.handles;
+        assert!(bindings.contains_key(b"MaskImage".as_slice()));
+        assert!(!bindings.contains_key(b"Unused".as_slice()));
         Ok(())
     }
 

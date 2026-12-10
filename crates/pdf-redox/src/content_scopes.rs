@@ -9,7 +9,7 @@
 use crate::{
     EditDocument, Error, ObjectHandle, OwnedObject, Result,
     direct_object::{DirectObjectTarget, DirectPathStep, object_at_direct_path_mut},
-    source::{CurrentValue, NumericValue},
+    source::CurrentValue,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,15 +39,9 @@ impl Role {
             Self::Form => {
                 value.is_stream() && value.resolved_name_is(document, b"Subtype", b"Form")?
             }
-            Self::Pattern => {
-                value.is_stream()
-                    && matches!(
-                        value
-                            .resolved_entry(document, b"PatternType")?
-                            .and_then(|value| value.number()),
-                        Some(NumericValue::Integer(1))
-                    )
-            }
+            // Resource-map membership determines the role. The reader also
+            // recognizes tiling streams without an explicit PatternType.
+            Self::Pattern => value.is_stream() || value.is_dictionary(),
             Self::Stream | Self::Glyph => value.is_stream(),
             Self::AppearanceMode => value.is_dictionary() || value.is_stream(),
             Self::Type3 => {
@@ -221,6 +215,9 @@ impl Inventory<'_> {
                 }
             }
             Role::AppearanceMode if !value.is_stream() => self.map(target, &value, Role::Stream)?,
+            Role::Pattern if value.is_dictionary() => {
+                self.key(target, b"ExtGState", Role::ExtGState)?;
+            }
             Role::AppearanceMode | Role::Form | Role::Pattern | Role::Stream | Role::Glyph => {
                 self.graph.streams.insert(target.clone());
                 if role != Role::Form {

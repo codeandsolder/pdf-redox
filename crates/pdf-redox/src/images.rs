@@ -2640,7 +2640,7 @@ mod tests {
         pdf.object(7, b"<< /XObject << /GlyphImage 5 0 R >> >>")?;
         pdf.object(10, b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /FirstChar 65 /LastChar 65 /Widths [1] /Encoding << /Differences [65 /A] >> /CharProcs << /A 11 0 R >> >>")?;
         pdf.stream(11, b"/Resources 7 0 R", b"1 0 d0 /GlyphImage Do")?;
-        pdf.stream(12, b"/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /XObject << /Tile 8 0 R >> >>", b"/Tile Do")?;
+        pdf.stream(12, b"/PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /XObject << /Tile 8 0 R >> >>", b"/Tile Do")?;
         pdf.object(
             13,
             b"<< /Type /Annot /Subtype /Stamp /Rect [0 0 10 10] /AP << /N 14 0 R >> >>",
