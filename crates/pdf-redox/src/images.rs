@@ -1226,21 +1226,28 @@ fn transcode_image(
     }
     let source_filter = source_filter(document, dictionary)?;
     let source_bytes = data.bytes(document.source())?;
-    if matches!(source_filter.as_deref(), Some(b"DCTDecode" | b"DCT")) {
-        if device_color_info.is_none() {
+    let original = u64::try_from(source_bytes.len()).unwrap_or(u64::MAX);
+    let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)
+    else {
+        return Ok(None);
+    };
+    let Some(pipeline) = config.pipeline(document)? else {
+        return Ok(None);
+    };
+    if pipeline.contains_dct() {
+        let Ok(Some(jpeg)) = pipeline.dct_payload(document, source_bytes) else {
+            return Ok(None);
+        };
+        if device_color_info.is_none() || jpeg.has_parameters() {
             return Ok(None);
         }
-        for key in [
-            b"DecodeParms".as_slice(),
-            b"Decode".as_slice(),
-            b"Mask".as_slice(),
-        ] {
+        for key in [b"Decode".as_slice(), b"Mask".as_slice()] {
             if resolved_non_null(document, dictionary.get(key))? {
                 return Ok(None);
             }
         }
         if !direct_jpeg_is_strictly_finer_than_target(
-            source_bytes.as_ref(),
+            jpeg.bytes.as_ref(),
             components,
             options.jpeg_quality,
         ) {
@@ -1250,7 +1257,6 @@ fn transcode_image(
     let Some(decoded) = decoded_pixels(document, image, width, height, components)? else {
         return Ok(None);
     };
-    let original = u64::try_from(source_bytes.len()).unwrap_or(u64::MAX);
     if device_color_info.is_some()
         && let Some(candidate) =
             jpeg_transcode_candidate(&decoded, width, height, components, original, options)?
@@ -2029,6 +2035,134 @@ mod tests {
             source_filter(&output, &dictionary)?.as_deref(),
             Some(b"DCT".as_slice())
         );
+        Ok(())
+    }
+
+    fn wrapped_jpeg_pdf(jpeg: &[u8], color_transform: bool) -> Result<Vec<u8>> {
+        use crate::test_support::ClassicPdfBuilder;
+        use std::io::Write as _;
+        let compressed = encode_flate(jpeg, crate::FlateLevel::PROCESSING)?;
+        let mut encoded = Vec::new();
+        for byte in compressed {
+            write!(&mut encoded, "{byte:02x}")?;
+        }
+        encoded.push(b'>');
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 64] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>")?;
+        pdf.stream(4, b"", b"q 64 0 0 64 0 0 cm /Im0 Do Q")?;
+        pdf.stream(5, b"/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter 6 0 R /DecodeParms 7 0 R", &encoded)?;
+        pdf.object(6, b"[/AHx /Fl 8 0 R]")?;
+        pdf.object(7, b"[null << /Predictor 1 >> 9 0 R]")?;
+        pdf.object(8, b"/DCT")?;
+        pdf.object(
+            9,
+            if color_transform {
+                b"<< /ColorTransform 0 >>"
+            } else {
+                b"null"
+            },
+        )?;
+        pdf.finish(1)
+    }
+
+    fn fixture_image(document: &EditDocument) -> Result<OwnedObject> {
+        let handle = document
+            .reachable_streams_with_subtype(b"Image")?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Invalid("fixture image missing".into()))?;
+        document
+            .current_owned_object(handle)?
+            .ok_or_else(|| Error::Invalid("fixture image object missing".into()))
+    }
+
+    fn fixture_samples(document: &EditDocument) -> Result<Vec<u8>> {
+        let image = fixture_image(document)?;
+        decoded_pixels(document, &image, 64, 64, 3)?
+            .ok_or_else(|| Error::Invalid("fixture image samples missing".into()))
+    }
+
+    #[test]
+    fn wrapped_jpeg_quality_gate_cannot_be_bypassed() -> Result<()> {
+        let document = EditDocument::from_bytes(wrapped_jpeg_pdf(&rgb_jpeg(85)?, false)?)?;
+        let image = fixture_image(&document)?;
+        let options = ImageOptimizationOptions {
+            min_width: 0,
+            min_height: 0,
+            min_area: 0,
+            jpeg_quality: 85,
+            min_savings_bytes: 1,
+            min_savings_percent: 0,
+            ..ImageOptimizationOptions::default()
+        };
+        assert!(transcode_image(&document, &image, options, crate::FlateLevel::SIZE)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_jpeg_scrub_and_entropy_preserve_pdf_samples_and_terminal_parameters() -> Result<()> {
+        let jpeg = rgb_jpeg(100)?;
+        let comment = [0xff, 0xfe, 0, 5, b'x', b'y', b'z'];
+        let decorated = [&jpeg[..2], &comment, &jpeg[2..]].concat();
+        let input = wrapped_jpeg_pdf(&decorated, true)?;
+        let original = EditDocument::from_bytes(input.clone())?;
+        let expected = fixture_samples(&original)?;
+        let report = crate::analyze_pdf_preflight(&input)?.into_report();
+        assert_eq!(
+            report
+                .risks
+                .iter()
+                .find(|risk| risk.kind == crate::RiskKind::JpegMetadata)
+                .map(|risk| risk.count),
+            Some(1)
+        );
+
+        for scrub in [false, true] {
+            let mut document = EditDocument::from_bytes(input.clone())?;
+            if scrub {
+                let stats = crate::scrub::scrub_edit_document_cos_privacy(
+                    &mut document,
+                    &crate::PrivacyConfig {
+                        strip_jpeg_metadata: true,
+                        ..crate::PrivacyConfig::default()
+                    },
+                )?;
+                assert_eq!(stats.jpeg_metadata_bytes_removed, comment.len());
+            } else {
+                let stats = crate::jpeg_optimize::optimize_jpeg_entropy(&mut document, 1, 0)?;
+                assert_eq!(stats.streams_optimized, 1);
+            }
+            let output = EditDocument::from_bytes(document.write_compact()?)?;
+            let OwnedObject::Stream { dictionary, data } = fixture_image(&output)? else {
+                return Err(Error::Invalid("fixture image is not a stream".into()));
+            };
+            assert_eq!(
+                source_filter(&output, &dictionary)?.as_deref(),
+                Some(b"DCTDecode".as_slice())
+            );
+            let parameters = crate::content::resolved_dictionary(
+                &output,
+                dictionary.get(b"DecodeParms".as_slice()),
+            )?
+            .ok_or_else(|| Error::Invalid("terminal parameters lost".into()))?;
+            assert_eq!(
+                parameters.get(b"ColorTransform".as_slice()),
+                Some(&OwnedObject::Integer(0))
+            );
+            assert_eq!(fixture_samples(&output)?, expected);
+            let bytes = data.bytes(output.source())?;
+            let metadata = crate::jpeg::jpeg_metadata(bytes.as_ref())
+                .ok_or_else(|| Error::Invalid("JPEG marker parse failed".into()))?;
+            assert_eq!(
+                metadata.segments.iter().any(|marker| marker.code == 0xfe),
+                !scrub
+            );
+            if scrub {
+                assert_eq!(bytes.as_ref(), jpeg);
+            }
+        }
         Ok(())
     }
 

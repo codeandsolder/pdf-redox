@@ -475,24 +475,21 @@ fn scrub_jpeg_metadata(
         let Some(stream) = document.current_value(handle)? else {
             continue;
         };
-        // A DCT filter can be a name or the sole entry of a filter array.
-        // Do not interpret external-file stream bytes as inline JPEG data.
         let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_stream(&stream)
         else {
             continue;
         };
-        if !matches!(
-            config.single_filter_name(document)?.as_deref(),
-            Some(b"DCTDecode" | b"DCT")
-        ) {
-            continue;
-        }
         let raw = stream.stream_bytes(document.source())?;
-        let Some((clean, removed)) = strip_jpeg_metadata(raw.as_ref(), aggressive) else {
+        let Ok(Some(jpeg)) = config.dct_payload(document, raw) else {
             continue;
         };
+        let Some((clean, removed)) = strip_jpeg_metadata(jpeg.bytes.as_ref(), aggressive) else {
+            continue;
+        };
+        let replacement = jpeg.replacement_filters();
         let object = document.edit_handle(handle)?;
-        if let OwnedObject::Stream { data, .. } = object {
+        if let OwnedObject::Stream { dictionary, data } = object {
+            crate::stream_codec::install_replacement_filters(dictionary, replacement);
             *data = StreamData::Owned(clean.into());
             stats.bump("jpeg-metadata-stream");
             stats.jpeg_metadata_bytes_removed += removed;

@@ -1591,8 +1591,10 @@ impl ObjectAnalysisAccumulator {
             if self.deep {
                 record_payload(&mut self.image_payloads, raw.as_ref());
             }
-            if matches!(single_filter.as_deref(), Some(b"DCTDecode" | b"DCT"))
-                && let Some(metadata) = crate::jpeg::jpeg_metadata(raw.as_ref())
+            if let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_stream(object)
+                && let Ok(Some(jpeg)) =
+                    config.dct_payload(document, std::borrow::Cow::Borrowed(raw.as_ref()))
+                && let Some(metadata) = crate::jpeg::jpeg_metadata(jpeg.bytes.as_ref())
             {
                 let marker_hits = metadata
                     .segments

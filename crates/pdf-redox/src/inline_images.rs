@@ -70,27 +70,14 @@ fn direct_resource_names(
     Ok(names)
 }
 
-fn canonical_filter(name: &[u8]) -> Option<&'static [u8]> {
-    Some(match name {
-        b"AHx" | b"ASCIIHexDecode" => b"ASCIIHexDecode",
-        b"A85" | b"ASCII85Decode" => b"ASCII85Decode",
-        b"LZW" | b"LZWDecode" => b"LZWDecode",
-        b"Fl" | b"FlateDecode" => b"FlateDecode",
-        b"RL" | b"RunLengthDecode" => b"RunLengthDecode",
-        b"CCF" | b"CCITTFaxDecode" => b"CCITTFaxDecode",
-        b"DCT" | b"DCTDecode" => b"DCTDecode",
-        b"JBIG2Decode" => b"JBIG2Decode",
-        b"JPXDecode" => b"JPXDecode",
-        _ => return None,
-    })
-}
-
 fn normalize_filter(value: &mut OwnedObject) -> bool {
     fn normalize_name(value: &mut OwnedObject) -> bool {
         let OwnedObject::Name(name) = value else {
             return false;
         };
-        let Some(canonical) = canonical_filter(name) else {
+        let Some(canonical) =
+            crate::stream_codec::canonical_filter_name(name).filter(|name| *name != b"Crypt")
+        else {
             return false;
         };
         *name = canonical.to_vec();

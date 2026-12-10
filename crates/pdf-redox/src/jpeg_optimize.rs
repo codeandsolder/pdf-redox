@@ -20,25 +20,22 @@ impl JpegEntropyStats {
     }
 }
 
-fn is_safe_lone_dct(document: &EditDocument, dictionary: &OwnedDictionary) -> Result<bool> {
+fn jpeg_filter_config<'a>(
+    document: &EditDocument,
+    dictionary: &'a OwnedDictionary,
+) -> Result<Option<crate::stream_codec::InlineFilterConfiguration<'a>>> {
     let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    if !matches!(
-        config.single_filter_name(document)?.as_deref(),
-        Some(b"DCTDecode" | b"DCT")
-    ) {
-        return Ok(false);
-    }
-
     let Some(subtype) = dictionary.get(b"Subtype".as_slice()) else {
-        return Ok(false);
+        return Ok(None);
     };
     Ok(matches!(
         document.resolve_owned_value(subtype)?,
         Some(OwnedObject::Name(name)) if name == b"Image"
-    ))
+    )
+    .then_some(config))
 }
 
 fn image_decode_params(
@@ -151,24 +148,27 @@ pub fn optimize_jpeg_entropy(
         let OwnedObject::Stream { dictionary, data } = object.as_ref() else {
             continue;
         };
-        if !is_safe_lone_dct(document, dictionary)? {
+        let Some(config) = jpeg_filter_config(document, dictionary)? else {
             continue;
-        }
-
+        };
         let raw = data.bytes(document.source())?;
-        if raw.len() < MIN_JPEG_BYTES {
+        let original_len = raw.len();
+        let Ok(Some(jpeg)) = config.dct_payload(document, raw) else {
+            continue;
+        };
+        if jpeg.bytes.len() < MIN_JPEG_BYTES {
             continue;
         }
         stats.streams_considered += 1;
 
-        let Some(optimized) = optimized_jpeg_bytes(raw.as_ref()) else {
+        let Some(optimized) = optimized_jpeg_bytes(jpeg.bytes.as_ref()) else {
             continue;
         };
-        let saving = raw.len().saturating_sub(optimized.len());
+        let saving = original_len.saturating_sub(optimized.len());
         if saving == 0
             || saving < min_savings_bytes
             || saving.saturating_mul(100)
-                < raw.len().saturating_mul(usize::from(min_savings_percent))
+                < original_len.saturating_mul(usize::from(min_savings_percent))
         {
             continue;
         }
@@ -178,21 +178,20 @@ pub fn optimize_jpeg_entropy(
         let Some(params) = image_decode_params(document, dictionary)? else {
             continue;
         };
-        let config = crate::stream_codec::InlineFilterConfiguration::from_dictionary(dictionary)?;
         if !matches!(
-            config.image_decoding_matches(document, raw.as_ref(), &optimized, &params),
+            jpeg.image_decoding_matches(document, &optimized, &params),
             Ok(true)
         ) {
             continue;
         }
 
-        let original_len = raw.len();
         let optimized_len = optimized.len();
+        let replacement = jpeg.replacement_filters();
         // Drop the borrowed image before replacing its encoded payload.
-        drop(raw);
         drop(object);
         let object = document.edit_handle(handle)?;
-        if let OwnedObject::Stream { data, .. } = object {
+        if let OwnedObject::Stream { dictionary, data } = object {
+            crate::stream_codec::install_replacement_filters(dictionary, replacement);
             *data = StreamData::Owned(optimized.into());
             stats.streams_optimized += 1;
             stats.original_encoded_bytes += original_len;
@@ -232,10 +231,10 @@ mod tests {
         let mut dictionary = OwnedDictionary::new();
         dictionary.insert(b"Filter".to_vec(), OwnedObject::Name(b"DCTDecode".to_vec()));
         dictionary.insert(b"Subtype".to_vec(), OwnedObject::Name(b"Image".to_vec()));
-        assert!(is_safe_lone_dct(&document, &dictionary)?);
+        assert!(jpeg_filter_config(&document, &dictionary)?.is_some());
         for key in [b"F".as_slice(), b"FFilter", b"FDecodeParms"] {
             dictionary.insert(key.to_vec(), OwnedObject::String(b"remote.jpeg".to_vec()));
-            assert!(!is_safe_lone_dct(&document, &dictionary)?);
+            assert!(jpeg_filter_config(&document, &dictionary)?.is_none());
             dictionary.remove(key);
         }
         Ok(())
