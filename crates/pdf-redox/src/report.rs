@@ -956,8 +956,10 @@ pub struct OptimizationReport {
     pub microstroke_ccitt_images: usize,
     /// Number of microstroke Flate images.
     pub microstroke_flate_images: usize,
-    /// Estimated encoded bytes saved by microstroke.
-    pub microstroke_estimated_flate_bytes_saved: usize,
+    /// Decoded content bytes on pages before microstroke normalization.
+    pub microstroke_source_content_bytes: usize,
+    /// Decoded content bytes on the same pages immediately after normalization.
+    pub microstroke_rewritten_content_bytes: usize,
     /// Number of print images placed.
     pub print_images_placed: usize,
     /// Number of print image uses.
