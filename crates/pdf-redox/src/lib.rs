@@ -7,10 +7,12 @@ mod cff_cid;
 mod clock;
 mod compression_corpus;
 mod config;
+pub mod config_schema;
 mod content;
 mod content_scopes;
 pub(crate) mod content_stream;
 mod cos_fingerprint;
+pub mod cos_inspection;
 mod dead_paint;
 mod dedup;
 mod digest;
@@ -29,6 +31,8 @@ mod icc_alternate;
 pub(crate) mod images;
 mod inline_images;
 mod inline_jpeg_scrub;
+#[cfg(feature = "interpret")]
+pub mod inspection;
 mod jpeg;
 mod jpeg_optimize;
 mod microstroke;
@@ -55,7 +59,7 @@ pub(crate) mod test_support;
 mod vector_compact;
 pub(crate) mod writer;
 
-pub use analyze::{VerifiedAnalysis, analyze_pdf, analyze_pdf_preflight};
+pub use analyze::{VerifiedAnalysis, analyze_pdf, analyze_pdf_hidden_text, analyze_pdf_preflight};
 pub use compression_corpus::{
     CompressionSampleCandidate, CompressionSampleKind, CompressionSampleScanStats,
     compression_baseline_sizes, visit_compression_sample_candidates,

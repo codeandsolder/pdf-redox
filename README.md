@@ -21,6 +21,7 @@ Rust integrations use `pdf_redox::hayro_syntax` for shared parser types and, wit
 
 - `pdf-redox`: core library
 - `pdf-redox-cli`: native CLI
+- `pdf-redox-inspector`: [native YARUGC comparison and inspection tool](crates/pdf-redox-inspector/README.md)
 - `pdf-redox-wasm`: WASM bindings
 - `web/`: static no-framework site
 - [pdf-redox-ocr](https://github.com/codeandsolder/pdf-redox-ocr): independently versioned Python/RapidOCR inference companion, using native Image `XObject` pixels, painted-page visibility proofs, and the Rust invisible-text importer provided by this repository.

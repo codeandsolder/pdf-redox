@@ -450,7 +450,7 @@ fn micros_to_millis(micros: u64) -> f64 {
     micros as f64 / 1000.0
 }
 
-fn validate_config(cfg: &Config) -> Result<()> {
+pub fn validate_config(cfg: &Config) -> Result<()> {
     match &cfg.image_policy {
         ImagePolicy::Preserve => {}
         ImagePolicy::Perceptual {

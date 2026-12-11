@@ -1,0 +1,9 @@
+# Native YARUGC inspector build and GUI runtime dependencies
+libfontconfig-dev
+libxcb-xfixes0-dev
+libxkbcommon-x11-0
+libegl-mesa0
+libgl1-mesa-dri
+mesa-vulkan-drivers
+xvfb
+xauth

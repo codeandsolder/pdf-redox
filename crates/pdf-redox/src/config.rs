@@ -19,53 +19,52 @@ pub enum AnnotationPolicy {
     Discard,
 }
 
+crate::config_schema::config_struct! {
+    group "Preservation";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "public preservation switches are independent serialized policy fields"
-)]
 /// Controls which interactive, structural, and authoring semantics survive a rewrite.
 pub struct PreservationConfig {
     /// Preserve Link annotation navigation/actions. Independent of whether
     /// other annotations are preserved, flattened, or discarded.
-    pub links: bool,
+    pub links: bool => Bool,
     /// Preserve interactive form state and Widget annotations.
-    pub forms: bool,
+    pub forms: bool => Bool,
     /// Preserve outlines, names/destinations, page labels, article threads,
     /// and document open actions.
-    pub navigation: bool,
+    pub navigation: bool => Bool,
     /// Preserve optional-content configuration so default layer visibility is
     /// interpreted correctly.
-    pub optional_content: bool,
+    pub optional_content: bool => Bool,
     /// Preserve tagged-PDF/accessibility structure and language metadata.
-    pub structure: bool,
+    pub structure: bool => Bool,
     /// Preserve color-management output intents.
-    pub output_intents: bool,
+    pub output_intents: bool => Bool,
     /// Preserve viewer layout/mode/preferences.
-    pub viewer_preferences: bool,
+    pub viewer_preferences: bool => Bool,
     /// Preserve ordinary document metadata attached throughout the known
     /// object graph, including XMP `/Metadata` and `/LastModified`. Privacy
     /// scrubbing is a separate policy and may remove metadata afterward.
-    pub metadata: bool,
+    pub metadata: bool => Bool,
     /// Preserve producer-private authoring state such as `/PieceInfo`.
     /// Practical normalized outputs drop this by default; the original PDF is
     /// the source artifact when editor round-tripping is required.
-    pub private_authoring_data: bool,
+    pub private_authoring_data: bool => Bool,
     /// Preserve embedded-font tables used for later text editing/reflow but not
     /// for rendering already-positioned PDF text. Visible-surface mode can drop
     /// OpenType layout tables and sfnt vertical metrics that PDF consumers do
     /// not use for page rendering.
-    pub font_editing_support: bool,
+    pub font_editing_support: bool => Bool,
     /// Handling for annotations not protected by `links` or `forms`.
-    pub annotations: AnnotationPolicy,
+    pub annotations: AnnotationPolicy => Choice,
     /// Keep unrecognized Catalog/page entries and everything reachable only
     /// from them. Turning this off is the main "known semantics only" switch.
-    pub unknown_objects: bool,
+    pub unknown_objects: bool => Bool,
     /// Experimental: when an unknown Catalog/Page/PageTree wrapper is dropped, promote direct
     /// child keys that are themselves valid for the wrapper's parent role.
     #[serde(default)]
-    pub splice_unknown_wrappers: bool,
+    pub splice_unknown_wrappers: bool => Bool,
+}
 }
 
 impl PreservationConfig {
@@ -170,67 +169,66 @@ pub enum ImagePolicy {
     },
 }
 
+crate::config_schema::config_struct! {
+    group "Raster layout";
 /// Structural raster-layout normalization independent of codec/downsampling policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "public raster-layout switches are independent serialized policy fields"
-)]
 pub struct RasterLayoutConfig {
     /// Enable raster crop/reconstruction passes.
-    pub enabled: bool,
+    pub enabled: bool => Bool,
     /// Remove fully transparent outer pixel margins when mask semantics can be preserved.
-    pub crop_transparent: bool,
+    pub crop_transparent: bool => Bool,
     /// Replace uniform opaque outer backgrounds with an equivalent compact background paint
     /// plus the cropped foreground raster when doing so cannot reveal retained content.
-    pub crop_background: bool,
+    pub crop_background: bool => Bool,
     /// Remove paint conservatively classified as invisible in the default appearance: fully
     /// transparent raster paints and high-confidence removable hidden text. This also permits
     /// opaque-background cropping to discard such content instead of exposing it.
-    pub prune_hidden_paints: bool,
+    pub prune_hidden_paints: bool => Bool,
     /// Additionally remove raster image paints inferred to be fully occluded by later opaque
     /// paint. Disabled by default because geometric coverage is not a proof of renderer-exact
     /// equivalence for all PDF transparency/antialiasing combinations.
-    pub prune_occluded_raster_paints: bool,
+    pub prune_occluded_raster_paints: bool => Bool,
     /// Materialize `/SMask`, explicit `/Mask`, and color-key masks into a normalized alpha
     /// plane when rebuilding a raster. The emitted PDF still uses a standard soft-mask image.
-    pub bake_masks: bool,
+    pub bake_masks: bool => Bool,
     /// Preserve renderer-exact color/alpha resampling for binary-alpha images. When false,
     /// transparent color samples may be elided by replacing a constant visible color plus a
     /// binary soft mask with a stencil. This is visually conservative but can change subpixel
     /// antialiasing when a viewer downsamples color and alpha separately.
-    pub exact_raster_rendering: bool,
+    pub exact_raster_rendering: bool => Bool,
     /// Maximum exact-sample distance from the detected border color when considering a pixel
     /// background. Zero is byte-exact and is the lossless default.
-    pub background_tolerance: u8,
+    pub background_tolerance: u8 => Integer(0, u64::from(u8::MAX)),
     /// Reconstruct clusters of tiny images that are being used as scalar raster pixels/sprites.
-    pub reconstruct_pixel_clusters: bool,
+    pub reconstruct_pixel_clusters: bool => Bool,
     /// Maximum finite, nonnegative page-space gap between tiny-image paint rectangles in one connected component.
     /// Five millimetres is deliberately generous enough to bridge sparse plot/image pixels
     /// while still keeping unrelated figures apart in ordinary datasheet layouts.
-    pub pixel_cluster_max_gap_mm: f32,
+    pub pixel_cluster_max_gap_mm: f32 => Nonnegative,
     /// Maximum source-image width or height treated as a pixel/sprite primitive.
-    pub pixel_cluster_max_source_dimension: u8,
+    pub pixel_cluster_max_source_dimension: u8 => Integer(0, u64::from(u8::MAX)),
     /// Minimum number of tiny-image paints required before a component is reconstructed.
-    pub pixel_cluster_min_paints: usize,
+    pub pixel_cluster_min_paints: usize => Integer(0, usize::MAX as u64),
     /// Maximum long-axis source dimension admitted as a thin native-resolution fragment.
     /// These larger fragments are reconstructed only when a compatible continuous raster
     /// anchor establishes the native pixel pitch for their spatial component.
-    pub native_fragment_max_long_dimension: u16,
+    pub native_fragment_max_long_dimension: u16 => Integer(0, u64::from(u16::MAX)),
     /// Minimum long-axis source dimension considered a continuous native-resolution anchor.
-    pub native_anchor_min_long_dimension: u16,
+    pub native_anchor_min_long_dimension: u16 => Integer(0, u64::from(u16::MAX)),
     /// Merge source rasters that were needlessly split into adjacent strips.
-    pub merge_stripes: bool,
+    pub merge_stripes: bool => Bool,
     /// Minimum number of compatible strips required before replacing them with one image.
-    pub stripe_min_paints: usize,
+    pub stripe_min_paints: usize => Integer(0, usize::MAX as u64),
     /// Maximum finite, nonnegative placement error, measured in source pixels along the strip-join axis.
-    pub stripe_max_gap_pixels: f32,
+    pub stripe_max_gap_pixels: f32 => Nonnegative,
     /// Inline images are first externalized only in scopes this fragmented, so normal PDFs do
     /// not gain thousands of transient `XObjects` merely to discover there is nothing to merge.
-    pub fragmented_paint_threshold: usize,
+    pub fragmented_paint_threshold: usize => Integer(0, usize::MAX as u64),
     /// Hard memory/size guard for a reconstructed raster.
-    pub max_reconstructed_pixels: u64,
+    pub max_reconstructed_pixels: u64 => Integer(0, u64::MAX),
+}
 }
 
 impl Default for RasterLayoutConfig {
@@ -271,28 +269,27 @@ pub enum PrivacyLevel {
     BestEffort,
 }
 
+crate::config_schema::config_struct! {
+    group "Privacy";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "public privacy switches are independent serialized policy fields"
-)]
 /// Controls privacy-oriented cleanup independently from compression and preservation policy.
 pub struct PrivacyConfig {
     /// Requested overall privacy-cleanup level.
-    pub level: PrivacyLevel,
+    pub level: PrivacyLevel => Choice,
     /// Remove JPEG APP1/APP13/COM payloads without touching entropy-coded data.
-    pub strip_jpeg_metadata: bool,
+    pub strip_jpeg_metadata: bool => Bool,
     /// Under best-effort mode, also remove most non-essential JPEG APP markers.
-    pub aggressive_jpeg_app_scrub: bool,
+    pub aggressive_jpeg_app_scrub: bool => Bool,
     /// Remove embedded files / associated files.
-    pub remove_attachments: bool,
+    pub remove_attachments: bool => Bool,
     /// Remove document JavaScript and dangerous automatic actions.
-    pub remove_active_content: bool,
+    pub remove_active_content: bool => Bool,
     /// Remove signature values/certificates. Rewriting invalidates signatures anyway.
-    pub remove_signatures: bool,
+    pub remove_signatures: bool => Bool,
     /// Potentially changes interactive form state; off by default.
-    pub remove_form_values: bool,
+    pub remove_form_values: bool => Bool,
+}
 }
 
 impl Default for PrivacyConfig {
@@ -309,6 +306,8 @@ impl Default for PrivacyConfig {
     }
 }
 
+crate::config_schema::config_struct! {
+    group "Hidden text";
 /// User-selectable handling for text that is present in PDF content streams
 /// but not visible in the default page appearance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -317,11 +316,12 @@ pub struct HiddenTextPolicy {
     /// Remove every finding in these semantic categories unless an explicit
     /// per-finding override says to keep it.
     #[serde(default)]
-    pub remove_categories: BTreeSet<HiddenTextCategory>,
+    pub remove_categories: BTreeSet<HiddenTextCategory> => Categories,
     /// Per-finding decisions keyed by [`HiddenTextFinding::id`]. These take
     /// precedence over category defaults.
     #[serde(default)]
-    pub overrides: BTreeMap<String, HiddenTextAction>,
+    pub overrides: BTreeMap<String, HiddenTextAction> => Overrides,
+}
 }
 
 impl HiddenTextPolicy {
@@ -387,49 +387,48 @@ fn default_flate_workers() -> NonZeroUsize {
     }
 }
 
+crate::config_schema::config_struct! {
+    group "General";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "top-level configuration exposes independent user-selectable feature switches"
-)]
 /// Complete configuration for one optimization run.
 pub struct Config {
     #[serde(default)]
     /// Semantic-preservation policy applied before privacy cleanup.
-    pub preservation: PreservationConfig,
+    pub preservation: PreservationConfig => nested,
     /// Optional override for the effective-PPI limit used by print raster
     /// downsampling. `None` uses the profile's image-policy default.
     #[serde(default)]
-    pub max_image_ppi: Option<u16>,
+    pub max_image_ppi: Option<u16> => OptionalPpi,
     /// Raster-image optimization policy.
-    pub image_policy: ImagePolicy,
+    pub image_policy: ImagePolicy => nested,
     /// Optional structural raster-layout normalization (crop/join/fragment reconstruction).
     #[serde(default)]
-    pub raster_layout: RasterLayoutConfig,
+    pub raster_layout: RasterLayoutConfig => nested,
     /// Privacy-cleanup policy applied after preservation transforms.
-    pub privacy: PrivacyConfig,
+    pub privacy: PrivacyConfig => nested,
     /// Policy for text that is present in content streams but invisible in the default appearance.
-    pub hidden_text: HiddenTextPolicy,
+    pub hidden_text: HiddenTextPolicy => nested,
     /// Remove self-contained diagonal watermark text. Text at least 24 pt is removed directly;
     /// 20–24 pt text is removed only when the same payload repeats at least three times on a page.
     #[serde(default)]
-    pub remove_large_diagonal_text: bool,
+    pub remove_large_diagonal_text: bool => Bool,
     /// Remove exact repeated text/XObject paints that occur at roughly the same page position
     /// on every page, or on every page after the first. Explicit semantic cleanup; off by default.
     #[serde(default)]
-    pub remove_repeated_page_objects: bool,
+    pub remove_repeated_page_objects: bool => Bool,
     /// Primary optimization objective used when size and display-list simplicity conflict.
     #[serde(default)]
-    pub optimization_goal: OptimizationGoal,
+    pub optimization_goal: OptimizationGoal => Choice,
     /// Maximum number of persistent workers used for independent whole-stream Flate compression.
     /// WASM always uses one worker; native defaults to the available parallelism capped at four.
     #[serde(default = "default_flate_workers")]
-    pub flate_workers: NonZeroUsize,
+    pub flate_workers: NonZeroUsize => Integer(1, usize::MAX as u64),
     /// Replace eligible large `/ICCBased` color spaces with their declared Device alternate.
     /// This intentionally drops embedded color-management transforms and is therefore lossy.
     #[serde(default)]
-    pub elide_icc_profiles_to_alternate: bool,
+    pub elide_icc_profiles_to_alternate: bool => Bool,
+}
 }
 
 impl Config {
