@@ -92,6 +92,11 @@ overwriting an existing path; enter a new destination when saving again.
   controls cycle every distinct matching occurrence in encounter order,
   retaining the exact source byte range; following source from a selected
   paint retains that occurrence rather than silently selecting the first.
+  The same cached page also owns a bounding-volume hierarchy for canvas
+  selection. It prunes unrelated geometry before exact outline/clip tests
+  and renderer-verified visible contribution checks. Unknown bounds remain
+  eligible for visible picking, and the antialias margin and topmost-first
+  ordering are unchanged.
   Literal and hexadecimal byte searches in both the source and binary payload
   panes run on the worker over immutable byte snapshots, with cooperative
   cancellation between bounded overlapping search chunks. A new query,

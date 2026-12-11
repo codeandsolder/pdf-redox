@@ -684,24 +684,12 @@ fn pick_with(
     // Broadphase only: do not discard antialiased edge pixels or transparent
     // image pixels based on outline winding. The renderer is the final arbiter.
     let radius = 2.0 / request.tile.density();
-    let candidates: Vec<_> = inspection
-        .nodes
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, node)| {
-            node.address.is_some()
-                && node.kind != pdf_redox::inspection::PaintKind::InvisibleText
-                && node
-                    .bounds
-                    .is_none_or(|bounds| bounds.inflate(radius, radius).contains(request.point))
-        })
-        .collect();
+    let candidates = inspection.visible_candidates(request.point, radius);
     let start = request
         .previous
-        .and_then(|id| candidates.iter().position(|(index, _)| *index == id))
+        .and_then(|id| candidates.iter().position(|index| *index == id))
         .map_or(0, |i| i + 1);
-    for &(id, node) in candidates
+    for &id in candidates
         .iter()
         .skip(start)
         .chain(candidates.iter().take(start))
@@ -709,7 +697,7 @@ fn pick_with(
         if !request.ticket.is_current() {
             return Ok(None);
         }
-        let Some(address) = &node.address else {
+        let Some(address) = &inspection.nodes[id].address else {
             continue;
         };
         if sample(Some(address))? != base_pixel {

@@ -247,28 +247,28 @@ impl PageInspection {
     /// and clipping paths, not final composited opacity or image alpha samples.
     #[must_use = "the result identifies the paint nodes under the point"]
     pub fn hit_test(&self, point: Point, include_invisible: bool) -> Vec<usize> {
-        self.nodes
-            .iter()
-            .enumerate()
+        (0..self.nodes.len())
             .rev()
-            .filter_map(|(id, node)| {
-                if node.kind.is_scope()
-                    || (!include_invisible && node.kind == PaintKind::InvisibleText)
-                    || !node.bounds.is_some_and(|bounds| bounds.contains(point))
-                    || !node.shapes.iter().any(|shape| shape.contains(point))
-                    || !node.clips.iter().all(|clip| {
-                        self.nodes[*clip]
-                            .shapes
-                            .iter()
-                            .any(|shape| shape.contains(point))
-                    })
-                {
-                    None
-                } else {
-                    Some(id)
-                }
-            })
+            .filter(|&id| self.paint_contains(id, point, include_invisible))
             .collect()
+    }
+
+    /// Exact outline and clipping test for a single paint candidate. This
+    /// does not test final composited opacity or image alpha samples.
+    #[must_use = "the result determines whether this paint contains the point"]
+    pub fn paint_contains(&self, id: usize, point: Point, include_invisible: bool) -> bool {
+        self.nodes.get(id).is_some_and(|node| {
+            !node.kind.is_scope()
+                && (include_invisible || node.kind != PaintKind::InvisibleText)
+                && node.bounds.is_some_and(|bounds| bounds.contains(point))
+                && node.shapes.iter().any(|shape| shape.contains(point))
+                && node.clips.iter().all(|clip| {
+                    self.nodes[*clip]
+                        .shapes
+                        .iter()
+                        .any(|shape| shape.contains(point))
+                })
+        })
     }
 }
 

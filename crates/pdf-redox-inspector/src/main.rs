@@ -6,6 +6,7 @@ mod hidden_review;
 mod report_view;
 mod session_io;
 mod source_paints;
+mod spatial_paints;
 mod state;
 mod tiles;
 mod ui;
