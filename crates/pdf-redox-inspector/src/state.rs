@@ -107,7 +107,7 @@ pub struct State {
     pub show_inspector: bool,
     pub status: String,
     pub busy: bool,
-    rendering: Option<RenderKey>,
+    rendering: Option<(RenderKey, InteractionTicket)>,
     rendered: Option<RenderKey>,
     render_errors: RenderErrors,
     pub tab: Tab,
@@ -222,6 +222,7 @@ impl State {
             return;
         }
         self.cancel_backlink_scan();
+        self.cancel_render();
         self.status = format!("Opening {}…", path.display());
         self.busy = self.send(Request::Open(side, path));
     }
@@ -233,6 +234,7 @@ impl State {
         match self.config.config() {
             Ok(config) => {
                 self.cancel_backlink_scan();
+                self.cancel_render();
                 "Optimizing…".clone_into(&mut self.status);
                 self.busy = self.send(Request::Optimize(Box::new(config)));
             }
@@ -347,6 +349,7 @@ impl State {
 
     pub fn set_mode(&mut self, mode: ComparisonMode) {
         if self.mode != mode {
+            self.cancel_render();
             self.mode = mode;
             self.difference = None;
             self.rendered = None;
@@ -422,8 +425,14 @@ impl State {
         })
     }
 
+    fn cancel_render(&self) {
+        if let Some((_, ticket)) = &self.rendering {
+            ticket.cancel();
+        }
+    }
+
     pub fn schedule(&mut self) {
-        if self.busy || self.rendering.is_some() || self.count() == 0 {
+        if self.busy || self.count() == 0 {
             return;
         }
         let key = RenderKey {
@@ -431,8 +440,29 @@ impl State {
             difference: self.mode == ComparisonMode::Difference,
             tiles: self.tile_requests(),
         };
-        if self.rendered.as_ref() != Some(&key) && self.send(Request::Render(key.clone())) {
-            self.rendering = Some(key);
+        if let Some((pending, ticket)) = &self.rendering {
+            // Keep overlapping work useful while panning. A different page,
+            // sampling mode or disjoint viewport no longer needs those tiles.
+            if pending != &key
+                && (pending.page != key.page
+                    || pending.difference != key.difference
+                    || !pending
+                        .tiles
+                        .iter()
+                        .zip(&key.tiles)
+                        .any(|(old, new)| old.iter().any(|tile| new.contains(tile))))
+            {
+                ticket.cancel();
+            }
+            // One outstanding request. Its terminal reply coalesces all
+            // intermediate camera updates into the latest viewport.
+            return;
+        }
+        if self.rendered.as_ref() != Some(&key) {
+            let ticket = InteractionTicket::default();
+            if self.send(Request::Render(key.clone(), ticket.clone())) {
+                self.rendering = Some((key, ticket));
+            }
         }
     }
 
@@ -1049,6 +1079,7 @@ impl State {
     }
 
     fn invalidate_page(&mut self) {
+        self.cancel_render();
         self.pages = [None, None];
         self.difference = None;
         self.rendered = None;
@@ -1115,8 +1146,24 @@ impl State {
         }
     }
 
+    fn finish_render(&mut self, key: &RenderKey) -> bool {
+        if self
+            .rendering
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == key)
+        {
+            self.rendering
+                .take()
+                .is_some_and(|(_, ticket)| ticket.is_current())
+        } else {
+            false
+        }
+    }
+
     fn receive_render(&mut self, key: RenderKey, result: crate::worker::RenderResult) {
-        self.rendering = None;
+        if !self.finish_render(&key) {
+            return;
+        }
         let crate::worker::RenderResult {
             pages,
             difference,
@@ -1172,6 +1219,9 @@ impl State {
                 self.invalidate();
             }
             Reply::Rendered(key, result) => self.receive_render(key, *result),
+            Reply::RenderCancelled(key) => {
+                self.finish_render(&key);
+            }
             Reply::Object(ticket, side, id, result) => {
                 if ticket.is_current() && side == self.active && Some(id) == self.object {
                     match result {
@@ -1275,7 +1325,7 @@ mod tests {
         assert_eq!(state.save_path, "original.optimized.pdf");
         state.save_path = "export.pdf".to_owned();
         state.save();
-        assert!(matches!(rx.try_recv()?, Request::Render(_)));
+        assert!(matches!(rx.try_recv()?, Request::Render(_, _)));
         assert!(
             matches!(rx.try_recv()?, Request::Save(path) if path == std::path::Path::new("export.pdf"))
         );
@@ -1604,7 +1654,7 @@ mod tests {
         ];
         state.canvas_size = Size::new(1200.0, 800.0);
         state.set_mode(ComparisonMode::Difference);
-        let Request::Render(key) = rx.try_recv()? else {
+        let Request::Render(key, _) = rx.try_recv()? else {
             return Err("expected comparison render request".into());
         };
         assert!(key.difference);
@@ -1644,7 +1694,7 @@ mod tests {
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
     ) -> Result<RenderKey, Box<dyn std::error::Error>> {
         match rx.try_recv()? {
-            Request::Render(key) => Ok(key),
+            Request::Render(key, _) => Ok(key),
             _ => Err("expected render request".into()),
         }
     }
@@ -1674,6 +1724,74 @@ mod tests {
         state.receive(Reply::Rendered(second, empty_render_result()));
         let revisited = next_render(&mut rx)?;
         assert_eq!(revisited, first);
+        Ok(())
+    }
+
+    #[test]
+    fn obsolete_renders_cancel_and_coalesce_to_latest_view()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let Request::Render(first, ticket) = rx.try_recv()? else {
+            return Err("expected render".into());
+        };
+        state.go(1);
+        assert!(!ticket.is_current());
+        state.go(0);
+        state.go(1);
+        assert!(rx.try_recv().is_err(), "only one render may be outstanding");
+        state.receive(Reply::RenderCancelled(first));
+        let Request::Render(latest, ticket) = rx.try_recv()? else {
+            return Err("expected replacement render".into());
+        };
+        assert_eq!(latest.page, 1);
+        assert!(ticket.is_current());
+        state.set_mode(ComparisonMode::Difference);
+        assert!(!ticket.is_current());
+        state.receive(Reply::Rendered(latest, empty_render_result()));
+        let Request::Render(comparison, current) = rx.try_recv()? else {
+            return Err("expected registered render".into());
+        };
+        assert!(comparison.difference);
+        assert!(current.is_current());
+        state.receive(Reply::Rendered(comparison, empty_render_result()));
+        assert!(!state.render_pending());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_pan_keeps_useful_render_work() -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let Request::Render(initial, _) = rx.try_recv()? else {
+            return Err("expected render".into());
+        };
+        state.receive(Reply::Rendered(initial, empty_render_result()));
+        state.camera.zoom = 8.0;
+        state.schedule();
+        let Request::Render(zoomed, ticket) = rx.try_recv()? else {
+            return Err("expected zoomed render".into());
+        };
+        let tile = *zoomed.tiles[0].first().ok_or("no visible tile")?;
+        let span = tile.rect().width();
+        state.camera.pan.x += span / 2.0;
+        state.schedule();
+        assert!(ticket.is_current(), "overlapping tiles remain useful");
+        assert!(rx.try_recv().is_err());
+        state.camera.pan.x += 10_000.0;
+        state.schedule();
+        assert!(!ticket.is_current(), "disjoint view cancels old work");
+        state.receive(Reply::RenderCancelled(zoomed));
+        let Request::Render(latest, _) = rx.try_recv()? else {
+            return Err("expected latest viewport".into());
+        };
+        assert_eq!(latest.tiles[0], [] as [tiles::TileKey; 0]);
         Ok(())
     }
 
@@ -1878,7 +1996,7 @@ mod tests {
         });
         state.set_tab(Tab::Hidden);
         state.schedule();
-        let Request::Render(key) = rx.try_recv()? else {
+        let Request::Render(key, _) = rx.try_recv()? else {
             return Err("expected render request".into());
         };
         state.reveal_hidden(0);

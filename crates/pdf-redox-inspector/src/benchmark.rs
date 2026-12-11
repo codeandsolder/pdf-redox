@@ -116,22 +116,24 @@ fn sample(
         let (reference, ms) = timed(|| standalone(document, index, &keys));
         baseline.push(ms);
         document.tiles.clear();
-        let (actual, ms) = timed(|| render(document, index, &keys, None));
+        let (actual, ms) = timed(|| render(document, index, &keys, None, || true));
         let actual = actual?.ok_or("No page")?;
         grouped.push(ms);
         for (reference, (_, actual)) in reference.iter().zip(&actual.tiles) {
             differences.compare(reference, actual);
         }
-        let (warm, ms) = timed(|| render(document, index, &keys, None));
+        let (warm, ms) = timed(|| render(document, index, &keys, None, || true));
         std::hint::black_box(warm?);
         cached.push(ms);
     }
-    let original = render(document, index, &keys, None)?.ok_or("No page")?;
+    let original = render(document, index, &keys, None, || true)?.ok_or("No page")?;
     let mut comparison_cache = super::difference::DifferenceCache::default();
-    let (cold, difference_cold_ms) = timed(|| comparison_cache.build(&original, &original));
-    let (warm, difference_cached_ms) = timed(|| comparison_cache.build(&original, &original));
-    let cold = cold?;
-    let warm = warm?;
+    let (cold, difference_cold_ms) =
+        timed(|| comparison_cache.build(&original, &original, || true));
+    let (warm, difference_cached_ms) =
+        timed(|| comparison_cache.build(&original, &original, || true));
+    let cold = cold?.ok_or("comparison cancelled")?;
+    let warm = warm?.ok_or("comparison cancelled")?;
     if cold.stats != warm.stats {
         return Err("Cached comparison changed sample statistics".to_owned());
     }
@@ -146,13 +148,13 @@ fn sample(
         .collect();
     let (reference, baseline_pan_ms) = timed(|| standalone(document, index, &pan_new));
     std::hint::black_box(reference);
-    let (panned, pan_ms) = timed(|| render(document, index, &pan_keys, None));
+    let (panned, pan_ms) = timed(|| render(document, index, &pan_keys, None, || true));
     let panned = panned?.ok_or("No panned page")?;
     let (uncached, difference_uncached_pan_ms) =
-        timed(|| super::difference::DifferenceCache::default().build(&panned, &panned));
-    let (reused, difference_pan_ms) = timed(|| comparison_cache.build(&panned, &panned));
-    let uncached = uncached?;
-    let reused = reused?;
+        timed(|| super::difference::DifferenceCache::default().build(&panned, &panned, || true));
+    let (reused, difference_pan_ms) = timed(|| comparison_cache.build(&panned, &panned, || true));
+    let uncached = uncached?.ok_or("comparison cancelled")?;
+    let reused = reused?.ok_or("comparison cancelled")?;
     if uncached.stats != reused.stats {
         return Err("Panned comparison changed sample statistics".to_owned());
     }

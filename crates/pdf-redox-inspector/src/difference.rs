@@ -231,7 +231,8 @@ impl DifferenceCache {
         &mut self,
         before: &RenderedPage,
         after: &RenderedPage,
-    ) -> Result<RenderedDifference, String> {
+        mut current: impl FnMut() -> bool,
+    ) -> Result<Option<RenderedDifference>, String> {
         let extents = [before.inspection.extent, after.inspection.extent];
         let before_tiles: HashMap<_, _> = before
             .tiles
@@ -250,24 +251,29 @@ impl DifferenceCache {
                 .map(|(key, _)| *key)
                 .filter(|key| !before_tiles.contains_key(key)),
         );
-        let mut stats = DifferenceStats::default();
-        let tiles = keys
-            .map(|key| {
+        let result = (|| {
+            let mut stats = DifferenceStats::default();
+            let mut tiles = Vec::new();
+            for key in keys {
+                if !current() {
+                    return Ok(None);
+                }
                 let images = [
                     before_tiles.get(&key).copied(),
                     after_tiles.get(&key).copied(),
                 ];
                 let (image, tile_stats) = self.tile(key, extents, images)?;
                 stats.accumulate(tile_stats);
-                Ok((key, image))
-            })
-            .collect::<Result<Vec<_>, String>>();
+                tiles.push((key, image));
+            }
+            Ok(current().then_some(RenderedDifference {
+                extent: extents[0].union(extents[1]),
+                tiles,
+                stats,
+            }))
+        })();
         self.trim();
-        Ok(RenderedDifference {
-            extent: extents[0].union(extents[1]),
-            tiles: tiles?,
-            stats,
-        })
+        result
     }
 }
 
@@ -303,7 +309,9 @@ mod tests {
         let before = page(extent, vec![(left, black.clone()), (right, black.clone())]);
         let after = page(extent, vec![(left, black.clone()), (right, red.clone())]);
         let mut cache = DifferenceCache::default();
-        let first = cache.build(&before, &after)?;
+        let first = cache
+            .build(&before, &after, || true)?
+            .ok_or("comparison cancelled")?;
         assert_eq!(
             first.stats,
             DifferenceStats {
@@ -314,7 +322,9 @@ mod tests {
                 max_delta: 255,
             }
         );
-        let warm = cache.build(&before, &after)?;
+        let warm = cache
+            .build(&before, &after, || true)?
+            .ok_or("comparison cancelled")?;
         assert_eq!(warm.stats, first.stats);
         let ids = |result: &RenderedDifference| {
             result
@@ -326,18 +336,24 @@ mod tests {
         assert_eq!(ids(&warm), ids(&first));
         let before_pan = page(extent, vec![(right, black.clone())]);
         let after_pan = page(extent, vec![(right, red)]);
-        let panned = cache.build(&before_pan, &after_pan)?;
+        let panned = cache
+            .build(&before_pan, &after_pan, || true)?
+            .ok_or("comparison cancelled")?;
         assert_eq!(panned.stats.compared, 1024);
         assert_eq!(panned.stats.changed, 1024);
         assert_eq!(ids(&panned), [first.tiles[1].1.image.data.id()]);
 
         let replaced = page(extent, vec![(right, black.clone())]);
-        let equal = cache.build(&before_pan, &replaced)?;
+        let equal = cache
+            .build(&before_pan, &replaced, || true)?
+            .ok_or("comparison cancelled")?;
         assert_eq!(equal.stats.changed, 0);
         assert_eq!(equal.stats.max_delta, 0);
         assert_ne!(ids(&equal), ids(&panned));
         let shortened = page(Rect::new(0.0, 0.0, 700.0, 2.0), vec![(right, black)]);
-        let resized = cache.build(&before_pan, &shortened)?;
+        let resized = cache
+            .build(&before_pan, &shortened, || true)?
+            .ok_or("comparison cancelled")?;
         assert_eq!(
             resized.stats,
             DifferenceStats {
@@ -350,13 +366,59 @@ mod tests {
         );
         assert_ne!(ids(&resized), ids(&equal));
         cache.clear();
-        let rebuilt = cache.build(&before_pan, &shortened)?;
+        let rebuilt = cache
+            .build(&before_pan, &shortened, || true)?
+            .ok_or("comparison cancelled")?;
         assert_eq!(rebuilt.stats, resized.stats);
         assert_ne!(ids(&rebuilt), ids(&resized));
         assert_eq!(
             rebuilt.tiles[0].1.image.data.data(),
             resized.tiles[0].1.image.data.data()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_comparison_reuses_completed_tile_without_counting_cancelled_history()
+    -> Result<(), String> {
+        let left = TileKey::at(0, 1.0, Point::ORIGIN);
+        let right = TileKey::at(0, 1.0, Point::new(512.0, 0.0));
+        let extent = Rect::new(0.0, 0.0, 1024.0, 2.0);
+        let black = image([0, 0, 0, 255]);
+        let red = image([255, 0, 0, 255]);
+        let before = page(extent, vec![(left, black.clone()), (right, black.clone())]);
+        let after = page(extent, vec![(left, black), (right, red)]);
+        let mut cache = DifferenceCache::default();
+        let mut calls = 0;
+        assert!(
+            cache
+                .build(&before, &after, || {
+                    calls += 1;
+                    calls == 1
+                })?
+                .is_none()
+        );
+        let cached = cache
+            .tiles
+            .get(&left)
+            .ok_or("completed comparison lost")?
+            .image
+            .image
+            .data
+            .id();
+        let resumed = cache
+            .build(&before, &after, || true)?
+            .ok_or("comparison cancelled")?;
+        assert_eq!(resumed.tiles[0].1.image.data.id(), cached);
+        assert_eq!(resumed.stats.compared, 2048);
+        assert_eq!(resumed.stats.changed, 1024);
+        let reference = DifferenceCache::default()
+            .build(&before, &after, || true)?
+            .ok_or("comparison cancelled")?;
+        assert_eq!(resumed.stats, reference.stats);
+        for ((_, actual), (_, expected)) in resumed.tiles.iter().zip(&reference.tiles) {
+            assert_eq!(actual.image.data.data(), expected.image.data.data());
+        }
         Ok(())
     }
 
@@ -374,24 +436,58 @@ mod tests {
         let mut cache = DifferenceCache::default();
         let first = page_at(0);
         let second = page_at(1);
-        let first_id = cache.build(&first, &first)?.tiles[0].1.image.data.id();
-        let second_id = cache.build(&second, &second)?.tiles[0].1.image.data.id();
+        let first_id = cache
+            .build(&first, &first, || true)?
+            .ok_or("comparison cancelled")?
+            .tiles[0]
+            .1
+            .image
+            .data
+            .id();
+        let second_id = cache
+            .build(&second, &second, || true)?
+            .ok_or("comparison cancelled")?
+            .tiles[0]
+            .1
+            .image
+            .data
+            .id();
         for index in 2..CACHE_TILES {
             let current = page_at(index);
-            cache.build(&current, &current)?;
+            cache
+                .build(&current, &current, || true)?
+                .ok_or("comparison cancelled")?;
         }
         assert_eq!(
-            cache.build(&first, &first)?.tiles[0].1.image.data.id(),
+            cache
+                .build(&first, &first, || true)?
+                .ok_or("comparison cancelled")?
+                .tiles[0]
+                .1
+                .image
+                .data
+                .id(),
             first_id
         );
         let next = page_at(CACHE_TILES);
-        cache.build(&next, &next)?;
+        cache
+            .build(&next, &next, || true)?
+            .ok_or("comparison cancelled")?;
         assert_eq!(cache.tiles.len(), CACHE_TILES);
         assert_eq!(
-            cache.build(&first, &first)?.tiles[0].1.image.data.id(),
+            cache
+                .build(&first, &first, || true)?
+                .ok_or("comparison cancelled")?
+                .tiles[0]
+                .1
+                .image
+                .data
+                .id(),
             first_id
         );
-        let rebuilt = cache.build(&second, &second)?;
+        let rebuilt = cache
+            .build(&second, &second, || true)?
+            .ok_or("comparison cancelled")?;
         assert_ne!(rebuilt.tiles[0].1.image.data.id(), second_id);
         assert_eq!(rebuilt.stats.compared, 4);
         assert_eq!(rebuilt.stats.changed, 0);
