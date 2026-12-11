@@ -61,34 +61,40 @@ fn draw_overlays(
     side: Side,
     viewport: Rect,
 ) {
-    if !(state.colors
-        || state.geometry_only
-        || state.bounds
-        || side == state.active && (state.selection.is_some() || state.object.is_some()))
-    {
+    let all = state.colors || state.geometry_only || state.bounds;
+    let inspection = &rendered.inspection;
+    let selected = if side == state.active {
+        match state.tab {
+            Tab::Paint | Tab::Content => state.selection.as_slice(),
+            Tab::Objects => state
+                .object
+                .map_or(&[][..], |object| inspection.object_nodes(object)),
+            _ => &[],
+        }
+    } else {
+        &[]
+    };
+    if !all && selected.is_empty() {
         return;
     }
     let visible = transform.inverse().transform_rect_bbox(viewport);
-    for (id, node) in rendered.inspection.nodes.iter().enumerate() {
-        if node.bounds.is_some_and(|bounds| !bounds.overlaps(visible)) {
+    // In ordinary raster mode there is no reason to walk the entire page
+    // just to highlight one paint or the uses of one COS object.
+    let visible_nodes;
+    let candidates = if all {
+        visible_nodes = inspection.overlay_nodes(visible);
+        visible_nodes.as_slice()
+    } else {
+        selected
+    };
+    for &id in candidates {
+        let Some(node) = inspection.nodes.get(id) else {
+            continue;
+        };
+        if !all && node.bounds.is_some_and(|bounds| !bounds.overlaps(visible)) {
             continue;
         }
-        let selected = side == state.active
-            && (matches!(state.tab, Tab::Paint | Tab::Content) && state.selection == Some(id)
-                || state.tab == Tab::Objects
-                    && state.object.is_some()
-                    && (state.object == node.source
-                        || state
-                            .object
-                            .is_some_and(|object| node.resources.contains(&object))
-                        || node
-                            .origins
-                            .iter()
-                            .any(|origin| origin.object == state.object)
-                        || node
-                            .invocation
-                            .iter()
-                            .any(|frame| frame.source.object.map(Into::into) == state.object)));
+        let selected = selected.binary_search(&id).is_ok();
         if node.kind == PaintKind::InvisibleText && !state.invisible && !selected {
             continue;
         }

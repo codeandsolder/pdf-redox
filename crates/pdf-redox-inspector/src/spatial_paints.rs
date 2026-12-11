@@ -38,7 +38,6 @@ impl PaintBoundsIndex {
             page.nodes
                 .iter()
                 .enumerate()
-                .filter(|(_, node)| !node.kind.is_scope())
                 .map(|(id, node)| (id, node.bounds)),
         )
     }
@@ -80,15 +79,30 @@ impl PaintBoundsIndex {
             result.extend_from_slice(&self.unbounded);
         }
         if let Some(root) = self.root {
-            self.collect(root, point, radius, &mut result);
+            self.collect(
+                root,
+                &|bounds| bounds.inflate(radius, radius).contains(point),
+                &mut result,
+            );
         }
         result.sort_unstable_by_key(|&id| Reverse(id));
         result
     }
 
-    fn collect(&self, index: usize, point: Point, radius: f64, result: &mut Vec<usize>) {
+    /// Overlay culling includes scopes, degenerate rectangles touching the
+    /// viewport, and unknown bounds, in original painter order.
+    pub fn overlapping(&self, viewport: Rect) -> Vec<usize> {
+        let mut result = self.unbounded.clone();
+        if let Some(root) = self.root {
+            self.collect(root, &|bounds| bounds.overlaps(viewport), &mut result);
+        }
+        result.sort_unstable();
+        result
+    }
+
+    fn collect(&self, index: usize, intersects: &impl Fn(Rect) -> bool, result: &mut Vec<usize>) {
         let branch = &self.branches[index];
-        if !branch.bounds.inflate(radius, radius).contains(point) {
+        if !intersects(branch.bounds) {
             return;
         }
         match &branch.children {
@@ -96,13 +110,13 @@ impl PaintBoundsIndex {
                 result.extend(
                     self.entries[range.clone()]
                         .iter()
-                        .filter(|entry| entry.bounds.inflate(radius, radius).contains(point))
+                        .filter(|entry| intersects(entry.bounds))
                         .map(|entry| entry.paint),
                 );
             }
             Children::Branch(children) => {
                 for &child in children {
-                    self.collect(child, point, radius, result);
+                    self.collect(child, intersects, result);
                 }
             }
         }

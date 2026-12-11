@@ -96,7 +96,11 @@ overwriting an existing path; enter a new destination when saving again.
   selection. It prunes unrelated geometry before exact outline/clip tests
   and renderer-verified visible contribution checks. Unknown bounds remain
   eligible for visible picking, and the antialias margin and topmost-first
-  ordering are unchanged.
+  ordering are unchanged. Overlay drawing queries the same hierarchy for
+  the visible viewport, including scopes and unknown bounds. Highlight-only
+  mode visits just the selected paint or indexed uses of the selected COS
+  object, retaining painter order. Revealing a paint reuses the visible tree
+  rows unless filtering or expansion actually changes them.
   Literal and hexadecimal byte searches in both the source and binary payload
   panes run on the worker over immutable byte snapshots, with cooperative
   cancellation between bounded overlapping search chunks. A new query,

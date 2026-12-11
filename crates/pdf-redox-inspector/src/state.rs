@@ -827,13 +827,16 @@ impl State {
         self.tab = Tab::Paint;
         // A selected COS object is independent of page paint selection.
         if reveal {
+            let mut rows_changed = changed_tab || !self.query.is_empty() || self.rows.is_empty();
             while let Some(p) = parent {
-                self.collapsed.remove(&p);
+                rows_changed |= self.collapsed.remove(&p);
                 parent = page.inspection.nodes[p].parent;
             }
             self.query.clear();
-            self.refresh();
-            self.jump = self.rows.iter().position(|(row, _)| *row == id);
+            if rows_changed {
+                self.refresh();
+            }
+            self.jump = self.rows.binary_search_by_key(&id, |(row, _)| *row).ok();
             self.jump_revision = self.jump_revision.wrapping_add(1);
         } else if changed_tab {
             self.query.clear();
