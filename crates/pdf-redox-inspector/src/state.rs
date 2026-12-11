@@ -1115,7 +1115,7 @@ impl State {
         &mut self,
         ticket: &InteractionTicket,
         target: SearchTarget,
-        search: ByteSearch,
+        search: &ByteSearch,
         result: Result<Option<std::ops::Range<usize>>, &'static str>,
     ) {
         if !ticket.is_current() || self.searching != Some(target) {
@@ -1169,10 +1169,10 @@ impl State {
             }
             Ok(None) => match target {
                 SearchTarget::Source => {
-                    "No matching bytes in this decoded stream".clone_into(&mut self.status)
+                    "No matching bytes in this decoded stream".clone_into(&mut self.status);
                 }
                 SearchTarget::Payload => {
-                    "No matching bytes in this stream representation".clone_into(&mut self.status)
+                    "No matching bytes in this stream representation".clone_into(&mut self.status);
                 }
             },
             Err(error) => error.clone_into(&mut self.status),
@@ -1671,7 +1671,7 @@ impl State {
                 self.receive_content_index(&ticket, &bytes, index);
             }
             Reply::SearchCompleted(ticket, target, search, result) => {
-                self.receive_byte_search(&ticket, target, search, result);
+                self.receive_byte_search(&ticket, target, &search, result);
             }
             Reply::Picked(ticket, side, page, result) => {
                 if ticket.is_current() && side == self.active && page == self.page {

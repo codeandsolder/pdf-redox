@@ -1072,6 +1072,32 @@ fn source_occurrence_controls(s: &State) -> View {
     .boxed()
 }
 
+fn source_search_controls(s: &State) -> View {
+    flex_col((
+        text_input(s.query.clone(), State::set_source_query).on_enter(|s, query| {
+            s.set_source_query(query);
+            s.find_content(SearchDirection::Forward);
+        }),
+        flex_row((
+            text_button("Find previous", |s: &mut State| {
+                s.find_content(SearchDirection::Backward);
+            })
+            .disabled(s.query.is_empty() || s.content.is_none() || s.byte_search_pending())
+            .flex(1.0),
+            text_button("Find next", |s: &mut State| {
+                s.find_content(SearchDirection::Forward);
+            })
+            .disabled(s.query.is_empty() || s.content.is_none() || s.byte_search_pending())
+            .flex(1.0),
+        ))
+        .gap(4.px()),
+        byte_search_progress(s),
+        prose("Literal text or hex: bytes (e.g. hex: 42 49)"),
+    ))
+    .gap(3.px())
+    .boxed()
+}
+
 fn content_panel(s: &State) -> View {
     let rows = s
         .content
@@ -1114,25 +1140,7 @@ fn content_panel(s: &State) -> View {
                 .disabled(stream + 1 >= streams.len()),
         )),
         prose(stream_info),
-        text_input(s.query.clone(), State::set_source_query).on_enter(|s, query| {
-            s.set_source_query(query);
-            s.find_content(SearchDirection::Forward);
-        }),
-        flex_row((
-            text_button("Find previous", |s: &mut State| {
-                s.find_content(SearchDirection::Backward);
-            })
-            .disabled(s.query.is_empty() || s.content.is_none() || s.byte_search_pending())
-            .flex(1.0),
-            text_button("Find next", |s: &mut State| {
-                s.find_content(SearchDirection::Forward);
-            })
-            .disabled(s.query.is_empty() || s.content.is_none() || s.byte_search_pending())
-            .flex(1.0),
-        ))
-        .gap(4.px()),
-        byte_search_progress(s),
-        prose("Literal text or hex: bytes (e.g. hex: 42 49)"),
+        source_search_controls(s),
         checkbox("Hex bytes", hex, State::content_hex).disabled(
             !s.content
                 .as_ref()

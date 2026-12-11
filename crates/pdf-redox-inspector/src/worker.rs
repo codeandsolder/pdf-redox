@@ -872,22 +872,23 @@ impl Worker {
             .map(|doc| &doc.source)
     }
 
+    fn render_view(&mut self, key: RenderKey, ticket: &InteractionTicket) -> Reply {
+        match render_documents(
+            &mut self.documents,
+            &mut self.comparison_cache,
+            &key,
+            ticket,
+        ) {
+            Some(result) => Reply::Rendered(key, Box::new(result)),
+            None => Reply::RenderCancelled(key),
+        }
+    }
+
     fn dispatch(&mut self, request: Request) -> Option<Reply> {
         Some(match request {
             Request::Open(side, path) => self.open_document(side, path),
             Request::Optimize(config) => self.optimize_document(config),
-            Request::Render(key, ticket) => {
-                let result = render_documents(
-                    &mut self.documents,
-                    &mut self.comparison_cache,
-                    &key,
-                    &ticket,
-                );
-                match result {
-                    Some(result) => Reply::Rendered(key, Box::new(result)),
-                    None => Reply::RenderCancelled(key),
-                }
-            }
+            Request::Render(key, ticket) => self.render_view(key, &ticket),
             Request::Object(ticket, side, id) => {
                 let result = ticket.run(|| {
                     Some(

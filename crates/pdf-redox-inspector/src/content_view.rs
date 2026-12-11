@@ -488,8 +488,8 @@ mod tests {
             (SearchDirection::Forward, first_span.clone()),
             (SearchDirection::Forward, second_span.clone()),
             (SearchDirection::Forward, first_span.clone()),
-            (SearchDirection::Backward, second_span.clone()),
-            (SearchDirection::Backward, first_span.clone()),
+            (SearchDirection::Backward, second_span),
+            (SearchDirection::Backward, first_span),
         ] {
             let actual = view.search("abcde", direction)?;
             assert_eq!(actual, Some(expected.clone()));
