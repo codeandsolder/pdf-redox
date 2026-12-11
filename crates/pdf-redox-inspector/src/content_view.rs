@@ -115,8 +115,7 @@ impl ByteSearch {
     pub fn stream_matches(&self, stream: usize, bytes: &Arc<[u8]>) -> bool {
         self.streams
             .binary_search_by_key(&stream, |(id, _)| *id)
-            .ok()
-            .is_some_and(|index| Arc::ptr_eq(&self.streams[index].1, bytes))
+            .is_ok_and(|index| Arc::ptr_eq(&self.streams[index].1, bytes))
     }
 
     /// None means cancellation; Some(Ok(None)) is a completed search with
