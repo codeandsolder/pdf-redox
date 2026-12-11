@@ -222,7 +222,7 @@ fn finish_classic_pdf(
 /// page content are copied, and ordinary writer semantics apply to references,
 /// stream promotion and edited payloads. Used by consumers of immutable Hayro
 /// syntax APIs that need current overlay objects.
-pub(crate) fn write_value_snapshot<'a>(
+pub fn write_value_snapshot<'a>(
     document: &'a EditDocument,
     root: CurrentValue<'a>,
 ) -> Result<Vec<u8>> {

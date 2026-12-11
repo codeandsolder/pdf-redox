@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 mod font;
 mod outline;
 use font::{Direction, FontInfo, TextRun, build_fonts};
-pub(crate) use outline::FontSources;
+pub use outline::FontSources;
 use outline::OutlineFonts;
 
 const COVERAGE_THRESHOLD: f64 = 0.97;
@@ -223,7 +223,7 @@ impl PositionEvidence {
         !matches!(self, Self::Unknown)
     }
 
-    fn mark_estimated(&mut self) {
+    const fn mark_estimated(&mut self) {
         if self.known() {
             *self = Self::Estimated;
         }
@@ -477,7 +477,7 @@ enum TextClip {
 }
 
 impl TextClip {
-    fn include(&mut self, contribution: Self) {
+    const fn include(&mut self, contribution: Self) {
         if matches!(contribution, Self::Empty) {
             return;
         }
@@ -498,7 +498,7 @@ impl TextClip {
         };
     }
 
-    fn invalidate_geometry(&mut self) {
+    const fn invalidate_geometry(&mut self) {
         self.include(Self::UnreliableEmpty);
     }
 

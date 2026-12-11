@@ -34,7 +34,7 @@ enum ParameterPatch<T> {
 }
 
 impl<T: Copy> ParameterPatch<T> {
-    fn apply(self, parameter: &mut Option<T>) {
+    const fn apply(self, parameter: &mut Option<T>) {
         match self {
             Self::Unchanged => {}
             Self::Value(value) => *parameter = Some(value),
@@ -47,10 +47,10 @@ impl<T: Copy> ParameterPatch<T> {
     }
 }
 
-/// Geometry-affecting parameters of an ExtGState, independent of the
+/// Geometry-affecting parameters of an `ExtGState`, independent of the
 /// narrower supported-key set used by stencil rasterization.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct StrokePatch {
+pub struct StrokePatch {
     width: ParameterPatch<f64>,
     miter: ParameterPatch<f64>,
     cap: ParameterPatch<f64>,
@@ -59,7 +59,7 @@ pub(crate) struct StrokePatch {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct StrokeGeometry {
+pub struct StrokeGeometry {
     width: Option<f64>,
     miter: Option<f64>,
     cap: Option<f64>,
@@ -92,7 +92,7 @@ fn valid_style(value: f64) -> bool {
 }
 
 impl StrokeGeometry {
-    pub(crate) fn apply_operator(&mut self, operator: &[u8], value: Option<f64>) {
+    pub fn apply_operator(&mut self, operator: &[u8], value: Option<f64>) {
         match operator {
             b"w" => self.width = value.filter(|&value| valid_width(value)),
             b"M" => self.miter = value.filter(|&value| valid_miter(value)),
@@ -102,7 +102,7 @@ impl StrokeGeometry {
         }
     }
 
-    pub(crate) fn apply(&mut self, patch: StrokePatch) {
+    pub const fn apply(&mut self, patch: StrokePatch) {
         patch.width.apply(&mut self.width);
         patch.miter.apply(&mut self.miter);
         patch.cap.apply(&mut self.cap);
@@ -110,7 +110,7 @@ impl StrokeGeometry {
         patch.adjust.apply(&mut self.adjust);
     }
 
-    pub(crate) const fn invalidate(&mut self) {
+    pub const fn invalidate(&mut self) {
         *self = Self {
             width: None,
             miter: None,
@@ -125,7 +125,7 @@ impl StrokeGeometry {
     /// centerline. The support function of that disk under an affine
     /// transform is the Euclidean norm of each row of its linear part.
     /// Hairlines and automatic stroke adjustment depend on device pixels.
-    pub(crate) fn envelope(
+    pub fn envelope(
         self,
         bounds: crate::geometry::Rect,
         ctm: crate::geometry::Matrix,
@@ -190,7 +190,7 @@ pub struct ExtGStateSemantics {
     pub stroke_alpha: Option<PaintAlpha>,
     pub fill_alpha: Option<PaintAlpha>,
     pub font_override: bool,
-    pub(crate) stroke: StrokePatch,
+    pub stroke: StrokePatch,
     pub normal_blend: Option<bool>,
     pub no_soft_mask: Option<bool>,
     pub stroke_overprint_disabled: Option<bool>,

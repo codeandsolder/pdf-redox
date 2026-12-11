@@ -25,7 +25,7 @@ use std::{
 /// The syntax backing store must outlive the borrowed renderer fonts. Untouched
 /// indirect font graphs can use the original PDF; changed or direct bindings
 /// share one isolated snapshot of their current COS dependencies.
-pub(crate) struct FontSources<'doc> {
+pub struct FontSources<'doc> {
     document: &'doc EditDocument,
     original: BTreeMap<Vec<u8>, ObjectId>,
     changed: OwnedObject,
@@ -33,7 +33,7 @@ pub(crate) struct FontSources<'doc> {
 }
 
 impl<'doc> FontSources<'doc> {
-    pub(crate) fn new(document: &'doc EditDocument, resources: &OwnedDictionary) -> Result<Self> {
+    pub fn new(document: &'doc EditDocument, resources: &OwnedDictionary) -> Result<Self> {
         let mut original = BTreeMap::new();
         let mut changed = OwnedDictionary::new();
         if let Some(fonts) = resolved_dictionary(document, resources.get(b"Font".as_slice()))? {
