@@ -37,7 +37,8 @@ smallvec = "1.16"
 skera = "0.10"
 write-fonts = { version = "0.56", default-features = false, features = ["read"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+# Preserve binary64 values across JSON report and configuration round-trips.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 wasm-bindgen = "0.2"

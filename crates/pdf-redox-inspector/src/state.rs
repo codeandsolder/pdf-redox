@@ -1503,7 +1503,12 @@ mod tests {
         assert!(!state.busy);
 
         let fixture = crate::worker::tests::fixture()?;
-        let (_, report) = pdf_redox::optimize_pdf(&fixture, &original)?;
+        let (_, mut report) = pdf_redox::optimize_pdf(&fixture, &original)?;
+        // These representative measured timings lose a ULP in the default
+        // JSON parser; the exported report must preserve the original values.
+        report
+            .stage_timings_ms
+            .insert("round-trip precision".to_owned(), 0.110_780_999_999_999_99);
         let view = ReportView::new(&report)?;
         let expected = view.json.clone();
         state.report = Some(view);
