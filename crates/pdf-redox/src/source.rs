@@ -85,7 +85,7 @@ impl SourcePdf {
     }
 
     /// Lowercase SHA-256 of the exact immutable input bytes.
-    #[must_use]
+    #[must_use = "the digest binds settings to the exact source document"]
     pub fn sha256_hex(&self) -> String {
         crate::digest::sha256_hex(self.bytes())
     }
