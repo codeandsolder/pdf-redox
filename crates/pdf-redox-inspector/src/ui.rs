@@ -633,19 +633,19 @@ fn object_paint_use_row(s: &mut State, index: usize) -> View {
     let Some(&id) = s.object_paint_uses().get(index) else {
         return label("").boxed();
     };
-    let (Some(object), Some(node)) = (
-        s.object,
-        s.pages[s.active.index()]
-            .as_ref()
-            .and_then(|page| page.inspection.nodes.get(id)),
-    ) else {
+    let (Some(object), Some(page)) = (s.object, s.pages[s.active.index()].as_ref()) else {
+        return label("").boxed();
+    };
+    let Some(node) = page.inspection.nodes.get(id) else {
         return label("").boxed();
     };
     let side = s.active;
-    let page = s.page;
+    let snapshot = std::sync::Arc::downgrade(&page.inspection);
     flex_col((
         text_button(format!("{id} · {:?}", node.kind), move |s: &mut State| {
-            s.reveal_object_paint_use(side, page, object, id);
+            if let Some(inspection) = snapshot.upgrade() {
+                s.reveal_object_paint_use(side, &inspection, object, id);
+            }
         }),
         prose(node.label.clone()).text_color(tint(node.kind)),
     ))

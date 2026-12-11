@@ -650,15 +650,17 @@ impl State {
     pub fn reveal_object_paint_use(
         &mut self,
         side: Side,
-        page: usize,
+        inspection: &crate::source_paints::IndexedPage,
         object: ObjectId,
         id: usize,
     ) {
         if self.tab == Tab::Objects
             && matches!(self.object_detail, ObjectDetail::PaintUses)
             && self.active == side
-            && self.page == page
             && self.object == Some(object)
+            && self.pages[side.index()]
+                .as_ref()
+                .is_some_and(|page| std::ptr::eq(page.inspection.as_ref(), inspection))
             && self.object_paint_uses().binary_search(&id).is_ok()
         {
             self.close_object_detail();
@@ -2663,6 +2665,37 @@ mod tests {
             tiles: Vec::new(),
         });
         Ok(page)
+    }
+
+    #[test]
+    fn cos_page_use_navigation_reveals_exact_occurrence_and_rejects_old_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let old_page = install_repeated_form_page(&mut state)?;
+        let object = ObjectId::new(6, 0);
+        state.select_object(object);
+        state.show_object_paint_uses();
+        let id = state
+            .object_paint_uses()
+            .iter()
+            .copied()
+            .find(|&id| old_page.nodes[id].kind == pdf_redox::inspection::PaintKind::Vector)
+            .ok_or("missing Form paint")?;
+        let page = install_repeated_form_page(&mut state)?;
+        state.reveal_object_paint_use(Side::Before, &old_page, object, id);
+        assert!(matches!(state.object_detail, ObjectDetail::PaintUses));
+        assert!(state.selection.is_none());
+        state.reveal_object_paint_use(Side::Before, &page, object, id);
+        assert!(state.tab == Tab::Paint);
+        assert_eq!(state.selection, Some(id));
+        assert_eq!(state.object, Some(object));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
+        state.set_tab(Tab::Objects);
+        assert_eq!(state.object, Some(object));
+        Ok(())
     }
 
     #[test]
