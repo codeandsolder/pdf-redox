@@ -138,6 +138,7 @@ pub struct State {
     pub payload_path: String,
     pub payload_jump_revision: u64,
     pub content: Option<ContentView>,
+    source_occurrences: Vec<usize>,
     content_index_ticket: InteractionTicket,
     indexing_content: Option<Arc<[u8]>>,
     pub collapsed: BTreeSet<usize>,
@@ -216,6 +217,7 @@ impl State {
             payload_path: String::new(),
             payload_jump_revision: 0,
             content: None,
+            source_occurrences: Vec::new(),
             content_index_ticket: InteractionTicket::default(),
             indexing_content: None,
             collapsed: BTreeSet::new(),
@@ -547,6 +549,7 @@ impl State {
         self.cancel_content_index();
         self.selection = None;
         self.content = None;
+        self.source_occurrences.clear();
         self.collapsed.clear();
         self.jump = None;
     }
@@ -913,6 +916,8 @@ impl State {
         self.refresh();
         if tab == Tab::Objects && self.object.is_none() {
             self.restore_object();
+        } else if tab == Tab::Content && self.content.is_some() {
+            self.update_source_occurrences(self.selection);
         }
     }
 
@@ -1010,6 +1015,7 @@ impl State {
         else {
             return;
         };
+        let previous = self.selection;
         self.set_tab(Tab::Content);
         let index = content.cached_instruction_index();
         let missing = index.is_none();
@@ -1027,6 +1033,7 @@ impl State {
         if let Some(content) = &mut self.content {
             content.set_columns(self.hex_columns);
         }
+        self.update_source_occurrences(previous);
         self.jump = self.content.as_ref().and_then(ContentView::jump);
         self.jump_revision = self.jump_revision.wrapping_add(1);
     }
@@ -1101,24 +1108,52 @@ impl State {
             }
             content.selected = Some(span.clone());
         }
-        let Some(page) = &self.pages[self.active.index()] else {
-            return;
-        };
-        self.selection = page
-            .inspection
-            .nodes
-            .iter()
-            .enumerate()
-            .find(|(_, node)| {
-                !node.kind.is_scope()
-                    && node.positions.iter().any(|position| {
-                        position.stream == content.stream
-                            && position.operator.as_ref().is_some_and(|op| {
-                                op.span.start.max(span.start) < op.span.end.min(span.end)
-                            })
-                    })
+        self.update_source_occurrences(None);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn update_source_occurrences(&mut self, preferred: Option<usize>) {
+        self.source_occurrences = self
+            .content
+            .as_ref()
+            .and_then(|content| {
+                let page = self.pages[self.active.index()].as_ref()?;
+                let span = content.selected.as_ref()?;
+                let stream = page.inspection.contents.get(content.stream)?;
+                Arc::ptr_eq(stream.bytes(), &content.bytes)
+                    .then(|| page.inspection.matching_paints(content.stream, span))
             })
-            .map(|(id, _)| id);
+            .unwrap_or_default();
+        self.selection = preferred
+            .filter(|id| self.source_occurrences.binary_search(id).is_ok())
+            .or_else(|| self.source_occurrences.first().copied());
+    }
+
+    pub fn source_occurrence(&self) -> (usize, usize) {
+        let current = self
+            .selection
+            .and_then(|id| self.source_occurrences.binary_search(&id).ok())
+            .map_or(0, |index| index + 1);
+        (current, self.source_occurrences.len())
+    }
+
+    pub fn cycle_source_occurrence(&mut self, direction: SearchDirection) {
+        if self.tab != Tab::Content || self.source_occurrences.is_empty() {
+            return;
+        }
+        let (current, count) = self.source_occurrence();
+        let index = match direction {
+            SearchDirection::Forward => current % count,
+            SearchDirection::Backward => {
+                if current <= 1 {
+                    count - 1
+                } else {
+                    current - 2
+                }
+            }
+        };
+        self.supersede_selection();
+        self.selection = Some(self.source_occurrences[index]);
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -1213,16 +1248,21 @@ impl State {
             "The hidden-text source location could not be resolved".clone_into(&mut self.status);
             return;
         };
-        let found = page.inspection.nodes.iter().position(|node| {
-            matches!(
-                node.kind,
-                pdf_redox::inspection::PaintKind::Text
-                    | pdf_redox::inspection::PaintKind::InvisibleText
-            ) && node.positions.iter().any(|position| {
-                position.stream == stream
-                    && position.operator.as_ref().is_some_and(|op| op.span == span)
-            })
-        });
+        let found = page
+            .inspection
+            .matching_paints(stream, &span)
+            .into_iter()
+            .find(|&id| {
+                let node = &page.inspection.nodes[id];
+                matches!(
+                    node.kind,
+                    pdf_redox::inspection::PaintKind::Text
+                        | pdf_redox::inspection::PaintKind::InvisibleText
+                ) && node.positions.iter().any(|position| {
+                    position.stream == stream
+                        && position.operator.as_ref().is_some_and(|op| op.span == span)
+                })
+            });
         if let Some(id) = found {
             self.select_paint(id, true);
         } else {
@@ -1453,6 +1493,12 @@ impl State {
             self.rendered = Some(key);
             self.render_errors = errors;
             if changed {
+                if self.content.is_some() {
+                    self.cancel_content_index();
+                    self.content = None;
+                    self.source_occurrences.clear();
+                    self.selection = None;
+                }
                 self.refresh();
             }
             // Resolve an explicit hidden-source reveal before any
@@ -2296,6 +2342,77 @@ mod tests {
     }
 
     #[test]
+    fn repeated_form_source_navigation_cycles_all_occurrences_and_preserves_origin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pdf_redox::inspection::PaintKind;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let source =
+            pdf_redox::SourcePdf::from_bytes(crate::worker::tests::repeated_form_fixture()?)?;
+        let page = Arc::new(crate::source_paints::IndexedPage::new(
+            source.inspect_page(0)?,
+        ));
+        state.pages[0] = Some(RenderedPage {
+            sampling_extent: page.extent,
+            inspection: page.clone(),
+            tiles: Vec::new(),
+        });
+        let occurrences = page
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(id, node)| (node.kind == PaintKind::Vector).then_some(id))
+            .collect::<Vec<_>>();
+        assert_eq!(occurrences.len(), 4);
+        let position = page.nodes[occurrences[2]]
+            .positions
+            .last()
+            .ok_or("missing source")?;
+        let span = position
+            .operator
+            .as_ref()
+            .ok_or("missing instruction")?
+            .span
+            .clone();
+        let stream = position.stream;
+        state.select_paint(occurrences[2], true);
+        state.show_content(stream, Some(span.clone()));
+        assert_eq!(state.source_occurrence(), (3, 4));
+        assert_eq!(state.selection, Some(occurrences[2]));
+        let Request::IndexContent(ticket, content) = rx.try_recv()? else {
+            return Err("expected source index".into());
+        };
+        let index = content
+            .instruction_index(|| true)
+            .ok_or("cancelled index")?;
+        state.receive(Reply::ContentIndexed(
+            ticket,
+            content.bytes().clone(),
+            index,
+        ));
+        for expected in [3, 0, 1, 2] {
+            state.cycle_source_occurrence(SearchDirection::Forward);
+            assert_eq!(state.selection, Some(occurrences[expected]));
+            assert_eq!(state.source_occurrence(), (expected + 1, 4));
+            assert_eq!(selected_source_span(&state), Some(span.clone()));
+        }
+        state.cycle_source_occurrence(SearchDirection::Backward);
+        assert_eq!(state.selection, Some(occurrences[1]));
+        state.select_paint(occurrences[1], true);
+        state.set_tab(Tab::Content);
+        assert_eq!(state.source_occurrence(), (2, 4));
+        state.browse_content(stream);
+        assert_eq!(state.source_occurrence(), (0, 0));
+        assert!(state.selection.is_none());
+        state.clear_page_selection();
+        state.cycle_source_occurrence(SearchDirection::Forward);
+        assert!(state.selection.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn compact_inspection_reflows_without_losing_the_active_selection()
     -> Result<(), Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
@@ -2363,7 +2480,9 @@ mod tests {
         let mut state = State::new(runtime.handle().clone(), requests, replies);
         let fixture = crate::worker::tests::hidden_inline_fixture()?;
         let source = pdf_redox::SourcePdf::from_bytes(fixture.clone())?;
-        let inspection = Arc::new(source.inspect_page(0)?);
+        let inspection = Arc::new(crate::source_paints::IndexedPage::new(
+            source.inspect_page(0)?,
+        ));
         state.pages[0] = Some(RenderedPage {
             sampling_extent: inspection.extent,
             inspection: inspection.clone(),
@@ -2445,7 +2564,9 @@ mod tests {
         state.reveal_hidden(0);
         state.set_tab(Tab::Report);
         let source = pdf_redox::SourcePdf::from_bytes(crate::worker::tests::fixture()?)?;
-        let inspection = std::sync::Arc::new(source.inspect_page(0)?);
+        let inspection = std::sync::Arc::new(crate::source_paints::IndexedPage::new(
+            source.inspect_page(0)?,
+        ));
         state.receive(Reply::Rendered(
             key,
             Box::new(crate::worker::RenderResult {
