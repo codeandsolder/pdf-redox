@@ -1,19 +1,27 @@
 use crate::{
+    backlinks::{Backlinks, ReferenceIndex},
+    content_view::ByteSearch,
     report_view::ReportView,
+    session_io,
+    source_paints::IndexedPage,
     tiles::{EDGE, GUTTER, TileKey},
 };
 use hayro::hayro_interpret::PaintAddress;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use pdf_redox::{
     Config, HiddenTextFinding, ObjectId, OptimizationReport, SourcePdf, analyze_pdf_hidden_text,
-    cos_inspection::CosInspection, inspection::PageInspection, optimize_pdf,
+    cos_inspection::CosInspection,
+    inspection::{InspectionContent, InstructionIndex},
+    optimize_pdf,
 };
 use std::{
     collections::{HashMap, VecDeque},
     fs,
-    io::Write as _,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use yarugc_app::kurbo::{Point, Rect};
@@ -66,7 +74,7 @@ impl DocumentInfo {
 
 #[derive(Debug)]
 pub struct RenderedPage {
-    pub inspection: Arc<PageInspection>,
+    pub inspection: Arc<IndexedPage>,
     pub sampling_extent: Rect,
     pub tiles: Vec<(TileKey, ImageBrush)>,
 }
@@ -78,9 +86,39 @@ pub struct RenderKey {
     pub tiles: [Vec<TileKey>; 2],
 }
 
+/// A supersedable interaction shared by the UI and worker. Cancellation
+/// only invalidates this operation; it never interrupts document mutation.
+#[derive(Debug, Clone, Default)]
+pub struct InteractionTicket(Arc<AtomicBool>);
+
+impl InteractionTicket {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn supersede(&mut self) {
+        self.cancel();
+        *self = Self::default();
+    }
+
+    pub fn is_current(&self) -> bool {
+        !self.0.load(Ordering::Relaxed)
+    }
+
+    /// Skip obsolete work, and suppress its result if it was superseded
+    /// while executing. A cooperative scan can return None to stop early.
+    fn run<T>(&self, work: impl FnOnce() -> Option<T>) -> Option<T> {
+        if !self.is_current() {
+            return None;
+        }
+        let result = work()?;
+        self.is_current().then_some(result)
+    }
+}
+
 #[derive(Debug)]
 pub struct PickRequest {
-    pub ticket: u64,
+    pub ticket: InteractionTicket,
     pub side: Side,
     pub tile: TileKey,
     pub sampling_extent: Rect,
@@ -88,15 +126,29 @@ pub struct PickRequest {
     pub previous: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTarget {
+    Source,
+    Payload,
+}
+
 #[derive(Debug)]
 pub enum Request {
     Open(Side, PathBuf),
     Optimize(Box<Config>),
-    Render(RenderKey),
-    Object(u64, Side, ObjectId),
+    Render(RenderKey, InteractionTicket),
+    Object(InteractionTicket, Side, ObjectId),
+    Backlinks(InteractionTicket, Side, ObjectId),
+    Payload(InteractionTicket, Side, ObjectId, StreamEncoding),
+    IndexContent(InteractionTicket, InspectionContent),
+    Search(InteractionTicket, SearchTarget, ByteSearch),
     Pick(PickRequest),
     Hidden,
     Save(PathBuf),
+    LoadSettings(PathBuf, u64),
+    SaveSettings(PathBuf, Box<Config>),
+    SaveReport(PathBuf, Arc<[String]>),
+    SavePayload(PathBuf, Arc<[u8]>),
 }
 
 #[derive(Debug)]
@@ -104,24 +156,79 @@ pub enum Reply {
     Opened(Side, DocumentInfo),
     Optimized(DocumentInfo, Box<Config>, Result<Box<ReportView>, String>),
     Rendered(RenderKey, Box<RenderResult>),
-    Object(u64, Side, ObjectId, Result<CosInspection, String>),
-    Picked(u64, Side, usize, Result<Option<usize>, String>),
+    RenderCancelled(RenderKey),
+    Object(
+        InteractionTicket,
+        Side,
+        ObjectId,
+        Result<CosInspection, String>,
+    ),
+    Backlinks(InteractionTicket, Side, ObjectId, Result<Backlinks, String>),
+    Payload(
+        InteractionTicket,
+        Side,
+        ObjectId,
+        StreamEncoding,
+        Result<Arc<[u8]>, String>,
+    ),
+    ContentIndexed(InteractionTicket, Arc<[u8]>, Arc<InstructionIndex>),
+    SearchCompleted(
+        InteractionTicket,
+        SearchTarget,
+        ByteSearch,
+        Result<Option<std::ops::Range<usize>>, &'static str>,
+    ),
+    Picked(
+        InteractionTicket,
+        Side,
+        usize,
+        Result<Option<usize>, String>,
+    ),
     Hidden(Result<Vec<HiddenTextFinding>, String>),
     Saved(PathBuf),
+    SettingsLoaded(PathBuf, u64, Box<Config>),
     Failed(String),
+}
+
+#[derive(Debug, Default)]
+pub struct RenderErrors {
+    pub pages: [Option<String>; 2],
+    pub comparison: Option<String>,
+}
+
+impl RenderErrors {
+    pub fn is_empty(&self) -> bool {
+        self.pages.iter().all(Option::is_none) && self.comparison.is_none()
+    }
 }
 
 #[derive(Debug)]
 pub struct RenderResult {
     pub pages: [Option<RenderedPage>; 2],
     pub difference: Option<difference::RenderedDifference>,
-    pub errors: Vec<String>,
+    pub errors: RenderErrors,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamEncoding {
+    Encoded,
+    Decoded,
+}
+
+impl StreamEncoding {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Encoded => "Encoded (decrypted)",
+            Self::Decoded => "Decoded",
+        }
+    }
 }
 
 struct Document {
     source: SourcePdf,
     path: Option<PathBuf>,
-    inspections: VecDeque<(usize, Arc<PageInspection>)>,
+    inspections: VecDeque<(usize, Arc<IndexedPage>)>,
+    references: Option<ReferenceIndex>,
     tiles: HashMap<TileKey, CachedTile>,
     clock: u64,
 }
@@ -135,12 +242,46 @@ impl Document {
             source,
             path,
             inspections: VecDeque::new(),
+            references: None,
             tiles: HashMap::new(),
             clock: 0,
         }
     }
 
-    fn inspect(&mut self, index: usize) -> Result<Arc<PageInspection>, String> {
+    fn backlinks(&mut self, target: ObjectId, ticket: &InteractionTicket) -> Option<Backlinks> {
+        self.references
+            .get_or_insert_with(|| ReferenceIndex::new(&self.source))
+            .find(&self.source, target, || ticket.is_current())
+    }
+
+    fn trim_tiles(&mut self) {
+        const CACHE_TILES: usize = 96;
+        let excess = self.tiles.len().saturating_sub(CACHE_TILES);
+        if excess != 0 {
+            let mut ages = self
+                .tiles
+                .iter()
+                .map(|(&key, tile)| (key, tile.used))
+                .collect::<Vec<_>>();
+            ages.select_nth_unstable_by_key(excess - 1, |(key, age)| {
+                (*age, key.page, key.level, key.y, key.x)
+            });
+            for (key, _) in &ages[..excess] {
+                self.tiles.remove(key);
+            }
+        }
+    }
+
+    fn payload(&self, id: ObjectId, encoding: StreamEncoding) -> Result<Arc<[u8]>, String> {
+        let bytes = match encoding {
+            StreamEncoding::Encoded => self.source.stream_data(id),
+            StreamEncoding::Decoded => self.source.decoded_stream_data(id),
+        }
+        .map_err(|error| error.to_string())?;
+        Ok(Arc::from(bytes.as_ref()))
+    }
+
+    fn inspect(&mut self, index: usize) -> Result<Arc<IndexedPage>, String> {
         let cached = self
             .inspections
             .iter()
@@ -149,11 +290,11 @@ impl Document {
         let inspection = if let Some((_, inspection)) = cached {
             inspection
         } else {
-            Arc::new(
+            Arc::new(IndexedPage::new(
                 self.source
                     .inspect_page(index)
                     .map_err(|error| error.to_string())?,
-            )
+            ))
         };
         self.inspections.push_back((index, inspection.clone()));
         if self.inspections.len() > INSPECTION_CACHE_PAGES {
@@ -247,20 +388,26 @@ fn render(
     page_index: usize,
     keys: &[TileKey],
     sampling_extent: Option<Rect>,
+    mut current: impl FnMut() -> bool,
 ) -> Result<Option<RenderedPage>, String> {
-    if page_index >= document.source.syntax().pages().len() {
+    if !current() || page_index >= document.source.syntax().pages().len() {
         return Ok(None);
     }
     let inspection = document.inspect(page_index)?;
     let page = &document.source.syntax().pages()[page_index];
     let sampling_extent = sampling_extent.unwrap_or(inspection.extent);
-    fill_tiles(
+    if !fill_tiles(
         page,
         sampling_extent,
         keys,
         &mut document.tiles,
         document.clock,
-    );
+        &mut current,
+    ) || !current()
+    {
+        document.trim_tiles();
+        return Ok(None);
+    }
     let mut tiles = Vec::with_capacity(keys.len());
     for key in keys {
         document.clock = document.clock.wrapping_add(1);
@@ -270,17 +417,7 @@ fn render(
     }
     // Retain a bounded working set independent of document size and zoom.
     // The returned visible tiles remain alive even if the cache evicts them.
-    while document.tiles.len() > 96 {
-        let Some(oldest) = document
-            .tiles
-            .iter()
-            .min_by_key(|(_, tile)| tile.used)
-            .map(|(key, _)| *key)
-        else {
-            break;
-        };
-        document.tiles.remove(&oldest);
-    }
+    document.trim_tiles();
     Ok(Some(RenderedPage {
         inspection,
         sampling_extent,
@@ -305,7 +442,8 @@ fn fill_tiles<'a>(
     keys: &[TileKey],
     tiles: &mut HashMap<TileKey, CachedTile>,
     clock: u64,
-) {
+    mut current: impl FnMut() -> bool,
+) -> bool {
     let mut missing = keys
         .iter()
         .copied()
@@ -322,6 +460,9 @@ fn fill_tiles<'a>(
     if !missing.is_empty() {
         let cache = hayro::RenderCache::new();
         for region in missing {
+            if !current() {
+                return false;
+            }
             let width = region.width();
             let pixmap = render_region(
                 page,
@@ -363,6 +504,7 @@ fn fill_tiles<'a>(
             }
         }
     }
+    true
 }
 
 fn render_tile<'a>(
@@ -507,6 +649,9 @@ fn pick_with(
     request: &PickRequest,
     cutout: bool,
 ) -> Result<Option<usize>, String> {
+    if !request.ticket.is_current() {
+        return Ok(None);
+    }
     let inspection = document.inspect(request.tile.page)?;
     let page = &document.source.syntax().pages()[request.tile.page];
     if !inspection.extent.contains(request.point) {
@@ -516,6 +661,9 @@ fn pick_with(
     let Some(offset) = sample_offset(tile_point, EDGE + 2 * GUTTER) else {
         return Ok(None);
     };
+    if !request.ticket.is_current() {
+        return Ok(None);
+    }
     let cache = hayro::RenderCache::new();
     // A render queued after the displayed frame can replace the cache entry
     // with an edge group of a different extent. Pick the sampling layout
@@ -558,6 +706,9 @@ fn pick_with(
         .skip(start)
         .chain(candidates.iter().take(start))
     {
+        if !request.ticket.is_current() {
+            return Ok(None);
+        }
         let Some(address) = &node.address else {
             continue;
         };
@@ -598,15 +749,8 @@ fn save(documents: &[Option<Document>; 2], path: &PathBuf) -> Result<(), String>
     {
         return Err("Choose an output path distinct from the original PDF".to_owned());
     }
-    // Exclusive create also avoids overwriting an unrelated existing file or
-    // an alias of the input (e.g. a hard link).
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    file.write_all(after.source.bytes())
-        .map_err(|e| e.to_string())
+    session_io::write_new(path, |writer| writer.write_all(after.source.bytes()))
+        .map_err(|error| error.to_string())
 }
 
 fn common_sampling_extent(documents: &[Option<Document>; 2], page: usize) -> Option<Rect> {
@@ -631,7 +775,12 @@ fn common_sampling_extent(documents: &[Option<Document>; 2], page: usize) -> Opt
         .then(|| before.union(after))
 }
 
-fn render_documents(documents: &mut [Option<Document>; 2], key: &RenderKey) -> RenderResult {
+fn render_documents(
+    documents: &mut [Option<Document>; 2],
+    comparison_cache: &mut difference::DifferenceCache,
+    key: &RenderKey,
+    ticket: &InteractionTicket,
+) -> Option<RenderResult> {
     // Use identical group dimensions for both pages, including partial edge
     // groups on unequal page sizes. The cached region must match that layout.
     let extent = if key.difference {
@@ -640,103 +789,205 @@ fn render_documents(documents: &mut [Option<Document>; 2], key: &RenderKey) -> R
         None
     };
     let mut pages = [None, None];
-    let mut errors = Vec::new();
+    let mut errors = RenderErrors::default();
     for (i, document) in documents.iter_mut().enumerate() {
+        if !ticket.is_current() {
+            return None;
+        }
         if let Some(document) = document {
-            match render(document, key.page, &key.tiles[i], extent) {
+            match render(document, key.page, &key.tiles[i], extent, || {
+                ticket.is_current()
+            }) {
                 Ok(page) => pages[i] = page,
-                Err(error) => errors.push(format!(
-                    "{}: {error}",
-                    if i == 0 { "Before" } else { "After" }
-                )),
+                Err(error) => errors.pages[i] = Some(error),
             }
         }
+    }
+    if !ticket.is_current() {
+        return None;
     }
     let difference = if key.difference
         && let [Some(before), Some(after)] = &pages
     {
-        match difference::build(before, after) {
-            Ok(difference) => Some(difference),
+        match comparison_cache.build(before, after, || ticket.is_current()) {
+            Ok(difference) => difference,
             Err(error) => {
-                errors.push(error);
+                errors.comparison = Some(error);
                 None
             }
         }
     } else {
         None
     };
-    RenderResult {
+    ticket.is_current().then_some(RenderResult {
         pages,
         difference,
         errors,
+    })
+}
+
+#[derive(Default)]
+struct Worker {
+    documents: [Option<Document>; 2],
+    comparison_cache: difference::DifferenceCache,
+}
+
+impl Worker {
+    fn open_document(&mut self, side: Side, path: PathBuf) -> Reply {
+        match open(path) {
+            Ok(document) => {
+                let info = DocumentInfo::new(&document);
+                if side == Side::Before {
+                    self.documents[1] = None;
+                }
+                self.documents[side.index()] = Some(document);
+                self.comparison_cache.clear();
+                Reply::Opened(side, info)
+            }
+            Err(error) => Reply::Failed(error),
+        }
+    }
+
+    fn optimize_document(&mut self, config: Box<Config>) -> Reply {
+        match optimize(self.documents[0].as_ref(), &config) {
+            Ok((document, report)) => {
+                let info = DocumentInfo::new(&document);
+                self.documents[1] = Some(document);
+                self.comparison_cache.clear();
+                Reply::Optimized(
+                    info,
+                    config,
+                    ReportView::new(&report)
+                        .map(Box::new)
+                        .map_err(|error| error.to_string()),
+                )
+            }
+            Err(error) => Reply::Failed(error),
+        }
+    }
+
+    fn original_source(&self) -> Option<&SourcePdf> {
+        self.documents[Side::Before.index()]
+            .as_ref()
+            .map(|doc| &doc.source)
+    }
+
+    fn render_view(&mut self, key: RenderKey, ticket: &InteractionTicket) -> Reply {
+        match render_documents(
+            &mut self.documents,
+            &mut self.comparison_cache,
+            &key,
+            ticket,
+        ) {
+            Some(result) => Reply::Rendered(key, Box::new(result)),
+            None => Reply::RenderCancelled(key),
+        }
+    }
+
+    fn dispatch(&mut self, request: Request) -> Option<Reply> {
+        Some(match request {
+            Request::Open(side, path) => self.open_document(side, path),
+            Request::Optimize(config) => self.optimize_document(config),
+            Request::Render(key, ticket) => self.render_view(key, &ticket),
+            Request::Object(ticket, side, id) => {
+                let result = ticket.run(|| {
+                    Some(
+                        self.documents[side.index()]
+                            .as_ref()
+                            .ok_or_else(|| "Document not loaded".to_owned())
+                            .and_then(|doc| {
+                                doc.source.inspect_object(id).map_err(|e| e.to_string())
+                            }),
+                    )
+                })?;
+                Reply::Object(ticket, side, id, result)
+            }
+            Request::Backlinks(ticket, side, id) => {
+                let result = ticket.run(|| {
+                    self.documents[side.index()].as_mut().map_or_else(
+                        || Some(Err("Document not loaded".to_owned())),
+                        |document| document.backlinks(id, &ticket).map(Ok),
+                    )
+                })?;
+                Reply::Backlinks(ticket, side, id, result)
+            }
+            Request::Payload(ticket, side, id, encoding) => {
+                let result = ticket.run(|| {
+                    Some(
+                        self.documents[side.index()]
+                            .as_ref()
+                            .ok_or_else(|| "Document not loaded".to_owned())
+                            .and_then(|document| document.payload(id, encoding)),
+                    )
+                })?;
+                Reply::Payload(ticket, side, id, encoding, result)
+            }
+            Request::IndexContent(ticket, content) => {
+                let index = ticket.run(|| content.instruction_index(|| ticket.is_current()))?;
+                Reply::ContentIndexed(ticket, content.bytes().clone(), index)
+            }
+            Request::Search(ticket, target, search) => {
+                let result = ticket.run(|| search.execute(|| ticket.is_current()))?;
+                Reply::SearchCompleted(ticket, target, search, result)
+            }
+            Request::Pick(request) => {
+                let result = request.ticket.run(|| {
+                    Some(
+                        self.documents[request.side.index()]
+                            .as_mut()
+                            .ok_or_else(|| "Document not loaded".to_owned())
+                            .and_then(|document| pick(document, &request)),
+                    )
+                })?;
+                Reply::Picked(request.ticket, request.side, request.tile.page, result)
+            }
+            Request::Hidden => {
+                let result = self
+                    .original_source()
+                    .ok_or_else(|| "Open the original PDF first".to_owned())
+                    .and_then(|source| {
+                        analyze_pdf_hidden_text(source.bytes()).map_err(|error| error.to_string())
+                    });
+                Reply::Hidden(result)
+            }
+            Request::Save(path) => match save(&self.documents, &path) {
+                Ok(()) => Reply::Saved(path),
+                Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
+            },
+            Request::LoadSettings(path, revision) => {
+                match session_io::load_settings(&path, self.original_source()) {
+                    Ok(config) => Reply::SettingsLoaded(path, revision, Box::new(config)),
+                    Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
+                }
+            }
+            Request::SaveSettings(path, config) => {
+                match session_io::save_settings(&path, *config, self.original_source()) {
+                    Ok(()) => Reply::Saved(path),
+                    Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
+                }
+            }
+            Request::SaveReport(path, lines) => match session_io::save_report(&path, &lines) {
+                Ok(()) => Reply::Saved(path),
+                Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
+            },
+            Request::SavePayload(path, bytes) => {
+                match session_io::write_new(&path, |writer| writer.write_all(&bytes)) {
+                    Ok(()) => Reply::Saved(path),
+                    Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
+                }
+            }
+        })
     }
 }
 
 pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<Reply>) {
     // All parsed PDFs and interpreter state stay on one worker thread. UI
     // messages contain only owned, thread-safe inspection/rendering results.
-    let mut documents: [Option<Document>; 2] = [None, None];
+    let mut worker = Worker::default();
     while let Some(request) = requests.blocking_recv() {
-        let reply = match request {
-            Request::Open(side, path) => match open(path) {
-                Ok(document) => {
-                    let info = DocumentInfo::new(&document);
-                    if side == Side::Before {
-                        documents[1] = None;
-                    }
-                    documents[side.index()] = Some(document);
-                    Reply::Opened(side, info)
-                }
-                Err(error) => Reply::Failed(error),
-            },
-            Request::Optimize(config) => match optimize(documents[0].as_ref(), &config) {
-                Ok((document, report)) => {
-                    let info = DocumentInfo::new(&document);
-                    documents[1] = Some(document);
-                    Reply::Optimized(
-                        info,
-                        config,
-                        ReportView::new(&report)
-                            .map(Box::new)
-                            .map_err(|error| error.to_string()),
-                    )
-                }
-                Err(error) => Reply::Failed(error),
-            },
-            Request::Render(key) => {
-                let result = render_documents(&mut documents, &key);
-                Reply::Rendered(key, Box::new(result))
-            }
-            Request::Object(ticket, side, id) => {
-                let result = documents[side.index()]
-                    .as_ref()
-                    .ok_or_else(|| "Document not loaded".to_owned())
-                    .and_then(|doc| doc.source.inspect_object(id).map_err(|e| e.to_string()));
-                Reply::Object(ticket, side, id, result)
-            }
-            Request::Pick(request) => {
-                let result = documents[request.side.index()]
-                    .as_mut()
-                    .ok_or_else(|| "Document not loaded".to_owned())
-                    .and_then(|document| pick(document, &request));
-                Reply::Picked(request.ticket, request.side, request.tile.page, result)
-            }
-            Request::Hidden => {
-                let result = documents[0]
-                    .as_ref()
-                    .ok_or_else(|| "Open the original PDF first".to_owned())
-                    .and_then(|doc| {
-                        analyze_pdf_hidden_text(doc.source.bytes())
-                            .map_err(|error| error.to_string())
-                    });
-                Reply::Hidden(result)
-            }
-            Request::Save(path) => match save(&documents, &path) {
-                Ok(()) => Reply::Saved(path),
-                Err(error) => Reply::Failed(error),
-            },
-        };
-        if replies.send(reply).is_err() {
+        if let Some(reply) = worker.dispatch(request)
+            && replies.send(reply).is_err()
+        {
             break;
         }
     }
@@ -789,6 +1040,153 @@ pub mod tests {
         pdf(&objects)
     }
 
+    pub fn repeated_form_fixture() -> std::io::Result<Vec<u8>> {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Outer 5 0 R >> >> >>".to_vec(),
+            stream("", b"q 1 0 0 1 10 10 cm /Outer Do Q q 1 0 0 1 60 60 cm /Outer Do Q"),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 30 30] /Resources << /XObject << /Inner 6 0 R >> >>", b"q /Inner Do Q q 1 0 0 1 15 15 cm /Inner Do Q"),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"1 0 0 rg 0 0 10 10 re f"),
+        ])
+    }
+
+    pub fn hidden_inline_fixture() -> std::io::Result<Vec<u8>> {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>".to_vec(),
+            stream("", b"q BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q BT /F 10 Tf 10 50 Td 3 Tr (hidden) Tj ET"),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ])
+    }
+
+    #[test]
+    fn cancelled_raster_keeps_completed_groups_for_the_next_view()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut document = comparison_document(2048, 100, b"0 0 0 rg 10 10 20 20 re f")?;
+        let first = TileKey::at(0, 1.0, Point::new(10.0, 10.0));
+        let second = TileKey::at(0, 1.0, Point::new(1030.0, 10.0));
+        let mut checks = 0;
+        let cancelled = render(&mut document, 0, &[first, second], None, || {
+            checks += 1;
+            checks <= 2
+        })?;
+        assert!(cancelled.is_none());
+        let first_image = document
+            .tiles
+            .get(&first)
+            .ok_or("completed group lost")?
+            .image
+            .image
+            .data
+            .id();
+        assert!(!document.tiles.contains_key(&second));
+        let resumed = render(&mut document, 0, &[first, second], None, || true)?
+            .ok_or("resumed render missing")?;
+        assert_eq!(resumed.tiles.len(), 2);
+        assert_eq!(resumed.tiles[0].1.image.data.id(), first_image);
+        let mut fresh = comparison_document(2048, 100, b"0 0 0 rg 10 10 20 20 re f")?;
+        let reference = render(&mut fresh, 0, &[first, second], None, || true)?
+            .ok_or("reference render missing")?;
+        for ((key, image), (expected_key, expected_image)) in
+            resumed.tiles.iter().zip(&reference.tiles)
+        {
+            assert_eq!(key, expected_key);
+            assert_eq!(image.image.data.data(), expected_image.image.data.data());
+        }
+        let ticket = InteractionTicket::default();
+        ticket.cancel();
+        let key = RenderKey {
+            page: 0,
+            difference: false,
+            tiles: [vec![first], Vec::new()],
+        };
+        let mut worker = Worker::default();
+        assert!(
+            matches!(worker.dispatch(Request::Render(key.clone(), ticket)), Some(Reply::RenderCancelled(actual)) if actual == key)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn object_payload_exposes_encoded_and_decoded_bytes_and_reports_non_streams()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let document = Document::new(
+            SourcePdf::from_bytes(pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R /Custom 4 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".to_vec(),
+                stream("/Filter /ASCIIHexDecode", b"410042ff>"),
+            ])?)?,
+            None,
+        );
+        let id = ObjectId::new(4, 0);
+        assert_eq!(
+            document.payload(id, StreamEncoding::Encoded)?.as_ref(),
+            b"410042ff>"
+        );
+        assert_eq!(
+            document.payload(id, StreamEncoding::Decoded)?.as_ref(),
+            b"A\x00B\xff"
+        );
+        assert!(
+            document
+                .payload(ObjectId::new(1, 0), StreamEncoding::Encoded)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_references_follow_cos_edges_not_stream_bytes_and_resume_after_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = SourcePdf::from_bytes(pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R /Custom [<< /A 1 0 R /B 4 0 R >> 4 0 R] >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_vec(),
+            stream("/Custom 5 0 R", b"6 0 R"),
+            b"<< /Link 4 0 R >>".to_vec(),
+            b"null".to_vec(),
+        ])?)?;
+        let mut index = ReferenceIndex::new(&source);
+        let mut calls = 0;
+        assert!(
+            index
+                .find(&source, ObjectId::new(4, 0), || {
+                    calls += 1;
+                    calls <= 2
+                })
+                .is_none()
+        );
+        let target = index
+            .find(&source, ObjectId::new(4, 0), || true)
+            .ok_or("cancelled unexpectedly")?;
+        assert_eq!(
+            target.owners,
+            [
+                ObjectId::new(1, 0),
+                ObjectId::new(3, 0),
+                ObjectId::new(5, 0)
+            ]
+        );
+        assert_eq!(target.scanned, 6);
+        assert_eq!(target.unreadable, 0);
+        let self_reference = index
+            .find(&source, ObjectId::new(1, 0), || true)
+            .ok_or("cancelled unexpectedly")?;
+        assert_eq!(self_reference.owners, [ObjectId::new(1, 0)]);
+        let stream_dictionary = index
+            .find(&source, ObjectId::new(5, 0), || true)
+            .ok_or("cancelled unexpectedly")?;
+        assert_eq!(stream_dictionary.owners, [ObjectId::new(4, 0)]);
+        let decoy = index
+            .find(&source, ObjectId::new(6, 0), || true)
+            .ok_or("cancelled unexpectedly")?;
+        assert_eq!(decoy.owners, [] as [ObjectId; 0]);
+        Ok(())
+    }
+
     fn comparison_document(
         width: u16,
         height: u16,
@@ -824,17 +1222,66 @@ pub mod tests {
         Ok(Document::new(SourcePdf::from_bytes(pdf(&objects)?)?, None))
     }
 
+    pub fn rendered_fixture() -> Result<RenderedPage, Box<dyn std::error::Error>> {
+        let mut document = Document::new(SourcePdf::from_bytes(fixture()?)?, None);
+        let key = TileKey::at(0, 1.0, Point::new(25.0, 25.0));
+        render(&mut document, 0, &[key], None, || true)?
+            .ok_or_else(|| "fixture page missing".into())
+    }
+
+    #[test]
+    fn superseded_interactions_emit_no_replies_and_keep_new_requests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut object_ticket = InteractionTicket::default();
+        let mut pick_ticket = InteractionTicket::default();
+        let id = ObjectId::new(1, 0);
+        let point = Point::new(10.0, 10.0);
+        requests.send(Request::Object(object_ticket.clone(), Side::Before, id))?;
+        requests.send(Request::Pick(PickRequest {
+            ticket: pick_ticket.clone(),
+            side: Side::Before,
+            tile: TileKey::at(0, 1.0, point),
+            sampling_extent: Rect::new(0.0, 0.0, 100.0, 100.0),
+            point,
+            previous: None,
+        }))?;
+        object_ticket.supersede();
+        pick_ticket.supersede();
+        requests.send(Request::Object(object_ticket, Side::After, id))?;
+        requests.send(Request::Pick(PickRequest {
+            ticket: pick_ticket,
+            side: Side::After,
+            tile: TileKey::at(1, 1.0, point),
+            sampling_extent: Rect::new(0.0, 0.0, 100.0, 100.0),
+            point,
+            previous: None,
+        }))?;
+        drop(requests);
+        run(rx, &tx);
+        assert!(
+            matches!(replies.try_recv()?, Reply::Object(ticket, Side::After, actual, Err(_)) if ticket.is_current() && actual == id)
+        );
+        assert!(
+            matches!(replies.try_recv()?, Reply::Picked(ticket, Side::After, 1, Err(_)) if ticket.is_current())
+        );
+        assert!(replies.try_recv().is_err());
+        Ok(())
+    }
+
     #[test]
     fn revisiting_pages_reuses_inspections_and_preserves_page_specific_picking()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut document = multi_page_document(INSPECTION_CACHE_PAGES + 1)?;
         let point = Point::new(12.0, 87.0);
         let tile = TileKey::at(0, 1.0, point);
-        let first = render(&mut document, 0, &[tile], None)?.ok_or("first page missing")?;
-        let second = render(&mut document, 1, &[], None)?.ok_or("second page missing")?;
+        let first =
+            render(&mut document, 0, &[tile], None, || true)?.ok_or("first page missing")?;
+        let second = render(&mut document, 1, &[], None, || true)?.ok_or("second page missing")?;
         assert_ne!(first.inspection.page_object, second.inspection.page_object);
         let request = PickRequest {
-            ticket: 0,
+            ticket: InteractionTicket::default(),
             side: Side::Before,
             tile,
             sampling_extent: first.sampling_extent,
@@ -844,16 +1291,18 @@ pub mod tests {
         let selected = pick(&mut document, &request)?
             .ok_or("first page paint missing after visiting second")?;
         assert_eq!(first.inspection.nodes[selected].kind, PaintKind::Vector);
-        let revisited = render(&mut document, 0, &[tile], None)?.ok_or("revisited page missing")?;
+        let revisited =
+            render(&mut document, 0, &[tile], None, || true)?.ok_or("revisited page missing")?;
         assert!(Arc::ptr_eq(&first.inspection, &revisited.inspection));
         for index in 2..=INSPECTION_CACHE_PAGES {
-            render(&mut document, index, &[], None)?;
+            render(&mut document, index, &[], None, || true)?;
         }
         // The least recently visited second page is evicted, but the
         // refreshed first page is still reusable.
-        let retained = render(&mut document, 0, &[], None)?.ok_or("first page missing")?;
+        let retained = render(&mut document, 0, &[], None, || true)?.ok_or("first page missing")?;
         assert!(Arc::ptr_eq(&first.inspection, &retained.inspection));
-        let reloaded = render(&mut document, 1, &[], None)?.ok_or("second page missing")?;
+        let reloaded =
+            render(&mut document, 1, &[], None, || true)?.ok_or("second page missing")?;
         assert!(!Arc::ptr_eq(&second.inspection, &reloaded.inspection));
         assert_eq!(
             second.inspection.page_object,
@@ -874,14 +1323,21 @@ pub mod tests {
         let before_keys = crate::tiles::visible(0, 1.0, viewport, before_extent);
         let after_keys = crate::tiles::visible(0, 1.0, viewport, viewport);
         // Warm the cache at the original page's narrower edge group.
-        render(&mut before, 0, &before_keys, None)?;
+        render(&mut before, 0, &before_keys, None, || true)?;
         let mut documents = [Some(before), Some(after)];
+        let mut comparison_cache = difference::DifferenceCache::default();
         let key = RenderKey {
             page: 0,
             difference: true,
             tiles: [before_keys, after_keys],
         };
-        let result = render_documents(&mut documents, &key);
+        let result = render_documents(
+            &mut documents,
+            &mut comparison_cache,
+            &key,
+            &InteractionTicket::default(),
+        )
+        .ok_or("render cancelled")?;
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         let result = result.difference.ok_or("missing comparison")?;
         assert_eq!(result.stats.compared, 30_000);
@@ -896,7 +1352,13 @@ pub mod tests {
             difference: true,
             tiles: [key.tiles[0].clone(), key.tiles[0].clone()],
         };
-        let result = render_documents(&mut documents, &key);
+        let result = render_documents(
+            &mut documents,
+            &mut comparison_cache,
+            &key,
+            &InteractionTicket::default(),
+        )
+        .ok_or("render cancelled")?;
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         let result = result.difference.ok_or("missing identical comparison")?;
         assert_eq!(result.stats.compared, 30_000);
@@ -912,9 +1374,9 @@ pub mod tests {
         let mut document = comparison_document(300, 100, b"0 0 0 rg 10 10 20 20 re f")?;
         let point = Point::new(20.0, 80.0);
         let tile = TileKey::at(0, 1.0, point);
-        let displayed = render(&mut document, 0, &[tile], None)?.ok_or("missing page")?;
+        let displayed = render(&mut document, 0, &[tile], None, || true)?.ok_or("missing page")?;
         let request = PickRequest {
-            ticket: 0,
+            ticket: InteractionTicket::default(),
             side: Side::Before,
             tile,
             sampling_extent: displayed.sampling_extent,
@@ -925,7 +1387,7 @@ pub mod tests {
         // Simulate a registered comparison rendered by the worker before
         // the UI has consumed its reply and replaced its displayed frame.
         let registered = Rect::new(0.0, 0.0, 700.0, 100.0);
-        render(&mut document, 0, &[tile], Some(registered))?;
+        render(&mut document, 0, &[tile], Some(registered), || true)?;
         assert_eq!(pick(&mut document, &request)?, Some(expected));
         document.tiles.clear();
         assert_eq!(pick(&mut document, &request)?, Some(expected));
@@ -947,14 +1409,14 @@ pub mod tests {
         for point in points {
             let tile = TileKey::at(0, scale, point);
             let request = PickRequest {
-                ticket: 0,
+                ticket: InteractionTicket::default(),
                 side: Side::Before,
                 tile,
                 sampling_extent: document.inspect(0)?.extent,
                 point,
                 previous: None,
             };
-            render(&mut document, 0, &[tile], None)?;
+            render(&mut document, 0, &[tile], None, || true)?;
             let cached = document.tiles.get(&tile).ok_or("missing tile")?;
             let offset = sample_offset(tile.page_to_tile() * point, EDGE + 2 * GUTTER)
                 .ok_or("invalid sample")?;
@@ -982,13 +1444,14 @@ pub mod tests {
         let source = SourcePdf::from_bytes(fixture()?)?;
         let mut document = Document::new(source, None);
         let tile = TileKey::at(0, 1.0, Point::new(25.0, 25.0));
-        let rendered = render(&mut document, 0, &[tile], None)?.ok_or("missing rendered page")?;
+        let rendered =
+            render(&mut document, 0, &[tile], None, || true)?.ok_or("missing rendered page")?;
         let nodes = &rendered.inspection.nodes;
         let mut pick_at = |point| {
             pick(
                 &mut document,
                 &PickRequest {
-                    ticket: 1,
+                    ticket: InteractionTicket::default(),
                     side: Side::Before,
                     tile,
                     sampling_extent: rendered.sampling_extent,
@@ -1014,4 +1477,4 @@ pub mod difference;
 
 #[path = "benchmark.rs"]
 mod benchmark;
-pub use benchmark::run as benchmark;
+pub use benchmark::{run as benchmark, run_pair as benchmark_pair, run_source as benchmark_source};
