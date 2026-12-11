@@ -3,13 +3,16 @@ use crate::{
     camera::{Camera, Pane},
     config_editor::ConfigEditor,
     content_view::{ContentView, SearchDirection},
+    hidden_review::{HiddenFilter, HiddenReview},
     report_view::{ReportMode, ReportView},
     worker::{
         DocumentInfo, InteractionTicket, PickRequest, RenderErrors, RenderKey, RenderedPage, Reply,
         Request, Side, difference::RenderedDifference,
     },
 };
-use pdf_redox::{Config, HiddenTextFinding, ObjectId, cos_inspection::CosInspection};
+use pdf_redox::{
+    Config, HiddenTextAction, HiddenTextFinding, ObjectId, cos_inspection::CosInspection,
+};
 use std::{collections::BTreeSet, path::PathBuf};
 use tokio::{
     runtime::Handle,
@@ -117,7 +120,8 @@ pub struct State {
     pub collapsed: BTreeSet<usize>,
     pub rows: Vec<(usize, usize)>,
     pub object_rows: Vec<ObjectId>,
-    pub hidden_rows: Vec<usize>,
+    pub hidden_review: HiddenReview,
+    hidden_review_revision: u64,
     pub report_rows: Vec<usize>,
     pub query: String,
     pub jump: Option<usize>,
@@ -183,7 +187,8 @@ impl State {
             collapsed: BTreeSet::new(),
             rows: Vec::new(),
             object_rows: Vec::new(),
-            hidden_rows: Vec::new(),
+            hidden_review: HiddenReview::default(),
+            hidden_review_revision: 0,
             report_rows: Vec::new(),
             query: String::new(),
             jump: None,
@@ -488,7 +493,7 @@ impl State {
     pub fn refresh(&mut self) {
         self.rows.clear();
         self.object_rows.clear();
-        self.hidden_rows.clear();
+        self.hidden_review.rows.clear();
         self.report_rows.clear();
         let query = self.query.to_lowercase();
         let query = query.trim();
@@ -524,23 +529,9 @@ impl State {
                 }));
         }
         if self.tab == Tab::Hidden {
-            self.hidden_rows
-                .extend(self.hidden.iter().enumerate().filter_map(|(i, finding)| {
-                    (query.is_empty()
-                        || format!(
-                            "page {} {:?} {:?} {:?} {} {} {}",
-                            finding.page_number,
-                            finding.category,
-                            finding.mechanism,
-                            finding.suggested_action,
-                            finding.text,
-                            finding.raw_hex,
-                            finding.id
-                        )
-                        .to_lowercase()
-                        .contains(query))
-                    .then_some(i)
-                }));
+            self.hidden_review
+                .refresh(&self.hidden, self.config.hidden_policy(), query);
+            self.hidden_review_revision = self.config.revision();
         }
         if self.tab == Tab::Report
             && let Some(report) = &self.report
@@ -777,6 +768,44 @@ impl State {
             })
             .map(|(id, _)| id);
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Configuration changes originate in either sidebar, including imports
+    /// and preset restoration. Refresh policy-derived rows before drawing.
+    pub fn sync_hidden_review(&mut self) {
+        if self.tab == Tab::Hidden && self.hidden_review_revision != self.config.revision() {
+            self.refresh();
+        }
+    }
+
+    pub fn set_hidden_filter(&mut self, filter: HiddenFilter) {
+        self.hidden_review.filter = filter;
+        self.refresh();
+    }
+
+    pub fn override_shown_hidden(&mut self, action: Option<HiddenTextAction>, generation: u64) {
+        if self.tab != Tab::Hidden {
+            return;
+        }
+        // A delayed button event must never apply a previously displayed
+        // count to a newly filtered set or a replacement document.
+        if self.hidden_review.generation != generation
+            || self.hidden_review_revision != self.config.revision()
+        {
+            self.sync_hidden_review();
+            "Hidden-text selection changed; review the current rows and apply again"
+                .clone_into(&mut self.status);
+            return;
+        }
+        let findings = &self.hidden;
+        self.config.override_actions(
+            self.hidden_review
+                .rows
+                .iter()
+                .filter_map(|&index| findings.get(index).map(|finding| finding.id.as_str())),
+            action,
+        );
+        self.refresh();
     }
 
     pub fn review_hidden(&mut self) {
@@ -1244,6 +1273,102 @@ mod tests {
         assert!(!state.can_restore_result_config());
         state.receive(Reply::Opened(Side::Before, document("new.pdf", 1)));
         assert_eq!(state.result_config_status(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_review_filters_configured_actions_and_bulk_edits_only_displayed_findings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::hidden_review::HiddenCounts;
+        use pdf_redox::{HiddenTextCategory, HiddenTextMechanism};
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let finding = |page, index, category, text: &str, suggested_action| HiddenTextFinding {
+            id: format!("p{page}-o{index}"),
+            page_number: page,
+            operator_index: index,
+            mechanism: HiddenTextMechanism::RenderingModeInvisible,
+            category,
+            suggested_action,
+            text: text.to_owned(),
+            raw_hex: String::new(),
+            bounds: None,
+            bounds_kind: None,
+            confidence: 0.9,
+            artifact: false,
+        };
+        state.hidden = vec![
+            finding(
+                1,
+                0,
+                HiddenTextCategory::LikelyRedactionLeak,
+                "secret alpha",
+                HiddenTextAction::Remove,
+            ),
+            finding(
+                1,
+                1,
+                HiddenTextCategory::LikelyRedactionLeak,
+                "secret beta",
+                HiddenTextAction::Remove,
+            ),
+            finding(
+                2,
+                0,
+                HiddenTextCategory::OcrOverlay,
+                "searchable text",
+                HiddenTextAction::Keep,
+            ),
+        ];
+        state.set_tab(Tab::Hidden);
+        assert_eq!(
+            state.hidden_review.counts,
+            HiddenCounts {
+                keep: 3,
+                remove: 0,
+                overridden: 0,
+                differs_from_recommendation: 2,
+            }
+        );
+        state
+            .config
+            .category(HiddenTextCategory::LikelyRedactionLeak, true);
+        state.sync_hidden_review();
+        state.set_hidden_filter(HiddenFilter::Configured(HiddenTextAction::Remove));
+        assert_eq!(state.hidden_review.rows, [0, 1]);
+        let both_shown = state.hidden_review.generation;
+        state.filter("alpha".to_owned());
+        assert_eq!(state.hidden_review.rows, [0]);
+        state.override_shown_hidden(Some(HiddenTextAction::Keep), both_shown);
+        assert!(state.config.override_for("p1-o0").is_none());
+        assert!(state.config.override_for("p1-o1").is_none());
+        state.override_shown_hidden(Some(HiddenTextAction::Keep), state.hidden_review.generation);
+        assert!(state.hidden_review.rows.is_empty());
+        assert_eq!(
+            state.config.override_for("p1-o0"),
+            Some(HiddenTextAction::Keep)
+        );
+        assert_eq!(state.config.override_for("p1-o1"), None);
+        assert_eq!(state.config.override_for("p2-o0"), None);
+        state.filter(String::new());
+        state.set_hidden_filter(HiddenFilter::Overridden);
+        assert_eq!(state.hidden_review.rows, [0]);
+        assert_eq!(
+            state.hidden_review.counts,
+            HiddenCounts {
+                keep: 2,
+                remove: 1,
+                overridden: 1,
+                differs_from_recommendation: 1,
+            }
+        );
+        state.override_shown_hidden(None, state.hidden_review.generation);
+        assert!(state.hidden_review.rows.is_empty());
+        state.set_hidden_filter(HiddenFilter::Configured(HiddenTextAction::Keep));
+        assert_eq!(state.hidden_review.rows, [2]);
         Ok(())
     }
 

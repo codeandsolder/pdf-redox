@@ -76,7 +76,15 @@ overwriting an existing path; enter a new destination when saving again.
   JSON. Metrics retain unambiguous JSON Pointer paths, including nested
   maps and arrays; zero, false, null and empty values can be revealed.
   Timing bars are relative to the slowest measured stage, not a sum of
-  possibly overlapping stage times. Search also filters hidden-text findings.
+  possibly overlapping stage times.
+- Hidden-text review shows both the configured optimizer action and its
+  separate heuristic recommendation, semantic category confidence, and
+  available glyph-bounds provenance. Filter configured keeps/removes or
+  explicit overrides; text search further narrows the rows. Bulk actions
+  apply only to the currently shown findings and can reset them to the
+  category policy. Counts update when the configuration changes in either
+  sidebar or through settings import. Configured actions are requested
+  edits, not a guarantee of edit admissibility or other optimization effects.
 - Browse all interpreted decoded streams from the Source tab, with stream
   identity, byte length, and navigation between streams. Find next/previous
   searches exact decoded bytes (case-sensitive literal UTF-8 text or

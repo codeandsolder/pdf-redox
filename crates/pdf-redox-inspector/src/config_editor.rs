@@ -1,5 +1,5 @@
 use pdf_redox::{
-    Config, HiddenTextAction, HiddenTextCategory,
+    Config, HiddenTextAction, HiddenTextCategory, HiddenTextPolicy,
     config_schema::{ConfigField, FieldMeta},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -178,15 +178,31 @@ impl ConfigEditor {
         }
     }
 
+    pub const fn hidden_policy(&self) -> &HiddenTextPolicy {
+        &self.value.hidden_text
+    }
+
     pub fn override_action(&mut self, id: &str, action: Option<HiddenTextAction>) {
-        self.changed();
-        if let Some(action) = action {
-            self.value
-                .hidden_text
-                .overrides
-                .insert(id.to_owned(), action);
-        } else {
-            self.value.hidden_text.overrides.remove(id);
+        self.override_actions([id], action);
+    }
+
+    pub fn override_actions<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a str>,
+        action: Option<HiddenTextAction>,
+    ) {
+        let overrides = &mut self.value.hidden_text.overrides;
+        let mut changed = false;
+        for id in ids {
+            let previous = if let Some(action) = action {
+                overrides.insert(id.to_owned(), action)
+            } else {
+                overrides.remove(id)
+            };
+            changed |= previous != action;
+        }
+        if changed {
+            self.changed();
         }
     }
 

@@ -2,12 +2,13 @@ use crate::{
     camera::Camera,
     config_editor::{Field, FieldKey, FieldValue, Preset},
     content_view::SearchDirection,
+    hidden_review::HiddenFilter,
     report_view::ReportMode,
     state::{ComparisonMode, State, Tab, object_name},
     worker::{RenderedPage, Side},
 };
-use pdf_redox::config_schema::HIDDEN_CATEGORIES;
 use pdf_redox::inspection::PaintKind;
+use pdf_redox::{HiddenTextAction, config_schema::HIDDEN_CATEGORIES};
 use std::path::PathBuf;
 use yarugc_app::{
     AnyWidgetView, Color, WidgetView,
@@ -709,8 +710,7 @@ fn detail(s: &State) -> View {
 }
 
 fn hidden_row(s: &mut State, index: usize) -> View {
-    use pdf_redox::HiddenTextAction;
-    let Some(&index) = s.hidden_rows.get(index) else {
+    let Some(&index) = s.hidden_review.rows.get(index) else {
         return label("").boxed();
     };
     let Some(finding) = s.hidden.get(index) else {
@@ -718,6 +718,7 @@ fn hidden_row(s: &mut State, index: usize) -> View {
     };
     let id = finding.id.clone();
     let decision = s.config.override_for(&id);
+    let action = s.config.hidden_policy().action_for(finding);
     let keep = id.clone();
     let remove = id.clone();
     let label_text = if finding.text.is_empty() {
@@ -732,9 +733,25 @@ fn hidden_row(s: &mut State, index: usize) -> View {
         ),
         prose(label_text),
         prose(format!(
-            "{:?} · recommendation: {:?}",
-            finding.mechanism, finding.suggested_action
+            "{:?} · category confidence {:.0}%",
+            finding.mechanism,
+            finding.confidence * 100.0
         )),
+        prose(format!(
+            "Configured: {action:?} ({}) · recommended: {:?}",
+            if decision.is_some() {
+                "override"
+            } else {
+                "category policy"
+            },
+            finding.suggested_action
+        )),
+        finding.bounds.map(|bounds| {
+            prose(format!(
+                "PDF-space bounds: {:.2}, {:.2} – {:.2}, {:.2} pt · {:?}",
+                bounds.x0, bounds.y0, bounds.x1, bounds.y1, finding.bounds_kind
+            ))
+        }),
         flex_row((
             text_button("Default", move |s: &mut State| {
                 s.config.override_action(&id, None);
@@ -751,6 +768,74 @@ fn hidden_row(s: &mut State, index: usize) -> View {
             })
             .disabled(decision == Some(HiddenTextAction::Remove)),
         )),
+    ))
+    .gap(3.px())
+    .boxed()
+}
+
+fn hidden_panel(s: &State) -> View {
+    if !s.hidden_scanned {
+        return flex_col((
+            prose(if s.docs[Side::Before.index()].is_none() {
+                "Open an original PDF to analyze hidden text."
+            } else {
+                "Analyze the original PDF to review hidden-text findings."
+            }),
+            text_button("Analyze original", State::review_hidden)
+                .disabled(s.busy || s.docs[Side::Before.index()].is_none()),
+        ))
+        .boxed();
+    }
+    if s.hidden.is_empty() {
+        return prose("The analysis returned no hidden-text findings.").boxed();
+    }
+    let review = &s.hidden_review;
+    let generation = review.generation;
+    let counts = review.counts;
+    let shown = review.rows.len();
+    let filter_button = |name, filter| {
+        text_button(name, move |s: &mut State| s.set_hidden_filter(filter))
+            .disabled(review.filter == filter)
+            .flex(1.0)
+    };
+    flex_col((
+        prose(format!(
+            "Configured: {} keep · {} remove",
+            counts.keep, counts.remove
+        )),
+        prose(format!(
+            "{} overrides · {} differ from recommendation",
+            counts.overridden, counts.differs_from_recommendation
+        )),
+        flex_row((
+            filter_button("All", HiddenFilter::All),
+            filter_button("Keep", HiddenFilter::Configured(HiddenTextAction::Keep)),
+            filter_button("Remove", HiddenFilter::Configured(HiddenTextAction::Remove)),
+            filter_button("Overrides", HiddenFilter::Overridden),
+        ))
+        .gap(3.px()),
+        label(format!("Apply to {shown} shown findings")),
+        flex_row((
+            text_button("Keep shown", move |s: &mut State| {
+                s.override_shown_hidden(Some(HiddenTextAction::Keep), generation)
+            })
+            .disabled(shown == 0)
+            .flex(1.0),
+            text_button("Remove shown", move |s: &mut State| {
+                s.override_shown_hidden(Some(HiddenTextAction::Remove), generation)
+            })
+            .disabled(shown == 0)
+            .flex(1.0),
+        ))
+        .gap(3.px()),
+        text_button("Reset shown to category policy", move |s: &mut State| {
+            s.override_shown_hidden(None, generation)
+        })
+        .disabled(shown == 0),
+        (shown == 0).then(|| prose("No findings match the selected filter.")),
+        virtual_scroll(shown, hidden_row)
+            .extent_revision(s.revision)
+            .flex(1.0),
     ))
     .gap(3.px())
     .boxed()
@@ -945,9 +1030,7 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
             .extent_revision(s.revision)
             .boxed(),
         Tab::Content => content_panel(s),
-        Tab::Hidden => virtual_scroll(s.hidden_rows.len(), hidden_row)
-            .extent_revision(s.revision)
-            .boxed(),
+        Tab::Hidden => hidden_panel(s),
         Tab::Report => report_panel(s),
     };
     let catalog = s.docs[s.active.index()].as_ref().map(|d| d.catalog);
@@ -968,7 +1051,7 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
         let matches = match s.tab {
             Tab::Paint => s.rows.len(),
             Tab::Objects => s.object_rows.len(),
-            Tab::Hidden => s.hidden_rows.len(),
+            Tab::Hidden => s.hidden_review.rows.len(),
             Tab::Report => s.report_rows.len(),
             Tab::Content => 0,
         };
@@ -1191,6 +1274,7 @@ fn workspace_footer(s: &State) -> View {
 }
 
 pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
+    s.sync_hidden_review();
     let summary = [Side::Before, Side::After]
         .into_iter()
         .map(|side| {
