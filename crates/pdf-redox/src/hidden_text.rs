@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod font;
 mod outline;
-use font::{Direction, FontInfo, TextRun, build_fonts};
+use font::{Direction, FontInfo, FontPaint, TextRun, build_fonts};
 pub use outline::FontSources;
 use outline::OutlineFonts;
 
@@ -522,6 +522,12 @@ impl TextClip {
     }
 }
 
+struct SavedGraphics {
+    graphics: GraphicsState,
+    text: TextState,
+    text_object: Option<usize>,
+}
+
 struct PageScanner<'a> {
     page_number: usize,
     crop: Rect,
@@ -531,7 +537,7 @@ struct PageScanner<'a> {
     base_ocg_off: bool,
     on_ocgs: &'a BTreeSet<ObjectKey>,
     graphics: GraphicsState,
-    graphics_stack: Vec<(GraphicsState, TextState)>,
+    graphics_stack: Vec<SavedGraphics>,
     text: TextState,
     marked: Vec<MarkedState>,
     operands: Vec<OperandSpan>,
@@ -764,9 +770,10 @@ impl<'a> PageScanner<'a> {
         strings: &[Vec<u8>],
         adjustments: &[f64],
         page_run: &TextRun,
-        from_outlines: bool,
+        from_renderer: bool,
     ) -> TextClip {
-        if !matches!(self.text.render_mode, 4..=7)
+        if font.paint == FontPaint::Type3
+            || !matches!(self.text.render_mode, 4..=7)
             || strings.iter().all(Vec::is_empty)
             || self.optional_hidden()
         {
@@ -775,7 +782,7 @@ impl<'a> PageScanner<'a> {
         if self.text_object_start.is_none()
             || self.marked.iter().any(|state| state.optional_content)
             || self.text.position != PositionEvidence::Renderer
-            || !from_outlines
+            || !from_renderer
         {
             return TextClip::Unknown;
         }
@@ -815,7 +822,7 @@ impl<'a> PageScanner<'a> {
         &self,
         transform: Matrix,
         visibility_bounds: Option<Rect>,
-        ordinary_font: bool,
+        font_paint: FontPaint,
     ) -> Option<HiddenTextMechanism> {
         let degenerate = transform.is_finite()
             && (transform
@@ -826,13 +833,15 @@ impl<'a> PageScanner<'a> {
                 || self.text.horizontal_scale == 0.0);
         if self.text.render_mode == 3 {
             Some(HiddenTextMechanism::RenderingModeInvisible)
-        } else if self.text.render_mode == 7 {
+        } else if self.text.render_mode == 7 && font_paint != FontPaint::Type3 {
             Some(HiddenTextMechanism::ClipOnlyRenderingMode)
-        } else if self.graphics.zero_text_alpha(self.text.render_mode) {
+        } else if font_paint != FontPaint::Type3
+            && self.graphics.zero_text_alpha(self.text.render_mode)
+        {
             Some(HiddenTextMechanism::ZeroOpacity)
         } else if self.optional_hidden() {
             Some(HiddenTextMechanism::OptionalContentHidden)
-        } else if degenerate && !self.active_text_stroke() && ordinary_font {
+        } else if degenerate && !self.active_text_stroke() && font_paint == FontPaint::Outline {
             Some(HiddenTextMechanism::DegenerateTransform)
         } else if visibility_bounds.is_some_and(|rect| self.crop.intersection(rect).is_none()) {
             Some(HiddenTextMechanism::OutsideCropBox)
@@ -858,17 +867,20 @@ impl<'a> PageScanner<'a> {
             || self.graphics.zero_text_alpha(self.text.render_mode)
             || matches!(self.text.render_mode, 4..=7);
         let transform = self.combined_text_matrix();
-        let (run, from_outlines) =
+        let (run, from_renderer) =
             self.measure_text(font, strings, tj_adjustments, transform, need_bounds);
-        let clip = self.text_clip_contribution(font, strings, tj_adjustments, &run, from_outlines);
-        let ordinary_show = font.ordinary_paint && matches!(self.text.render_mode, 0..=3);
+        let clip = self.text_clip_contribution(font, strings, tj_adjustments, &run, from_renderer);
+        let ordinary_show =
+            font.paint == FontPaint::Outline && matches!(self.text.render_mode, 0..=3);
         let automatic_removal_allowed = self.automatic_removal_allowed
             && self.graphics.compositing.effects_known()
             && self.text.position.known()
             && run.complete
             && font.metrics_known()
             && !self.marked.iter().any(|state| state.optional_content);
-        let bounds = if from_outlines {
+        let bounds = if font.paint == FontPaint::Type3 {
+            None
+        } else if from_renderer {
             run.bounds
                 .filter(|bounds| self.text.position.known() && bounds.area().is_finite())
         } else if need_bounds {
@@ -877,15 +889,14 @@ impl<'a> PageScanner<'a> {
             None
         };
         let bounds_kind = bounds.map(|_| {
-            if from_outlines && self.text.position == PositionEvidence::Renderer {
+            if from_renderer && self.text.position == PositionEvidence::Renderer {
                 HiddenTextBoundsKind::GlyphOutline
             } else {
                 HiddenTextBoundsKind::MetricEstimate
             }
         });
         let (bounds, bounds_kind, visibility_bounds) = self.paint_geometry(bounds, bounds_kind);
-        let initial_mechanism =
-            self.text_mechanism(transform, visibility_bounds, font.ordinary_paint);
+        let initial_mechanism = self.text_mechanism(transform, visibility_bounds, font.paint);
 
         let id = format!("p{}-o{}", self.page_number, self.operator_index);
         self.text_events.push(TextEvent {
@@ -907,7 +918,7 @@ impl<'a> PageScanner<'a> {
             artifact: self.marked_artifact(),
         });
 
-        if !from_outlines && has_codes {
+        if !from_renderer && has_codes {
             self.text.position.mark_estimated();
         }
         if run.complete {
@@ -1116,26 +1127,34 @@ impl<'a> PageScanner<'a> {
     fn apply_operator(&mut self, operator: &[u8], span_start: usize) {
         match operator {
             b"q" => {
-                // In-text q/Q is recovered differently by PDF interpreters:
-                // the accumulated clip may be restored with the text state.
-                // Do not infer exclusion from such a partially restored path.
+                // Pending text clip outlines have not yet been applied at ET.
+                // Do not infer exclusion if a renderer restores that pending
+                // path differently from the accumulated clipping semantics.
                 if self.text_object_start.is_some() {
                     self.text_clip.invalidate_geometry();
                 }
-                self.graphics_stack.push((self.graphics, self.text.clone()));
+                self.graphics_stack.push(SavedGraphics {
+                    graphics: self.graphics,
+                    text: self.text.clone(),
+                    text_object: self.text_object_start,
+                });
             }
             b"Q" => {
                 if self.text_object_start.is_some() {
                     self.text_clip.invalidate_geometry();
                 }
-                if let Some((graphics, mut text)) = self.graphics_stack.pop() {
-                    self.graphics = graphics;
-                    // q/Q restores text state parameters, not the current
-                    // text and text-line matrices.
-                    text.matrix = self.text.matrix;
-                    text.line_matrix = self.text.line_matrix;
-                    text.position = self.text.position;
-                    self.text = text;
+                if let Some(saved) = self.graphics_stack.pop() {
+                    self.graphics = saved.graphics;
+                    self.text = saved.text;
+                    // ISO 32000-2:2020, 9.4.1 (approved erratum):
+                    // within a text object, q/Q also save/restore Tm and Tlm.
+                    // A frame crossing an open text object is malformed and
+                    // cannot establish a subsequent exact glyph position.
+                    if self.text_object_start != saved.text_object {
+                        self.text.position = PositionEvidence::Unknown;
+                    }
+                } else {
+                    self.text.position = PositionEvidence::Unknown;
                 }
             }
             b"cm" => {
@@ -2000,8 +2019,8 @@ fn should_prune_physically_hidden(finding: &HiddenTextFinding) -> bool {
 /// change line position and spacing, so replace only their string operand.
 #[derive(Default)]
 struct TextPositionTrace {
-    current: SmallVec<[usize; 2]>,
-    saved: Vec<SmallVec<[usize; 2]>>,
+    current: Option<usize>,
+    saved: Vec<(bool, Option<usize>)>,
     shows: Vec<TextPositionUse>,
     observed: BTreeSet<usize>,
     in_text: bool,
@@ -2009,7 +2028,7 @@ struct TextPositionTrace {
 }
 
 struct TextPositionUse {
-    predecessors: SmallVec<[usize; 2]>,
+    predecessor: Option<usize>,
     edit: Option<ContentEdit>,
     group: Option<usize>,
     observes_position: bool,
@@ -2027,22 +2046,21 @@ impl TextPositionTrace {
             b"BT" if count == 0 => {
                 self.invalid |= self.in_text;
                 self.in_text = true;
-                self.current.clear();
+                self.current = None;
             }
             b"ET" if count == 0 => {
-                self.invalid |= !self.in_text;
+                self.invalid |=
+                    !self.in_text || self.saved.last().is_some_and(|(in_text, _)| *in_text);
                 self.in_text = false;
-                self.current.clear();
+                self.current = None;
             }
-            b"q" if count == 0 => self.saved.push(self.current.clone()),
+            b"q" if count == 0 => self.saved.push((self.in_text, self.current)),
             b"Q" if count == 0 => {
-                if let Some(saved) = self.saved.pop() {
-                    // PDF text matrices are not part of the graphics state,
-                    // but recovering interpreters may restore them with Q.
-                    // Preserve dependencies under either interpretation.
-                    self.current.extend(saved);
-                    self.current.sort_unstable();
-                    self.current.dedup();
+                if let Some((in_text, saved)) = self.saved.pop() {
+                    self.invalid |= self.in_text != in_text;
+                    // Restoring Tm discards advances within the saved frame;
+                    // paints inside it have already recorded their producers.
+                    self.current = saved;
                 } else {
                     self.invalid = true;
                 }
@@ -2052,21 +2070,21 @@ impl TextPositionTrace {
                     && crate::content_stream::instruction_number_array::<6>(instruction)
                         .is_some_and(|values| values.into_iter().all(f64::is_finite)) =>
             {
-                self.current.clear();
+                self.current = None;
             }
             b"Td" | b"TD"
                 if self.in_text
                     && crate::content_stream::instruction_number_array::<2>(instruction)
                         .is_some_and(|values| values.into_iter().all(f64::is_finite)) =>
             {
-                self.current.clear();
+                self.current = None;
             }
-            b"T*" if self.in_text && count == 0 => self.current.clear(),
+            b"T*" if self.in_text && count == 0 => self.current = None,
             b"Tj" | b"TJ" | b"'" | b"\"" => self.show(instruction, selected),
             b"BT" | b"ET" | b"q" | b"Q" | b"Tm" | b"Td" | b"TD" | b"T*" => self.invalid = true,
             // Nonstandard nested painting inside a text object can observe
             // inherited text position. Do not remove its producers.
-            b"Do" | b"BI" if self.in_text => self.observed.extend(self.current.iter().copied()),
+            b"Do" | b"BI" if self.in_text => self.observed.extend(self.current),
             _ => {}
         }
     }
@@ -2122,7 +2140,7 @@ impl TextPositionTrace {
         };
         self.invalid |= !self.in_text || !valid;
         if quote && valid {
-            self.current.clear();
+            self.current = None;
         }
         let span = instruction.span();
         let group = selected.get(&span.start).copied();
@@ -2144,12 +2162,12 @@ impl TextPositionTrace {
         };
         let index = self.shows.len();
         self.shows.push(TextPositionUse {
-            predecessors: std::mem::take(&mut self.current),
+            predecessor: self.current.take(),
             edit,
             group,
             observes_position,
         });
-        self.current.push(index);
+        self.current = Some(index);
     }
 
     fn finish(self) -> TextEditPlan {
@@ -2175,7 +2193,7 @@ impl TextPositionTrace {
             }
             required[index] = true;
             let usage = &self.shows[index];
-            pending.extend(usage.predecessors.iter().copied());
+            pending.extend(usage.predecessor);
             if let Some(group) = usage.group
                 && let Some(members) = groups.remove(&group)
             {
@@ -2626,10 +2644,29 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
         for content in [
             b"BT /F 10 Tf /Zero gs 4 Tr (clip) Tj ET 0 0 100 100 re f".as_slice(),
             b"BT /F 10 Tf /AlmostZero gs (faint) Tj ET",
-            b"BT /F 10 Tf /Zero gs q (hidden) Tj Q /Opaque gs (visible) Tj ET",
         ] {
             assert_physical_rewrite(content, content, 0)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_alpha_removal_tracks_saved_text_positions() -> Result<()> {
+        // Advances inside a q/Q frame are dead after Q, but an earlier
+        // advance restored by Q is live even if Tm reset the inner frame.
+        assert_physical_rewrite(
+            b"BT /F 10 Tf /Zero gs q (hidden) Tj Q /Opaque gs (visible) Tj ET",
+            b"BT /F 10 Tf /Zero gs q   Q /Opaque gs (visible) Tj ET",
+            1,
+        )?;
+        let restored = b"BT /F 10 Tf /Zero gs (hidden) Tj q 1 0 0 1 20 20 Tm /Opaque gs (inner) Tj Q /Opaque gs (visible) Tj ET";
+        assert_physical_rewrite(restored, restored, 0)?;
+        let inner = b"BT /F 10 Tf q /Zero gs (hidden) Tj /Opaque gs (visible) Tj Q ET";
+        assert_physical_rewrite(inner, inner, 0)?;
+        // A graphics save crossing a text-object boundary has no reliable
+        // text-position semantics for an edit.
+        let malformed = b"BT /F 10 Tf /Zero gs q (hidden) Tj ET Q";
+        assert_physical_rewrite(malformed, malformed, 0)?;
         Ok(())
     }
 
@@ -2914,19 +2951,83 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
     }
 
     #[test]
-    fn horizontal_spacing_and_graphics_restore_do_not_inflate_or_rewind_bounds() -> Result<()> {
+    fn horizontal_spacing_and_graphics_restore_reinstate_text_and_line_matrices() -> Result<()> {
         let document = hidden_text_fixture(
-            b"BT /F 10 Tf 1 0 0 1 10 50 Tm 3 Tr 4 Tc q (a) Tj Q (a) Tj ET",
-            b"",
-            &[127; 4],
-            b"",
+            b"BT /F 10 Tf 1 0 0 1 10 50 Tm 3 Tr 4 Tc q (a) Tj 1 0 0 1 60 70 Tm (a) Tj Q (a) Tj (a) Tj 12 TL T* (a) Tj ET",
+            b"", &[127; 4], b"",
         )?;
         let findings = analyze_hidden_text(&document)?;
-        assert_eq!(findings.len(), 2);
+        assert_eq!(findings.len(), 5);
         let first = outline_bounds(&findings[0])?;
-        let second = outline_bounds(&findings[1])?;
-        assert_translation(first, second, 9.56, 0.0);
+        assert_translation(first, outline_bounds(&findings[1])?, 50.0, 20.0);
+        assert_translation(first, outline_bounds(&findings[2])?, 0.0, 0.0);
+        assert_translation(first, outline_bounds(&findings[3])?, 9.56, 0.0);
+        assert_translation(first, outline_bounds(&findings[4])?, 0.0, -12.0);
         assert!(first.x1 - first.x0 < 5.56);
+        Ok(())
+    }
+
+    fn type3_text_fixture(content: &[u8]) -> Result<EditDocument> {
+        let mut pdf = crate::test_support::ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /T 5 0 R /F 8 0 R >> /ExtGState << /Zero 9 0 R /Opaque 10 0 R >> >> >>")?;
+        pdf.stream(4, b"", content)?;
+        pdf.object(5, b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 7 11] /FontMatrix [0.125 0 0 0.125 0 0] /FirstChar 65 /LastChar 66 /Widths [7 9] /Encoding << /Differences [65 /A /B] >> /CharProcs << /A 6 0 R /B 7 0 R >> /Resources << /ExtGState << /Opaque 10 0 R >> >> >>")?;
+        pdf.stream(6, b"", b"7 0 0 0 7 11 d1 0 0 7 11 re f")?;
+        pdf.stream(7, b"", b"9 0 d0 /Opaque gs 0 0 7 11 re f")?;
+        pdf.object(8, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")?;
+        pdf.object(9, b"<< /ca 0 /CA 0 >>")?;
+        pdf.object(10, b"<< /ca 1 /CA 1 >>")?;
+        EditDocument::from_bytes(pdf.finish(1)?)
+    }
+
+    #[test]
+    fn type3_programs_do_not_inherit_ordinary_text_visibility_rules() -> Result<()> {
+        for mode in [0, 1, 2, 4, 5, 6, 7] {
+            let input = format!("BT /T 10 Tf {mode} Tr 10 20 Td /Zero gs (B) Tj ET");
+            let document = type3_text_fixture(input.as_bytes())?;
+            assert!(analyze_hidden_text(&document)?.is_empty(), "{mode}");
+        }
+        let document = type3_text_fixture(b"BT /T 10 Tf 3 Tr 10 20 Td (AB) Tj ET")?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].mechanism,
+            HiddenTextMechanism::RenderingModeInvisible
+        );
+        assert_eq!(findings[0].text, "AB");
+        assert_eq!(findings[0].bounds, None);
+        assert_eq!(findings[0].bounds_kind, None);
+        Ok(())
+    }
+
+    #[test]
+    fn type3_font_matrix_advances_surviving_outline_text_without_fake_bounds() -> Result<()> {
+        let document = type3_text_fixture(
+            b"BT /F 10 Tf 3 Tr 1 0 0 1 20 30 Tm (a) Tj 1 0 0 1 20 30 Tm /T 10 Tf 3 Tc 50 Tz [(AB) -200] TJ /F 10 Tf 0 Tc 100 Tz (a) Tj ET",
+        )?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[1].text, "AB");
+        assert_eq!(findings[1].bounds, None);
+        // Type3 widths 7 and 9 in a 0.125-scale font, at 10 points,
+        // two 3pt spacings and a 2pt TJ adjustment, all at 50% Tz.
+        assert_translation(
+            outline_bounds(&findings[0])?,
+            outline_bounds(&findings[2])?,
+            14.0,
+            0.0,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn type3_clip_modes_do_not_clip_later_outline_text() -> Result<()> {
+        let document = type3_text_fixture(
+            b"BT /T 10 Tf 7 Tr 10 20 Td (A) Tj ET BT /F 10 Tf 0 Tr 80 80 Td (a) Tj ET",
+        )?;
+        assert!(analyze_hidden_text(&document)?.is_empty());
         Ok(())
     }
 

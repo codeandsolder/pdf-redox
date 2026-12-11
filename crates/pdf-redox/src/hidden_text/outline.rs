@@ -174,7 +174,7 @@ struct LinearBounds {
 }
 
 struct GlyphGeometry {
-    outline: OutlineGlyph,
+    outline: Option<OutlineGlyph>,
     path: OnceCell<BezPath>,
     linear_bounds: Cell<Option<LinearBounds>>,
     advance: Vec2,
@@ -197,7 +197,11 @@ impl GlyphGeometry {
         {
             cached.bounds
         } else {
-            let path = self.path.get_or_init(|| self.outline.outline());
+            let Some(outline) = &self.outline else {
+                // A Type3 glyph program has no ordinary font outline.
+                return Ok(None);
+            };
+            let path = self.path.get_or_init(|| outline.outline());
             if !path.is_finite() {
                 return Err(());
             }
@@ -251,8 +255,12 @@ impl<'a> OutlineFont<'a> {
 
     fn glyph(&self, code: u32) -> Option<GlyphGeometry> {
         let id = self.font.map_code(code);
-        let FontGlyph::Outline(glyph) = self.font.glyph(id, code) else {
-            return None;
+        let (outline, unicode) = match self.font.glyph(id, code) {
+            FontGlyph::Outline(glyph) => {
+                let unicode = glyph.as_unicode();
+                (Some(glyph), unicode)
+            }
+            FontGlyph::Type3(glyph) => (None, glyph.as_unicode()),
         };
         let advance = self.font.code_advance(code);
         let origin = self.font.origin_displacement(code);
@@ -264,8 +272,8 @@ impl<'a> OutlineFont<'a> {
             return None;
         }
         Some(GlyphGeometry {
-            unicode: glyph.as_unicode(),
-            outline: glyph,
+            unicode,
+            outline,
             path: OnceCell::new(),
             linear_bounds: Cell::new(None),
             advance,
