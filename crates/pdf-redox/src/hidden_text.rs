@@ -460,6 +460,68 @@ impl PathState {
     }
 }
 
+/// Text clipping paths are accumulated through the text object and applied
+/// together at ET. An unknown contribution must not shrink the outer clip.
+#[derive(Debug, Clone, Copy, Default)]
+enum TextClip {
+    #[default]
+    Empty,
+    Bounds {
+        page: Rect,
+        user: Rect,
+    },
+    // A recovered state transition can make a later clip uncertain, but
+    // must not itself act like a clipping paint.
+    UnreliableEmpty,
+    Unknown,
+}
+
+impl TextClip {
+    fn include(&mut self, contribution: Self) {
+        if matches!(contribution, Self::Empty) {
+            return;
+        }
+        *self = match (*self, contribution) {
+            (Self::Empty, next) => next,
+            (Self::UnreliableEmpty, Self::UnreliableEmpty) => Self::UnreliableEmpty,
+            (
+                Self::Bounds { page, user },
+                Self::Bounds {
+                    page: next_page,
+                    user: next_user,
+                },
+            ) => Self::Bounds {
+                page: page.union(next_page),
+                user: user.union(next_user),
+            },
+            _ => Self::Unknown,
+        };
+    }
+
+    fn invalidate_geometry(&mut self) {
+        self.include(Self::UnreliableEmpty);
+    }
+
+    fn apply(self, graphics: &mut GraphicsState) {
+        match self {
+            Self::Empty | Self::UnreliableEmpty => {}
+            Self::Unknown => graphics.clip_exact = false,
+            Self::Bounds { page, user } => {
+                graphics.clip_exact = false;
+                // Enclose both the path at the show transform and the
+                // renderer's user-space accumulation transformed at ET.
+                // Normally these coincide; cm inside BT can separate them.
+                if let Some(end_bounds) = user.transformed_bounds(graphics.ctm) {
+                    let outer = page.union(end_bounds);
+                    if outer.area().is_finite() && outer.area() > 0.0 {
+                        graphics.clip = graphics.clip.and_then(|clip| clip.intersection(outer));
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct PageScanner<'a> {
     page_number: usize,
     crop: Rect,
@@ -483,6 +545,7 @@ struct PageScanner<'a> {
     automatic_removal_allowed: bool,
     purpose: ScanPurpose,
     text_object_start: Option<usize>,
+    text_clip: TextClip,
 }
 
 impl<'a> PageScanner<'a> {
@@ -526,6 +589,7 @@ impl<'a> PageScanner<'a> {
             automatic_removal_allowed: true,
             purpose: ScanPurpose::Diagnostic,
             text_object_start: None,
+            text_clip: TextClip::Empty,
         }
     }
 
@@ -665,30 +729,123 @@ impl<'a> PageScanner<'a> {
         (run, false)
     }
 
+    const fn active_text_stroke(&self) -> bool {
+        matches!(self.text.render_mode, 1 | 2 | 5 | 6)
+            && !matches!(self.graphics.stroke_alpha, PaintAlpha::Zero)
+    }
+
     fn paint_geometry(
         &self,
         bounds: Option<Rect>,
         kind: Option<HiddenTextBoundsKind>,
     ) -> (Option<Rect>, Option<HiddenTextBoundsKind>, Option<Rect>) {
-        if !matches!(self.text.render_mode, 1 | 2 | 5 | 6) {
-            return (bounds, kind, bounds);
+        if self.active_text_stroke() {
+            if kind == Some(HiddenTextBoundsKind::GlyphOutline)
+                && let Some(bounds) = bounds
+                && let Some(envelope) = self.graphics.stroke.envelope(bounds, self.graphics.ctm)
+                && envelope.area().is_finite()
+                && envelope.area() > 0.0
+            {
+                return (
+                    Some(envelope),
+                    Some(HiddenTextBoundsKind::StrokeEnvelope),
+                    Some(envelope),
+                );
+            }
+            return (bounds, kind, None);
         }
-        // A nonpainting stroke in fill-and-stroke mode cannot extend the ink.
-        if matches!(self.text.render_mode, 2 | 6) && self.graphics.stroke_alpha == PaintAlpha::Zero
+        let visible = bounds.filter(|bounds| bounds.area().is_finite() && bounds.area() > 0.0);
+        (visible, kind.filter(|_| visible.is_some()), visible)
+    }
+
+    fn text_clip_contribution(
+        &self,
+        font: &FontInfo,
+        strings: &[Vec<u8>],
+        adjustments: &[f64],
+        page_run: &TextRun,
+        from_outlines: bool,
+    ) -> TextClip {
+        if !matches!(self.text.render_mode, 4..=7)
+            || strings.iter().all(Vec::is_empty)
+            || self.optional_hidden()
         {
-            return (bounds, kind, bounds);
+            return TextClip::Empty;
         }
-        if kind == Some(HiddenTextBoundsKind::GlyphOutline)
-            && let Some(bounds) = bounds
-            && let Some(envelope) = self.graphics.stroke.envelope(bounds, self.graphics.ctm)
+        if self.text_object_start.is_none()
+            || self.marked.iter().any(|state| state.optional_content)
+            || self.text.position != PositionEvidence::Renderer
+            || !from_outlines
         {
-            return (
-                Some(envelope),
-                Some(HiddenTextBoundsKind::StrokeEnvelope),
-                Some(envelope),
-            );
+            return TextClip::Unknown;
         }
-        (bounds, kind, None)
+        let Some(page) = page_run.bounds else {
+            // Empty glyph outlines, such as a space, add no path.
+            return TextClip::Empty;
+        };
+        if self.graphics.ctm == Matrix::default() {
+            return TextClip::Bounds { page, user: page };
+        }
+        let Some(user) = self
+            .outline_fonts
+            .as_ref()
+            .and_then(|fonts| {
+                fonts.measure(
+                    font,
+                    strings,
+                    adjustments,
+                    &self.text,
+                    self.text.matrix,
+                    true,
+                )
+            })
+            .and_then(|run| run.bounds)
+        else {
+            return TextClip::Unknown;
+        };
+        TextClip::Bounds { page, user }
+    }
+
+    fn finish_text_object(&mut self) {
+        std::mem::take(&mut self.text_clip).apply(&mut self.graphics);
+        self.text_object_start = None;
+    }
+
+    fn text_mechanism(
+        &self,
+        transform: Matrix,
+        visibility_bounds: Option<Rect>,
+        ordinary_font: bool,
+    ) -> Option<HiddenTextMechanism> {
+        let degenerate = transform.is_finite()
+            && (transform
+                .a
+                .mul_add(transform.d, -(transform.b * transform.c))
+                == 0.0
+                || self.text.font_size == 0.0
+                || self.text.horizontal_scale == 0.0);
+        if self.text.render_mode == 3 {
+            Some(HiddenTextMechanism::RenderingModeInvisible)
+        } else if self.text.render_mode == 7 {
+            Some(HiddenTextMechanism::ClipOnlyRenderingMode)
+        } else if self.graphics.zero_text_alpha(self.text.render_mode) {
+            Some(HiddenTextMechanism::ZeroOpacity)
+        } else if self.optional_hidden() {
+            Some(HiddenTextMechanism::OptionalContentHidden)
+        } else if degenerate && !self.active_text_stroke() && ordinary_font {
+            Some(HiddenTextMechanism::DegenerateTransform)
+        } else if visibility_bounds.is_some_and(|rect| self.crop.intersection(rect).is_none()) {
+            Some(HiddenTextMechanism::OutsideCropBox)
+        } else if visibility_bounds.is_some_and(|rect| {
+            self.graphics
+                .clip
+                .and_then(|clip| clip.intersection(rect))
+                .is_none()
+        }) {
+            Some(HiddenTextMechanism::ClippedOut)
+        } else {
+            None
+        }
     }
 
     fn show_text(&mut self, strings: &[Vec<u8>], tj_adjustments: &[f64], span_start: usize) {
@@ -698,10 +855,12 @@ impl<'a> PageScanner<'a> {
         let raw: Vec<u8> = strings.iter().flatten().copied().collect();
         let has_codes = !raw.is_empty();
         let need_bounds = matches!(self.purpose, ScanPurpose::Diagnostic)
-            || self.graphics.zero_text_alpha(self.text.render_mode);
+            || self.graphics.zero_text_alpha(self.text.render_mode)
+            || matches!(self.text.render_mode, 4..=7);
         let transform = self.combined_text_matrix();
         let (run, from_outlines) =
             self.measure_text(font, strings, tj_adjustments, transform, need_bounds);
+        let clip = self.text_clip_contribution(font, strings, tj_adjustments, &run, from_outlines);
         let ordinary_show = font.ordinary_paint && matches!(self.text.render_mode, 0..=3);
         let automatic_removal_allowed = self.automatic_removal_allowed
             && self.graphics.compositing.effects_known()
@@ -710,9 +869,8 @@ impl<'a> PageScanner<'a> {
             && font.metrics_known()
             && !self.marked.iter().any(|state| state.optional_content);
         let bounds = if from_outlines {
-            run.bounds.filter(|bounds| {
-                self.text.position.known() && bounds.area().is_finite() && bounds.area() > 1e-12
-            })
+            run.bounds
+                .filter(|bounds| self.text.position.known() && bounds.area().is_finite())
         } else if need_bounds {
             self.text_bounds(&run)
         } else {
@@ -726,35 +884,8 @@ impl<'a> PageScanner<'a> {
             }
         });
         let (bounds, bounds_kind, visibility_bounds) = self.paint_geometry(bounds, bounds_kind);
-        let degenerate = transform.is_finite()
-            && (transform
-                .a
-                .mul_add(transform.d, -(transform.b * transform.c))
-                == 0.0
-                || self.text.font_size == 0.0
-                || self.text.horizontal_scale == 0.0);
-        let initial_mechanism = if self.text.render_mode == 3 {
-            Some(HiddenTextMechanism::RenderingModeInvisible)
-        } else if self.text.render_mode == 7 {
-            Some(HiddenTextMechanism::ClipOnlyRenderingMode)
-        } else if self.graphics.zero_text_alpha(self.text.render_mode) {
-            Some(HiddenTextMechanism::ZeroOpacity)
-        } else if self.optional_hidden() {
-            Some(HiddenTextMechanism::OptionalContentHidden)
-        } else if degenerate {
-            Some(HiddenTextMechanism::DegenerateTransform)
-        } else if visibility_bounds.is_some_and(|rect| self.crop.intersection(rect).is_none()) {
-            Some(HiddenTextMechanism::OutsideCropBox)
-        } else if visibility_bounds.is_some_and(|rect| {
-            self.graphics
-                .clip
-                .and_then(|clip| clip.intersection(rect))
-                .is_none()
-        }) {
-            Some(HiddenTextMechanism::ClippedOut)
-        } else {
-            None
-        };
+        let initial_mechanism =
+            self.text_mechanism(transform, visibility_bounds, font.ordinary_paint);
 
         let id = format!("p{}-o{}", self.page_number, self.operator_index);
         self.text_events.push(TextEvent {
@@ -784,8 +915,9 @@ impl<'a> PageScanner<'a> {
         } else {
             self.text.position = PositionEvidence::Unknown;
         }
-        if matches!(self.text.render_mode, 4..=7) {
-            self.graphics.clip_exact = false;
+        self.text_clip.include(clip);
+        if self.text_object_start.is_none() {
+            self.finish_text_object();
         }
     }
 
@@ -983,8 +1115,19 @@ impl<'a> PageScanner<'a> {
     )]
     fn apply_operator(&mut self, operator: &[u8], span_start: usize) {
         match operator {
-            b"q" => self.graphics_stack.push((self.graphics, self.text.clone())),
+            b"q" => {
+                // In-text q/Q is recovered differently by PDF interpreters:
+                // the accumulated clip may be restored with the text state.
+                // Do not infer exclusion from such a partially restored path.
+                if self.text_object_start.is_some() {
+                    self.text_clip.invalidate_geometry();
+                }
+                self.graphics_stack.push((self.graphics, self.text.clone()));
+            }
             b"Q" => {
+                if self.text_object_start.is_some() {
+                    self.text_clip.invalidate_geometry();
+                }
                 if let Some((graphics, mut text)) = self.graphics_stack.pop() {
                     self.graphics = graphics;
                     // q/Q restores text state parameters, not the current
@@ -1005,15 +1148,23 @@ impl<'a> PageScanner<'a> {
                         .concat(Matrix::new(v[0], v[1], v[2], v[3], v[4], v[5]));
                 } else {
                     self.graphics.clip_exact = false;
+                    if self.text_object_start.is_some() {
+                        self.text_clip.invalidate_geometry();
+                    }
                 }
             }
             b"BT" => {
+                if self.text_object_start.is_some() {
+                    self.text_clip.invalidate_geometry();
+                } else {
+                    self.text_clip = TextClip::Empty;
+                }
                 self.text.matrix = Matrix::default();
                 self.text.line_matrix = Matrix::default();
                 self.text.position = PositionEvidence::Renderer;
                 self.text_object_start = Some(span_start);
             }
-            b"ET" => self.text_object_start = None,
+            b"ET" => self.finish_text_object(),
             b"Tf" => {
                 if self.operands.len() == 2
                     && let Some(font) = self.name_at(0)
@@ -2968,6 +3119,96 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
         // Only the second large rectangle covers the stroke, not the small
         // redaction-like first rectangle. The large cover is not a leak.
         assert_eq!(findings[0].category, HiddenTextCategory::OtherInvisible);
+        Ok(())
+    }
+
+    #[test]
+    fn singular_text_matrix_does_not_hide_a_painted_stroke() -> Result<()> {
+        for (setup, mode, expected) in [
+            (b"".as_slice(), 1, None),
+            (b"", 2, None),
+            (b"", 0, Some(HiddenTextMechanism::DegenerateTransform)),
+            (b"/Zero gs", 1, Some(HiddenTextMechanism::ZeroOpacity)),
+        ] {
+            let input = [
+                b"1 w 1 j ".as_slice(),
+                setup,
+                format!(" BT /F 10 Tf 0 Tz 1 0 0 1 30 50 Tm {mode} Tr (a) Tj ET").as_bytes(),
+            ]
+            .concat();
+            let document = hidden_text_fixture(&input, b"", &[127; 4], b"")?;
+            let findings = analyze_hidden_text(&document)?;
+            assert_eq!(findings.first().map(|finding| finding.mechanism), expected);
+        }
+        let document = hidden_text_fixture(
+            b"1 w 1 j BT /F 10 Tf 0 Tz 1 0 0 1 30 50 Tm 1 Tr (a) Tj ET 0 g 25 45 10 20 re f",
+            b"",
+            &[127; 4],
+            b"",
+        )?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].mechanism,
+            HiddenTextMechanism::CoveredByOpaqueFill
+        );
+        assert_eq!(
+            findings[0].bounds_kind,
+            Some(HiddenTextBoundsKind::StrokeEnvelope)
+        );
+        let bounds = findings[0]
+            .bounds
+            .ok_or_else(|| crate::Error::Invalid("missing stroke envelope".into()))?;
+        assert!((bounds.x1 - bounds.x0 - 1.0).abs() < 1e-8);
+        Ok(())
+    }
+
+    #[test]
+    fn text_clipping_applies_union_at_end_text_and_is_restored_by_q() -> Result<()> {
+        let document = hidden_text_fixture(
+            b"q BT /F 10 Tf 4 Tr 1 0 0 1 10 20 Tm (a) Tj 1 0 0 1 70 60 Tm (a) Tj ET BT 0 Tr 1 0 0 1 70 60 Tm (a) Tj 1 0 0 1 90 90 Tm (outside) Tj ET Q BT 0 Tr 1 0 0 1 90 90 Tm (a) Tj ET",
+            b"", &[127; 4], b"",
+        )?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].text, "outside");
+        assert_eq!(findings[0].mechanism, HiddenTextMechanism::ClippedOut);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_text_graphics_save_does_not_invalidate_cover_evidence() -> Result<()> {
+        let document = hidden_text_fixture(
+            b"BT /F 10 Tf 10 20 Td q (a) Tj Q ET 0 g 5 15 20 20 re f",
+            b"",
+            &[127; 4],
+            b"",
+        )?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].mechanism,
+            HiddenTextMechanism::CoveredByOpaqueFill
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_or_empty_text_clips_do_not_invent_exclusion() -> Result<()> {
+        for clip in [
+            b"BT /F 10 Tf 7 Tr 10 20 Td ( ) Tj ET".as_slice(),
+            b"BT /Missing 10 Tf 7 Tr 10 20 Td (a) Tj ET",
+            b"BT /F 10 Tf 7 Tr q 10 20 Td (a) Tj Q ET",
+        ] {
+            let input = [clip, b" BT /F 10 Tf 0 Tr 80 80 Td (a) Tj ET"].concat();
+            let document = hidden_text_fixture(&input, b"", &[127; 4], b"")?;
+            assert!(
+                !analyze_hidden_text(&document)?
+                    .iter()
+                    .any(|finding| finding.mechanism == HiddenTextMechanism::ClippedOut),
+                "{clip:?}"
+            );
+        }
         Ok(())
     }
 

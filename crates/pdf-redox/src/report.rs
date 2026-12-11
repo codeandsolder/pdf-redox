@@ -59,13 +59,13 @@ pub enum HiddenTextMechanism {
     OptionalContentHidden,
     /// The estimated glyph bounds are outside the page crop box.
     OutsideCropBox,
-    /// A rectangular clipping path excludes the estimated glyph bounds.
+    /// The known outer bounds of the clipping path exclude the glyph paint bounds.
     ClippedOut,
     /// A later opaque filled rectangle covers the estimated text bounds.
     CoveredByOpaqueFill,
     /// A later raster image covers the estimated text bounds.
     CoveredByImage,
-    /// The text transform/font size collapses to an effectively zero-sized result.
+    /// The text transform or font size collapses non-stroked glyph paint.
     DegenerateTransform,
 }
 
