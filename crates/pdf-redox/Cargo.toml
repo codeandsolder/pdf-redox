@@ -15,6 +15,7 @@ interpret = ["dep:hayro-interpret"]
 
 [dependencies]
 hayro-syntax.workspace = true
+hayro-cmap.workspace = true
 hayro-interpret = { workspace = true, optional = true }
 zlib-rs.workspace = true
 libjpeg-turbo-rs.workspace = true
