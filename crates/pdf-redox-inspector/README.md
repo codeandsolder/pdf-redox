@@ -99,8 +99,10 @@ overwriting an existing path; enter a new destination when saving again.
   selection. It prunes unrelated geometry before exact outline/clip tests
   and renderer-verified visible contribution checks. Unknown bounds remain
   eligible for visible picking, and the antialias margin and topmost-first
-  ordering are unchanged. Overlay drawing queries the same hierarchy for
-  the visible viewport, including scopes and unknown bounds. Highlight-only
+  ordering are unchanged. Overlay drawing uses compact painter-ordered bounds blocks for the visible
+  viewport, rather than sorting dense spatial-query results. Scope nodes are
+  indexed separately and visited only when bounds are shown or selected;
+  unknown bounds remain eligible. Highlight-only
   mode visits just the selected paint or indexed uses of the selected COS
   object, retaining painter order. **Page uses** lists the exact referencing
   paints and scopes on the active page, and selecting a row reveals and fits

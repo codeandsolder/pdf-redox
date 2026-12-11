@@ -1,5 +1,5 @@
 //! Reverse navigation from exact decoded source ranges to paint occurrences.
-use crate::spatial_paints::PaintBoundsIndex;
+use crate::{overlay_bounds::OverlayBounds, spatial_paints::PaintBoundsIndex};
 use pdf_redox::{
     ObjectId,
     inspection::{PageInspection, PaintKind},
@@ -26,6 +26,7 @@ pub struct IndexedPage {
     page: PageInspection,
     streams: Vec<Vec<Entry>>,
     bounds: PaintBoundsIndex,
+    overlays: OverlayBounds,
     objects: BTreeMap<ObjectId, Vec<usize>>,
 }
 
@@ -69,10 +70,12 @@ impl IndexedPage {
         }
         let bounds = PaintBoundsIndex::new(&page);
         let objects = index_objects(&page);
+        let overlays = OverlayBounds::new(&page);
         Self {
             page,
             streams,
             bounds,
+            overlays,
             objects,
         }
     }
@@ -95,17 +98,21 @@ impl IndexedPage {
             .into_iter()
             .filter(|&id| {
                 let node = &self.page.nodes[id];
-                !node.kind.is_scope()
-                    && node.address.is_some()
-                    && node.kind != PaintKind::InvisibleText
+                node.address.is_some() && node.kind != PaintKind::InvisibleText
             })
             .collect()
     }
 
     /// Nodes with geometry potentially visible in this viewport, preserving
     /// original painter order, including clip and other scope nodes.
-    pub fn overlay_nodes(&self, viewport: Rect) -> Vec<usize> {
-        self.bounds.overlapping(viewport)
+    pub fn overlay_nodes(
+        &self,
+        viewport: Rect,
+        include_scopes: bool,
+        selected: &[usize],
+    ) -> Vec<usize> {
+        self.overlays
+            .overlapping(viewport, include_scopes, selected)
     }
 
     /// Every node whose source, resource, source span or enclosing invocation
@@ -222,7 +229,7 @@ mod tests {
                             .then_some(id)
                     })
                     .collect::<Vec<_>>();
-                assert_eq!(page.overlay_nodes(viewport), expected);
+                assert_eq!(page.overlay_nodes(viewport, true, &[]), expected);
             }
         }
         for number in 1..=8 {

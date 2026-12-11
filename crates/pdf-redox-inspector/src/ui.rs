@@ -82,7 +82,7 @@ fn draw_overlays(
     // just to highlight one paint or the uses of one COS object.
     let visible_nodes;
     let candidates = if all {
-        visible_nodes = inspection.overlay_nodes(visible);
+        visible_nodes = inspection.overlay_nodes(visible, state.bounds, selected);
         visible_nodes.as_slice()
     } else {
         selected

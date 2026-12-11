@@ -558,20 +558,22 @@ fn overlay_query_timings(page: &crate::source_paints::IndexedPage) -> Result<Val
                 Rect::from_center_size(point, (extent.width / zoom, extent.height / zoom))
             })
             .collect::<Vec<_>>();
-        let scalar = |viewport: &Rect| {
-            page.nodes
-                .iter()
-                .enumerate()
-                .filter_map(|(id, node)| {
-                    node.bounds
-                        .is_none_or(|bounds| bounds.overlaps(*viewport))
+        for include_scopes in [false, true] {
+            let scalar = |viewport: &Rect| {
+                page.nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, node)| {
+                        (node.bounds.is_none_or(|bounds| bounds.overlaps(*viewport))
+                            && (include_scopes || !node.kind.is_scope()))
                         .then_some(id)
-                })
-                .collect::<Vec<_>>()
-        };
-        let indexed = |viewport: &Rect| page.overlay_nodes(*viewport);
-        let sample = compare_queries(&viewports, scalar, indexed)?;
-        samples.push(json!({"zoom":zoom, "query":sample}));
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let indexed = |viewport: &Rect| page.overlay_nodes(*viewport, include_scopes, &[]);
+            let sample = compare_queries(&viewports, scalar, indexed)?;
+            samples.push(json!({"zoom":zoom, "scopes":include_scopes, "query":sample}));
+        }
     }
     let mut objects = page
         .nodes

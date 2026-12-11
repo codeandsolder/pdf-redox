@@ -38,6 +38,7 @@ impl PaintBoundsIndex {
             page.nodes
                 .iter()
                 .enumerate()
+                .filter(|(_, node)| !node.kind.is_scope())
                 .map(|(id, node)| (id, node.bounds)),
         )
     }
@@ -79,30 +80,15 @@ impl PaintBoundsIndex {
             result.extend_from_slice(&self.unbounded);
         }
         if let Some(root) = self.root {
-            self.collect(
-                root,
-                &|bounds| bounds.inflate(radius, radius).contains(point),
-                &mut result,
-            );
+            self.collect(root, point, radius, &mut result);
         }
         result.sort_unstable_by_key(|&id| Reverse(id));
         result
     }
 
-    /// Overlay culling includes scopes, degenerate rectangles touching the
-    /// viewport, and unknown bounds, in original painter order.
-    pub fn overlapping(&self, viewport: Rect) -> Vec<usize> {
-        let mut result = self.unbounded.clone();
-        if let Some(root) = self.root {
-            self.collect(root, &|bounds| bounds.overlaps(viewport), &mut result);
-        }
-        result.sort_unstable();
-        result
-    }
-
-    fn collect(&self, index: usize, intersects: &impl Fn(Rect) -> bool, result: &mut Vec<usize>) {
+    fn collect(&self, index: usize, point: Point, radius: f64, result: &mut Vec<usize>) {
         let branch = &self.branches[index];
-        if !intersects(branch.bounds) {
+        if !branch.bounds.inflate(radius, radius).contains(point) {
             return;
         }
         match &branch.children {
@@ -110,13 +96,13 @@ impl PaintBoundsIndex {
                 result.extend(
                     self.entries[range.clone()]
                         .iter()
-                        .filter(|entry| intersects(entry.bounds))
+                        .filter(|entry| entry.bounds.inflate(radius, radius).contains(point))
                         .map(|entry| entry.paint),
                 );
             }
             Children::Branch(children) => {
                 for &child in children {
-                    self.collect(child, intersects, result);
+                    self.collect(child, point, radius, result);
                 }
             }
         }
@@ -179,17 +165,6 @@ mod tests {
         for x in -2..76 {
             for y in -2..88 {
                 let point = Point::new(f64::from(x), f64::from(y));
-                let viewport = Rect::from_origin_size(point, (7.0, 9.0));
-                let overlays = boxes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(id, bounds)| {
-                        bounds
-                            .is_none_or(|bounds| bounds.overlaps(viewport))
-                            .then_some(id)
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(index.overlapping(viewport), overlays);
                 for radius in [0.0, 0.5, 2.0, 16.0] {
                     for include_unbounded in [false, true] {
                         let expected = boxes
