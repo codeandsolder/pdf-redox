@@ -87,6 +87,11 @@ overwriting an existing path; enter a new destination when saving again.
   content snapshot. Exact byte browsing/search is immediately available
   while indexing, with selected ranges preserved when operator rows arrive.
   Inline images remain source rows but do not consume hidden-text ordinals.
+  Source selection uses an indexed reverse provenance lookup on the inspected
+  page, including enclosing Form invocations. The Prev paint/Next paint
+  controls cycle every distinct matching occurrence in encounter order,
+  retaining the exact source byte range; following source from a selected
+  paint retains that occurrence rather than silently selecting the first.
   Switching away cancels unneeded index work and ignores obsolete replies.
   **Incoming refs** finds all source indirect objects directly referencing the
   selected object, including nested direct dictionaries and arrays and stream

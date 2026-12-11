@@ -2,6 +2,7 @@ use crate::{
     backlinks::{Backlinks, ReferenceIndex},
     report_view::ReportView,
     session_io,
+    source_paints::IndexedPage,
     tiles::{EDGE, GUTTER, TileKey},
 };
 use hayro::hayro_interpret::PaintAddress;
@@ -9,7 +10,7 @@ use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, Tar
 use pdf_redox::{
     Config, HiddenTextFinding, ObjectId, OptimizationReport, SourcePdf, analyze_pdf_hidden_text,
     cos_inspection::CosInspection,
-    inspection::{InspectionContent, InstructionIndex, PageInspection},
+    inspection::{InspectionContent, InstructionIndex},
     optimize_pdf,
 };
 use std::{
@@ -72,7 +73,7 @@ impl DocumentInfo {
 
 #[derive(Debug)]
 pub struct RenderedPage {
-    pub inspection: Arc<PageInspection>,
+    pub inspection: Arc<IndexedPage>,
     pub sampling_extent: Rect,
     pub tiles: Vec<(TileKey, ImageBrush)>,
 }
@@ -212,7 +213,7 @@ impl StreamEncoding {
 struct Document {
     source: SourcePdf,
     path: Option<PathBuf>,
-    inspections: VecDeque<(usize, Arc<PageInspection>)>,
+    inspections: VecDeque<(usize, Arc<IndexedPage>)>,
     references: Option<ReferenceIndex>,
     tiles: HashMap<TileKey, CachedTile>,
     clock: u64,
@@ -266,7 +267,7 @@ impl Document {
         Ok(Arc::from(bytes.as_ref()))
     }
 
-    fn inspect(&mut self, index: usize) -> Result<Arc<PageInspection>, String> {
+    fn inspect(&mut self, index: usize) -> Result<Arc<IndexedPage>, String> {
         let cached = self
             .inspections
             .iter()
@@ -275,11 +276,11 @@ impl Document {
         let inspection = if let Some((_, inspection)) = cached {
             inspection
         } else {
-            Arc::new(
+            Arc::new(IndexedPage::new(
                 self.source
                     .inspect_page(index)
                     .map_err(|error| error.to_string())?,
-            )
+            ))
         };
         self.inspections.push_back((index, inspection.clone()));
         if self.inspections.len() > INSPECTION_CACHE_PAGES {
@@ -1018,6 +1019,17 @@ pub mod tests {
             stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[0,255]),
         ];
         pdf(&objects)
+    }
+
+    pub fn repeated_form_fixture() -> std::io::Result<Vec<u8>> {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Outer 5 0 R >> >> >>".to_vec(),
+            stream("", b"q 1 0 0 1 10 10 cm /Outer Do Q q 1 0 0 1 60 60 cm /Outer Do Q"),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 30 30] /Resources << /XObject << /Inner 6 0 R >> >>", b"q /Inner Do Q q 1 0 0 1 15 15 cm /Inner Do Q"),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"1 0 0 rg 0 0 10 10 re f"),
+        ])
     }
 
     pub fn hidden_inline_fixture() -> std::io::Result<Vec<u8>> {

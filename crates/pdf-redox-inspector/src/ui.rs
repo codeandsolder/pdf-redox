@@ -1044,6 +1044,25 @@ fn hidden_panel(s: &State) -> View {
     .boxed()
 }
 
+fn source_occurrence_controls(s: &State) -> View {
+    let (current, count) = s.source_occurrence();
+    flex_row((
+        text_button("Prev paint", |s: &mut State| {
+            s.cycle_source_occurrence(SearchDirection::Backward);
+        })
+        .disabled(count <= 1)
+        .flex(1.0),
+        label(format!("{current}/{count}")),
+        text_button("Next paint", |s: &mut State| {
+            s.cycle_source_occurrence(SearchDirection::Forward);
+        })
+        .disabled(count <= 1)
+        .flex(1.0),
+    ))
+    .gap(3.px())
+    .boxed()
+}
+
 fn content_panel(s: &State) -> View {
     let rows = s
         .content
@@ -1123,6 +1142,7 @@ fn content_panel(s: &State) -> View {
             || "No byte selection".to_owned(),
             crate::content_view::ContentView::selection_summary,
         )),
+        source_occurrence_controls(s),
         text_button("Reveal selected paint", |s: &mut State| {
             if let Some(id) = s.selection {
                 s.select_paint(id, true);

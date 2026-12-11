@@ -325,12 +325,14 @@ mod tests {
 
     fn page(extent: Rect, tiles: Vec<(TileKey, ImageBrush)>) -> RenderedPage {
         RenderedPage {
-            inspection: std::sync::Arc::new(pdf_redox::inspection::PageInspection {
-                extent,
-                page_object: None,
-                nodes: Vec::new(),
-                contents: Vec::new(),
-            }),
+            inspection: std::sync::Arc::new(crate::source_paints::IndexedPage::new(
+                pdf_redox::inspection::PageInspection {
+                    extent,
+                    page_object: None,
+                    nodes: Vec::new(),
+                    contents: Vec::new(),
+                },
+            )),
             sampling_extent: extent,
             tiles,
         }
