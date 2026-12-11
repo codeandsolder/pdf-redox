@@ -53,11 +53,10 @@ impl HiddenReview {
             if matches_filter
                 && (query.is_empty()
                     || format!(
-                        "page {} {:?} {:?} configured {:?} recommendation {:?} {} {} {}",
+                        "page {} {:?} {:?} configured {action:?} recommendation {:?} {} {} {}",
                         finding.page_number,
                         finding.category,
                         finding.mechanism,
-                        action,
                         finding.suggested_action,
                         finding.text,
                         finding.raw_hex,
