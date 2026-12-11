@@ -2570,6 +2570,66 @@ mod tests {
     }
 
     #[test]
+    fn revealing_paint_reuses_rows_until_filter_or_ancestor_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let page = install_repeated_form_page(&mut state)?;
+        let (id, parent) = page
+            .nodes
+            .iter()
+            .enumerate()
+            .find_map(|(id, node)| {
+                (!node.kind.is_scope())
+                    .then_some(node.parent.map(|parent| (id, parent)))
+                    .flatten()
+            })
+            .ok_or("nested paint missing")?;
+        state.refresh();
+        let revision = state.revision;
+        state.select_paint(id, true);
+        assert_eq!(state.selection, Some(id));
+        assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        assert_eq!(state.revision, revision);
+        state.toggle(parent);
+        assert!(
+            state
+                .rows
+                .binary_search_by_key(&id, |(row, _)| *row)
+                .is_err()
+        );
+        state.select_paint(id, true);
+        assert!(!state.collapsed.contains(&parent));
+        assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        state.filter("does not exist".to_owned());
+        assert!(state.rows.is_empty());
+        state.select_paint(id, true);
+        assert_eq!(state.query, "");
+        assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn page_search_reveals_nested_stream_match_and_preserves_query_and_scope()
     -> Result<(), Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;

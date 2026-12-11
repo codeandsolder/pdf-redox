@@ -179,6 +179,17 @@ mod tests {
         for x in -2..76 {
             for y in -2..88 {
                 let point = Point::new(f64::from(x), f64::from(y));
+                let viewport = Rect::from_origin_size(point, (7.0, 9.0));
+                let overlays = boxes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, bounds)| {
+                        bounds
+                            .is_none_or(|bounds| bounds.overlaps(viewport))
+                            .then_some(id)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(index.overlapping(viewport), overlays);
                 for radius in [0.0, 0.5, 2.0, 16.0] {
                     for include_unbounded in [false, true] {
                         let expected = boxes
