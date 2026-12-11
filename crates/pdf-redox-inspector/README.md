@@ -92,6 +92,11 @@ overwriting an existing path; enter a new destination when saving again.
   controls cycle every distinct matching occurrence in encounter order,
   retaining the exact source byte range; following source from a selected
   paint retains that occurrence rather than silently selecting the first.
+  Literal and hexadecimal byte searches in both the source and binary payload
+  panes run on the worker over immutable byte snapshots, with cooperative
+  cancellation between bounded overlapping search chunks. A new query,
+  selection or document cancels obsolete search results; matches crossing
+  chunk boundaries and wraparound preserve exact byte offsets.
   Switching away cancels unneeded index work and ignores obsolete replies.
   **Incoming refs** finds all source indirect objects directly referencing the
   selected object, including nested direct dictionaries and arrays and stream

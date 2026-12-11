@@ -1,5 +1,6 @@
 use crate::{
     backlinks::{Backlinks, ReferenceIndex},
+    content_view::ByteSearch,
     report_view::ReportView,
     session_io,
     source_paints::IndexedPage,
@@ -125,6 +126,12 @@ pub struct PickRequest {
     pub previous: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTarget {
+    Source,
+    Payload,
+}
+
 #[derive(Debug)]
 pub enum Request {
     Open(Side, PathBuf),
@@ -134,6 +141,7 @@ pub enum Request {
     Backlinks(InteractionTicket, Side, ObjectId),
     Payload(InteractionTicket, Side, ObjectId, StreamEncoding),
     IndexContent(InteractionTicket, InspectionContent),
+    Search(InteractionTicket, SearchTarget, ByteSearch),
     Pick(PickRequest),
     Hidden,
     Save(PathBuf),
@@ -164,6 +172,12 @@ pub enum Reply {
         Result<Arc<[u8]>, String>,
     ),
     ContentIndexed(InteractionTicket, Arc<[u8]>, Arc<InstructionIndex>),
+    SearchCompleted(
+        InteractionTicket,
+        SearchTarget,
+        ByteSearch,
+        Result<Option<std::ops::Range<usize>>, &'static str>,
+    ),
     Picked(
         InteractionTicket,
         Side,
@@ -910,6 +924,10 @@ impl Worker {
             Request::IndexContent(ticket, content) => {
                 let index = ticket.run(|| content.instruction_index(|| ticket.is_current()))?;
                 Reply::ContentIndexed(ticket, content.bytes().clone(), index)
+            }
+            Request::Search(ticket, target, search) => {
+                let result = ticket.run(|| search.execute(|| ticket.is_current()))?;
+                Reply::SearchCompleted(ticket, target, search, result)
             }
             Request::Pick(request) => {
                 let result = request.ticket.run(|| {
