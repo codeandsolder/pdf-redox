@@ -42,7 +42,7 @@ impl Block {
         }
     }
 
-    fn overlapping(
+    const fn overlapping(
         &self,
         bounds: &[Rect],
         viewport: Rect,

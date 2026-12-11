@@ -2271,7 +2271,7 @@ mod tests {
         let Request::Render(first, ticket) = rx.try_recv()? else {
             return Err("expected raster request".into());
         };
-        assert!(!first.tiles[0].is_empty());
+        assert_ne!(first.tiles[0], [] as [tiles::TileKey; 0]);
         state.set_geometry_only(true);
         assert!(!ticket.is_current());
         state.receive(Reply::RenderCancelled(first));
@@ -2289,7 +2289,7 @@ mod tests {
         state.set_mode(ComparisonMode::Difference);
         let difference = next_render(&mut rx)?;
         assert!(difference.difference);
-        assert!(!difference.tiles[0].is_empty());
+        assert_ne!(difference.tiles[0], [] as [tiles::TileKey; 0]);
         assert_eq!(difference.tiles[0], difference.tiles[1]);
         state.receive(Reply::Rendered(difference, empty_render_result()));
         state.set_mode(ComparisonMode::Split);
@@ -2298,8 +2298,8 @@ mod tests {
         state.receive(Reply::Rendered(geometry, empty_render_result()));
         state.set_geometry_only(false);
         let raster = next_render(&mut rx)?;
-        assert!(!raster.tiles[0].is_empty());
-        assert!(!raster.tiles[1].is_empty());
+        assert_ne!(raster.tiles[0], [] as [tiles::TileKey; 0]);
+        assert_ne!(raster.tiles[1], [] as [tiles::TileKey; 0]);
         Ok(())
     }
 
@@ -2745,7 +2745,7 @@ mod tests {
             Some(id)
         );
         state.filter("does not exist".to_owned());
-        assert!(state.rows.is_empty());
+        assert_eq!(state.rows, [] as [(usize, usize); 0]);
         state.select_paint(id, true);
         assert_eq!(state.query, "");
         assert_eq!(
