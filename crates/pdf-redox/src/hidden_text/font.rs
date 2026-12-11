@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 const MAX_CMAP_DEPTH: usize = 16;
 
-fn cmap_source(name: CMapName<'_>) -> Option<&'static [u8]> {
+pub(super) fn cmap_source(name: CMapName<'_>) -> Option<&'static [u8]> {
     // Identity maps also occur as named bases of embedded CMaps.
     match name {
         CMapName::IdentityH => Some(b"/WMode 0 def 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange <0000> <FFFF> 0 endcidrange"),
@@ -494,6 +494,32 @@ impl FontInfo {
 
     pub(super) fn direction(&self) -> Option<Direction> {
         self.encoding.direction()
+    }
+
+    pub(super) fn renderer_code(&self, bytes: &[u8]) -> Option<(u32, usize)> {
+        let code = self.encoding.read_code(bytes)?;
+        if let Encoding::Cid(map) = &self.encoding {
+            // Hayro's Font API subsequently maps the numeric code without its
+            // original byte length and does not resolve dictionary-only
+            // UseCMap edges. Use its outlines only when that lookup selects
+            // the same CID as the independently resolved current encoding.
+            let renderer_cid =
+                (1..=4).find_map(|length| map.map.lookup_cid_code(code.code, length))?;
+            if renderer_cid != code.cid {
+                return None;
+            }
+        }
+        Some((code.code, code.length))
+    }
+
+    pub(super) const fn metrics_known(&self) -> bool {
+        !matches!(self.metrics, Metrics::Unknown)
+    }
+
+    pub(super) fn decode_mapped(&self, bytes: &[u8], output: &mut String) {
+        if let Some(code) = self.encoding.read_code(bytes) {
+            self.decode(code, output);
+        }
     }
 
     fn decode(&self, code: CharacterCode, output: &mut String) {

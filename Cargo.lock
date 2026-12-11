@@ -590,6 +590,7 @@ dependencies = [
  "fast_image_resize",
  "fax",
  "hayro-cmap",
+ "hayro-font",
  "hayro-interpret",
  "hayro-syntax",
  "libjpeg-turbo-rs",
