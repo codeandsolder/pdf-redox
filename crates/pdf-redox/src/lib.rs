@@ -88,9 +88,9 @@ pub use optimize::{
     optimize_pdf_with_glyph_catalog,
 };
 pub use report::{
-    DocumentRepresentation, HiddenTextAction, HiddenTextCategory, HiddenTextFinding,
-    HiddenTextMechanism, OptimizationReport, PageRect, PageRepresentation, PdfAnalysis,
-    PreservationStats, RiskFinding, RiskKind,
+    DocumentRepresentation, HiddenTextAction, HiddenTextBoundsKind, HiddenTextCategory,
+    HiddenTextFinding, HiddenTextMechanism, OptimizationReport, PageRect, PageRepresentation,
+    PdfAnalysis, PreservationStats, RiskFinding, RiskKind,
 };
 pub use source::{
     EditDocument, ExistingObjectChange, NewObjectId, ObjectHandle, ObjectId, ObjectOverlay,

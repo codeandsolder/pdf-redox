@@ -24,6 +24,8 @@ version = "0.1.0"
 hayro = { git = "https://github.com/codeandsolder/hayro", rev = "b8dbd67adfe0d1a777c57f0e88a120a1189304a3" }
 hayro-syntax = { git = "https://github.com/codeandsolder/hayro", rev = "b8dbd67adfe0d1a777c57f0e88a120a1189304a3", default-features = false, features = ["std", "images"] }
 hayro-interpret = { git = "https://github.com/codeandsolder/hayro", rev = "b8dbd67adfe0d1a777c57f0e88a120a1189304a3" }
+hayro-cmap = { git = "https://github.com/codeandsolder/hayro", rev = "b8dbd67adfe0d1a777c57f0e88a120a1189304a3" }
+hayro-font = { git = "https://github.com/codeandsolder/hayro", rev = "b8dbd67adfe0d1a777c57f0e88a120a1189304a3" }
 # Use our zlib-rs line directly so independent PDF streams can use its exact batch API.
 # Processing remains level 7; Size remains level 9.
 zlib-rs = { git = "https://github.com/codeandsolder/zlib-rs-fast", rev = "03a5c3ce4046c96d23d1f3f45189d9422d3b1e3d", default-features = false, features = ["std"] }
