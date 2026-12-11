@@ -1612,13 +1612,8 @@ impl ObjectAnalysisAccumulator {
             if let Ok(config) = crate::stream_codec::InlineFilterConfiguration::from_stream(object)
                 && let Ok(Some(jpeg)) =
                     config.dct_payload(document, std::borrow::Cow::Borrowed(raw.as_ref()))
-                && let Some(metadata) = crate::jpeg::jpeg_metadata(jpeg.bytes.as_ref())
             {
-                let marker_hits = metadata
-                    .segments
-                    .iter()
-                    .filter(|marker| matches!(marker.code, 0xe1 | 0xed | 0xfe))
-                    .count();
+                let marker_hits = crate::jpeg::private_metadata_marker_count(jpeg.bytes.as_ref());
                 push_risk(
                     &mut self.risks,
                     RiskKind::JpegMetadata,
@@ -2019,6 +2014,28 @@ fn analyze_document_impl(
                 .push(format!("content-stream analysis skipped: {error}"));
         } else if let Some(content) = object_analysis.content_analysis {
             record_content_analysis(&mut out, &content);
+        }
+    }
+
+    if content_density {
+        match crate::inline_jpeg_scrub::inventory_inline_jpegs(document) {
+            Ok(inventory) => {
+                push_risk(
+                    &mut object_analysis.risks,
+                    RiskKind::JpegMetadata,
+                    inventory.markers,
+                    "embedded JPEG carries EXIF/XMP/IPTC/comment markers",
+                );
+                if inventory.incomplete_scopes != 0 {
+                    out.warnings.push(format!(
+                        "inline JPEG metadata inventory incomplete in {} content scopes",
+                        inventory.incomplete_scopes
+                    ));
+                }
+            }
+            Err(error) => out
+                .warnings
+                .push(format!("inline JPEG metadata inventory skipped: {error}")),
         }
     }
 
