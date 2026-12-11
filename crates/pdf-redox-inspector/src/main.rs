@@ -3,6 +3,7 @@ mod camera;
 mod config_editor;
 mod content_view;
 mod hidden_review;
+mod overlay_bounds;
 mod report_view;
 mod session_io;
 mod source_paints;

@@ -437,7 +437,18 @@ impl State {
         Some(Rect::from_origin_size((0.0, 0.0), *dimensions))
     }
 
+    pub fn set_geometry_only(&mut self, enabled: bool) {
+        if enabled != self.geometry_only {
+            self.geometry_only = enabled;
+            self.supersede_selection();
+            self.schedule();
+        }
+    }
+
     fn tile_requests(&self) -> [Vec<tiles::TileKey>; 2] {
+        if self.geometry_only && self.mode != ComparisonMode::Difference {
+            return [Vec::new(), Vec::new()];
+        }
         let sides = [Side::Before, Side::After];
         if self.mode == ComparisonMode::Difference {
             let Some(pane) = self.pane(self.active) else {
@@ -612,6 +623,49 @@ impl State {
             ObjectDetail::LoadingBacklinks | ObjectDetail::LoadingPayload(_)
         ) {
             self.close_object_detail();
+        }
+    }
+
+    pub fn object_paint_uses(&self) -> &[usize] {
+        self.object
+            .and_then(|object| {
+                self.pages[self.active.index()]
+                    .as_ref()
+                    .map(|page| page.inspection.object_nodes(object))
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn show_object_paint_uses(&mut self) {
+        if self.tab != Tab::Objects || self.object.is_none() {
+            return;
+        }
+        self.close_object_detail();
+        self.object_detail = ObjectDetail::PaintUses;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// The row may have been produced for an earlier page or object. Check
+    /// the exact snapshot and membership before navigating.
+    pub fn reveal_object_paint_use(
+        &mut self,
+        side: Side,
+        inspection: &crate::source_paints::IndexedPage,
+        object: ObjectId,
+        id: usize,
+    ) {
+        if self.tab == Tab::Objects
+            && matches!(self.object_detail, ObjectDetail::PaintUses)
+            && self.active == side
+            && self.object == Some(object)
+            && self.pages[side.index()]
+                .as_ref()
+                .is_some_and(|page| std::ptr::eq(page.inspection.as_ref(), inspection))
+            && self.object_paint_uses().binary_search(&id).is_ok()
+        {
+            self.close_object_detail();
+            self.select_paint(id, true);
+            self.focus_selection();
         }
     }
 
@@ -827,13 +881,16 @@ impl State {
         self.tab = Tab::Paint;
         // A selected COS object is independent of page paint selection.
         if reveal {
+            let mut rows_changed = changed_tab || !self.query.is_empty() || self.rows.is_empty();
             while let Some(p) = parent {
-                self.collapsed.remove(&p);
+                rows_changed |= self.collapsed.remove(&p);
                 parent = page.inspection.nodes[p].parent;
             }
             self.query.clear();
-            self.refresh();
-            self.jump = self.rows.iter().position(|(row, _)| *row == id);
+            if rows_changed {
+                self.refresh();
+            }
+            self.jump = self.rows.binary_search_by_key(&id, |(row, _)| *row).ok();
             self.jump_revision = self.jump_revision.wrapping_add(1);
         } else if changed_tab {
             self.query.clear();
@@ -1768,6 +1825,7 @@ impl State {
 
 pub enum ObjectDetail {
     Fields,
+    PaintUses,
     LoadingBacklinks,
     Backlinks(Backlinks),
     BacklinksFailed(String),
@@ -2203,6 +2261,49 @@ mod tests {
     }
 
     #[test]
+    fn geometry_mode_inspects_without_rasters_and_restores_registered_comparison()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let Request::Render(first, ticket) = rx.try_recv()? else {
+            return Err("expected raster request".into());
+        };
+        assert_ne!(first.tiles[0], [] as [tiles::TileKey; 0]);
+        state.set_geometry_only(true);
+        assert!(!ticket.is_current());
+        state.receive(Reply::RenderCancelled(first));
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.zoom(2.0);
+        assert!(rx.try_recv().is_err());
+        state.go(1);
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.page, 1);
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.docs[1] = Some(document("optimized.pdf", 2));
+        state.set_mode(ComparisonMode::Difference);
+        let difference = next_render(&mut rx)?;
+        assert!(difference.difference);
+        assert_ne!(difference.tiles[0], [] as [tiles::TileKey; 0]);
+        assert_eq!(difference.tiles[0], difference.tiles[1]);
+        state.receive(Reply::Rendered(difference, empty_render_result()));
+        state.set_mode(ComparisonMode::Split);
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.set_geometry_only(false);
+        let raster = next_render(&mut rx)?;
+        assert_ne!(raster.tiles[0], [] as [tiles::TileKey; 0]);
+        assert_ne!(raster.tiles[1], [] as [tiles::TileKey; 0]);
+        Ok(())
+    }
+
+    #[test]
     fn revisiting_a_page_during_another_render_reissues_the_lost_view()
     -> Result<(), Box<dyn std::error::Error>> {
         let RenderFixture {
@@ -2564,6 +2665,97 @@ mod tests {
             tiles: Vec::new(),
         });
         Ok(page)
+    }
+
+    #[test]
+    fn cos_page_use_navigation_reveals_exact_occurrence_and_rejects_old_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let old_page = install_repeated_form_page(&mut state)?;
+        let object = ObjectId::new(6, 0);
+        state.select_object(object);
+        state.show_object_paint_uses();
+        let id = state
+            .object_paint_uses()
+            .iter()
+            .copied()
+            .find(|&id| old_page.nodes[id].kind == pdf_redox::inspection::PaintKind::Vector)
+            .ok_or("missing Form paint")?;
+        let page = install_repeated_form_page(&mut state)?;
+        state.reveal_object_paint_use(Side::Before, &old_page, object, id);
+        assert!(matches!(state.object_detail, ObjectDetail::PaintUses));
+        assert!(state.selection.is_none());
+        state.reveal_object_paint_use(Side::Before, &page, object, id);
+        assert!(state.tab == Tab::Paint);
+        assert_eq!(state.selection, Some(id));
+        assert_eq!(state.object, Some(object));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
+        state.set_tab(Tab::Objects);
+        assert_eq!(state.object, Some(object));
+        Ok(())
+    }
+
+    #[test]
+    fn revealing_paint_reuses_rows_until_filter_or_ancestor_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let page = install_repeated_form_page(&mut state)?;
+        let (id, parent) = page
+            .nodes
+            .iter()
+            .enumerate()
+            .find_map(|(id, node)| {
+                (!node.kind.is_scope())
+                    .then_some(node.parent.map(|parent| (id, parent)))
+                    .flatten()
+            })
+            .ok_or("nested paint missing")?;
+        state.refresh();
+        let revision = state.revision;
+        state.select_paint(id, true);
+        assert_eq!(state.selection, Some(id));
+        assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        assert_eq!(state.revision, revision);
+        state.toggle(parent);
+        assert!(
+            state
+                .rows
+                .binary_search_by_key(&id, |(row, _)| *row)
+                .is_err()
+        );
+        state.select_paint(id, true);
+        assert!(!state.collapsed.contains(&parent));
+        assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        state.filter("does not exist".to_owned());
+        assert_eq!(state.rows, [] as [(usize, usize); 0]);
+        state.select_paint(id, true);
+        assert_eq!(state.query, "");
+        assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        Ok(())
     }
 
     #[test]

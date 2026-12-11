@@ -1,8 +1,14 @@
 //! Reverse navigation from exact decoded source ranges to paint occurrences.
-use crate::spatial_paints::PaintBoundsIndex;
-use pdf_redox::inspection::{PageInspection, PaintKind};
-use std::ops::{Deref, Range};
-use yarugc_app::kurbo::Point;
+use crate::{overlay_bounds::OverlayBounds, spatial_paints::PaintBoundsIndex};
+use pdf_redox::{
+    ObjectId,
+    inspection::{PageInspection, PaintKind},
+};
+use std::{
+    collections::BTreeMap,
+    ops::{Deref, Range},
+};
+use yarugc_app::kurbo::{Point, Rect};
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -20,6 +26,8 @@ pub struct IndexedPage {
     page: PageInspection,
     streams: Vec<Vec<Entry>>,
     bounds: PaintBoundsIndex,
+    overlays: OverlayBounds,
+    objects: BTreeMap<ObjectId, Vec<usize>>,
 }
 
 impl Deref for IndexedPage {
@@ -61,10 +69,14 @@ impl IndexedPage {
             }
         }
         let bounds = PaintBoundsIndex::new(&page);
+        let objects = index_objects(&page);
+        let overlays = OverlayBounds::new(&page);
         Self {
             page,
             streams,
             bounds,
+            overlays,
+            objects,
         }
     }
 
@@ -91,6 +103,24 @@ impl IndexedPage {
             .collect()
     }
 
+    /// Nodes with geometry potentially visible in this viewport, preserving
+    /// original painter order, including clip and other scope nodes.
+    pub fn overlay_nodes(
+        &self,
+        viewport: Rect,
+        include_scopes: bool,
+        selected: &[usize],
+    ) -> Vec<usize> {
+        self.overlays
+            .overlapping(viewport, include_scopes, selected)
+    }
+
+    /// Every node whose source, resource, source span or enclosing invocation
+    /// refers to this COS object, in encounter order and without duplicates.
+    pub fn object_nodes(&self, object: ObjectId) -> &[usize] {
+        self.objects.get(&object).map_or(&[], Vec::as_slice)
+    }
+
     /// Find every distinct paint whose direct or enclosing invocation
     /// overlaps this half-open decoded byte range. Prefix maxima also
     /// handle nested/overlapping spans without assuming disjoint operators.
@@ -111,10 +141,55 @@ impl IndexedPage {
     }
 }
 
+fn index_objects(page: &PageInspection) -> BTreeMap<ObjectId, Vec<usize>> {
+    let mut objects: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
+    for (id, node) in page.nodes.iter().enumerate() {
+        let references = node
+            .source
+            .into_iter()
+            .chain(node.resources.iter().copied())
+            .chain(node.origins.iter().filter_map(|origin| origin.object))
+            .chain(
+                node.invocation
+                    .iter()
+                    .filter_map(|frame| frame.source.object.map(Into::into)),
+            );
+        for object in references {
+            let ids = objects.entry(object).or_default();
+            if ids.last() != Some(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    objects
+}
+
+/// Independent exhaustive reference for the benchmark and real-document
+/// provenance tests. Matches the original selection-highlighting predicate.
+pub fn linear_object_nodes(page: &PageInspection, object: ObjectId) -> Vec<usize> {
+    page.nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(id, node)| {
+            (node.source == Some(object)
+                || node.resources.contains(&object)
+                || node
+                    .origins
+                    .iter()
+                    .any(|origin| origin.object == Some(object))
+                || node
+                    .invocation
+                    .iter()
+                    .any(|frame| frame.source.object.map(Into::into) == Some(object)))
+            .then_some(id)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pdf_redox::{ObjectId, SourcePdf};
+    use pdf_redox::SourcePdf;
 
     #[test]
     fn spatial_index_matches_geometry_and_renderer_broadphase_on_real_paints()
@@ -155,6 +230,44 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_index_preserves_painter_order_and_cos_provenance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = SourcePdf::from_bytes(crate::worker::tests::repeated_form_fixture()?)?;
+        let page = IndexedPage::new(source.inspect_page(0)?);
+        for x in (-5..=105).step_by(5) {
+            for y in (-5..=105).step_by(5) {
+                let viewport = Rect::from_origin_size((f64::from(x), f64::from(y)), (15.0, 20.0));
+                let expected = page
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, node)| {
+                        node.bounds
+                            .is_none_or(|bounds| bounds.overlaps(viewport))
+                            .then_some(id)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(page.overlay_nodes(viewport, true, &[]), expected);
+            }
+        }
+        for number in 1..=8 {
+            let object = ObjectId::new(number, 0);
+            let expected = linear_object_nodes(&page, object);
+            assert_eq!(page.object_nodes(object), expected);
+        }
+        // The inner Form has four distinct rendered vector occurrences.
+        let inner = page.object_nodes(ObjectId::new(6, 0));
+        assert_eq!(
+            inner
+                .iter()
+                .filter(|&&id| page.nodes[id].kind == PaintKind::Vector)
+                .count(),
+            4
+        );
         Ok(())
     }
 

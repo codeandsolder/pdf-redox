@@ -61,34 +61,40 @@ fn draw_overlays(
     side: Side,
     viewport: Rect,
 ) {
-    if !(state.colors
-        || state.geometry_only
-        || state.bounds
-        || side == state.active && (state.selection.is_some() || state.object.is_some()))
-    {
+    let all = state.colors || state.geometry_only || state.bounds;
+    let inspection = &rendered.inspection;
+    let selected = if side == state.active {
+        match state.tab {
+            Tab::Paint | Tab::Content => state.selection.as_slice(),
+            Tab::Objects => state
+                .object
+                .map_or(&[][..], |object| inspection.object_nodes(object)),
+            _ => &[],
+        }
+    } else {
+        &[]
+    };
+    if !all && selected.is_empty() {
         return;
     }
     let visible = transform.inverse().transform_rect_bbox(viewport);
-    for (id, node) in rendered.inspection.nodes.iter().enumerate() {
-        if node.bounds.is_some_and(|bounds| !bounds.overlaps(visible)) {
+    // In ordinary raster mode there is no reason to walk the entire page
+    // just to highlight one paint or the uses of one COS object.
+    let visible_nodes;
+    let candidates = if all {
+        visible_nodes = inspection.overlay_nodes(visible, state.bounds, selected);
+        visible_nodes.as_slice()
+    } else {
+        selected
+    };
+    for &id in candidates {
+        let Some(node) = inspection.nodes.get(id) else {
+            continue;
+        };
+        if !all && node.bounds.is_some_and(|bounds| !bounds.overlaps(visible)) {
             continue;
         }
-        let selected = side == state.active
-            && (matches!(state.tab, Tab::Paint | Tab::Content) && state.selection == Some(id)
-                || state.tab == Tab::Objects
-                    && state.object.is_some()
-                    && (state.object == node.source
-                        || state
-                            .object
-                            .is_some_and(|object| node.resources.contains(&object))
-                        || node
-                            .origins
-                            .iter()
-                            .any(|origin| origin.object == state.object)
-                        || node
-                            .invocation
-                            .iter()
-                            .any(|frame| frame.source.object.map(Into::into) == state.object)));
+        let selected = selected.binary_search(&id).is_ok();
         if node.kind == PaintKind::InvisibleText && !state.invisible && !selected {
             continue;
         }
@@ -335,10 +341,8 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
         flex_row((
             checkbox("Object colors", s.colors, |s: &mut State, v| s.colors = v)
                 .disabled(difference),
-            checkbox("Geometry only", s.geometry_only, |s: &mut State, v| {
-                s.geometry_only = v;
-            })
-            .disabled(difference),
+            checkbox("Geometry only", s.geometry_only, State::set_geometry_only)
+                .disabled(difference),
             checkbox("Bounds", s.bounds, |s: &mut State, v| s.bounds = v).disabled(difference),
             checkbox("Invisible text", s.invisible, |s: &mut State, v| {
                 s.invisible = v;
@@ -625,6 +629,48 @@ fn backlink_row(s: &mut State, index: usize) -> View {
     text_button(object_name(id), move |s: &mut State| s.select_object(id)).boxed()
 }
 
+fn object_paint_use_row(s: &mut State, index: usize) -> View {
+    let Some(&id) = s.object_paint_uses().get(index) else {
+        return label("").boxed();
+    };
+    let (Some(object), Some(page)) = (s.object, s.pages[s.active.index()].as_ref()) else {
+        return label("").boxed();
+    };
+    let Some(node) = page.inspection.nodes.get(id) else {
+        return label("").boxed();
+    };
+    let side = s.active;
+    let snapshot = std::sync::Arc::downgrade(&page.inspection);
+    flex_col((
+        text_button(format!("{id} · {:?}", node.kind), move |s: &mut State| {
+            if let Some(inspection) = snapshot.upgrade() {
+                s.reveal_object_paint_use(side, &inspection, object, id);
+            }
+        }),
+        prose(node.label.clone()).text_color(tint(node.kind)),
+    ))
+    .gap(2.px())
+    .boxed()
+}
+
+fn object_paint_uses_panel(s: &State) -> View {
+    let count = s.object_paint_uses().len();
+    let message = if s.pages[s.active.index()].is_none() {
+        "Page inspection is not available.".to_owned()
+    } else {
+        format!("{count} paint/scope uses on page {}", s.page + 1)
+    };
+    flex_col((
+        prose(message),
+        (count != 0).then(|| prose("Select a use to reveal and fit its geometry.")),
+        virtual_scroll(count, object_paint_use_row)
+            .extent_revision(s.revision)
+            .flex(1.0),
+    ))
+    .gap(4.px())
+    .boxed()
+}
+
 fn byte_row(text: String, on_click: impl Fn(&mut State) + Send + Sync + 'static) -> View {
     button(
         label(text).font(GenericFamily::Monospace).text_size(12.0),
@@ -751,6 +797,7 @@ fn object_detail_body(s: &State, entries: usize) -> View {
         ObjectDetail::Fields => virtual_scroll(entries, detail_row)
             .extent_revision(s.revision)
             .boxed(),
+        ObjectDetail::PaintUses => object_paint_uses_panel(s),
         ObjectDetail::LoadingBacklinks => {
             prose("Indexing incoming references in source objects…").boxed()
         }
@@ -819,6 +866,11 @@ fn cos_detail(s: &State) -> View {
                     .flex(1.0),
             ))
             .gap(3.px()),
+            text_button(
+                format!("Page uses ({})", s.object_paint_uses().len()),
+                State::show_object_paint_uses,
+            )
+            .disabled(matches!(s.object_detail, ObjectDetail::PaintUses)),
             d.encoded_bytes.map(|_| {
                 flex_row((
                     text_button("Encoded bytes", |s: &mut State| {

@@ -74,7 +74,10 @@ overwriting an existing path; enter a new destination when saving again.
   registered comparison, without overwriting the last optimizer/open/save
   status. **Retry rendering** reissues the current viewport.
 - Object colors, geometry-only rendering, bounds and invisible text can be
-  enabled independently.
+  enabled independently. Geometry-only mode requests page inspection without
+  raster tiles; panning and zooming need no new raster work, and switching
+  back reuses cached raster groups where available. Difference mode always
+  renders the registered pair.
 - Paint selection reveals the corresponding row and expands its ancestors.
   The COS tab lists indirect objects, lets you follow references, and shows
   dictionary and array entries without recursively traversing indirect cycles.
@@ -96,7 +99,15 @@ overwriting an existing path; enter a new destination when saving again.
   selection. It prunes unrelated geometry before exact outline/clip tests
   and renderer-verified visible contribution checks. Unknown bounds remain
   eligible for visible picking, and the antialias margin and topmost-first
-  ordering are unchanged.
+  ordering are unchanged. Overlay drawing uses compact painter-ordered bounds blocks for the visible
+  viewport, rather than sorting dense spatial-query results. Scope nodes are
+  indexed separately and visited only when bounds are shown or selected;
+  unknown bounds remain eligible. Highlight-only
+  mode visits just the selected paint or indexed uses of the selected COS
+  object, retaining painter order. **Page uses** lists the exact referencing
+  paints and scopes on the active page, and selecting a row reveals and fits
+  that occurrence without losing the COS object history. Revealing a paint reuses the visible tree
+  rows unless filtering or expansion actually changes them.
   Literal and hexadecimal byte searches in both the source and binary payload
   panes run on the worker over immutable byte snapshots, with cooperative
   cancellation between bounded overlapping search chunks. A new query,
