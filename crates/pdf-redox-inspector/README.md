@@ -74,7 +74,10 @@ overwriting an existing path; enter a new destination when saving again.
   registered comparison, without overwriting the last optimizer/open/save
   status. **Retry rendering** reissues the current viewport.
 - Object colors, geometry-only rendering, bounds and invisible text can be
-  enabled independently.
+  enabled independently. Geometry-only mode requests page inspection without
+  raster tiles; panning and zooming need no new raster work, and switching
+  back reuses cached raster groups where available. Difference mode always
+  renders the registered pair.
 - Paint selection reveals the corresponding row and expands its ancestors.
   The COS tab lists indirect objects, lets you follow references, and shows
   dictionary and array entries without recursively traversing indirect cycles.

@@ -437,7 +437,18 @@ impl State {
         Some(Rect::from_origin_size((0.0, 0.0), *dimensions))
     }
 
+    pub fn set_geometry_only(&mut self, enabled: bool) {
+        if enabled != self.geometry_only {
+            self.geometry_only = enabled;
+            self.supersede_selection();
+            self.schedule();
+        }
+    }
+
     fn tile_requests(&self) -> [Vec<tiles::TileKey>; 2] {
+        if self.geometry_only && self.mode != ComparisonMode::Difference {
+            return [Vec::new(), Vec::new()];
+        }
         let sides = [Side::Before, Side::After];
         if self.mode == ComparisonMode::Difference {
             let Some(pane) = self.pane(self.active) else {
@@ -2203,6 +2214,49 @@ mod tests {
             difference: None,
             errors: RenderErrors::default(),
         })
+    }
+
+    #[test]
+    fn geometry_mode_inspects_without_rasters_and_restores_registered_comparison()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let Request::Render(first, ticket) = rx.try_recv()? else {
+            return Err("expected raster request".into());
+        };
+        assert!(!first.tiles[0].is_empty());
+        state.set_geometry_only(true);
+        assert!(!ticket.is_current());
+        state.receive(Reply::RenderCancelled(first));
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.zoom(2.0);
+        assert!(rx.try_recv().is_err());
+        state.go(1);
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.page, 1);
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.docs[1] = Some(document("optimized.pdf", 2));
+        state.set_mode(ComparisonMode::Difference);
+        let difference = next_render(&mut rx)?;
+        assert!(difference.difference);
+        assert!(!difference.tiles[0].is_empty());
+        assert_eq!(difference.tiles[0], difference.tiles[1]);
+        state.receive(Reply::Rendered(difference, empty_render_result()));
+        state.set_mode(ComparisonMode::Split);
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.set_geometry_only(false);
+        let raster = next_render(&mut rx)?;
+        assert!(!raster.tiles[0].is_empty());
+        assert!(!raster.tiles[1].is_empty());
+        Ok(())
     }
 
     #[test]

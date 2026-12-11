@@ -341,10 +341,8 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
         flex_row((
             checkbox("Object colors", s.colors, |s: &mut State, v| s.colors = v)
                 .disabled(difference),
-            checkbox("Geometry only", s.geometry_only, |s: &mut State, v| {
-                s.geometry_only = v;
-            })
-            .disabled(difference),
+            checkbox("Geometry only", s.geometry_only, State::set_geometry_only)
+                .disabled(difference),
             checkbox("Bounds", s.bounds, |s: &mut State, v| s.bounds = v).disabled(difference),
             checkbox("Invisible text", s.invisible, |s: &mut State, v| {
                 s.invisible = v;
