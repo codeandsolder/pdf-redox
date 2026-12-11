@@ -102,6 +102,12 @@ overwriting an existing path; enter a new destination when saving again.
   cancellation between bounded overlapping search chunks. A new query,
   selection or document cancels obsolete search results; matches crossing
   chunk boundaries and wraparound preserve exact byte offsets.
+  Enable **All streams** in Source to search every decoded stream reached on
+  the current page (including nested forms). Search walks the current
+  stream, the other streams in cyclic order, and the remaining portion of
+  the original stream; matches never cross distinct stream boundaries.
+  Matching another stream automatically reveals its exact bytes and paint
+  occurrences while retaining the query and search scope.
   Switching away cancels unneeded index work and ignores obsolete replies.
   **Incoming refs** finds all source indirect objects directly referencing the
   selected object, including nested direct dictionaries and arrays and stream

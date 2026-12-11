@@ -1,6 +1,6 @@
 use crate::{
     backlinks::{Backlinks, ReferenceIndex},
-    content_view::ByteSearch,
+    content_view::{ByteMatch, ByteSearch},
     report_view::ReportView,
     session_io,
     source_paints::IndexedPage,
@@ -176,7 +176,7 @@ pub enum Reply {
         InteractionTicket,
         SearchTarget,
         ByteSearch,
-        Result<Option<std::ops::Range<usize>>, &'static str>,
+        Result<Option<ByteMatch>, &'static str>,
     ),
     Picked(
         InteractionTicket,
