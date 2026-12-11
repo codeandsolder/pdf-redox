@@ -1,4 +1,4 @@
-//! Diagnostic text metrics from the current COS font and shared CMap parser.
+//! Diagnostic text metrics from the current COS font and shared `CMap` parser.
 //! The character encoding, Unicode map and CID widths are independent.
 
 use super::TextState;
@@ -313,7 +313,7 @@ fn read_widths<const N: usize>(
             if !array.len().is_multiple_of(N) {
                 return Ok(None);
             }
-            for (offset, values) in array.chunks_exact(N).enumerate() {
+            for (offset, values) in array.as_chunks::<N>().0.iter().enumerate() {
                 let Some(cid) = u32::try_from(offset)
                     .ok()
                     .and_then(|offset| first.checked_add(offset))
@@ -447,15 +447,16 @@ impl FontInfo {
                     .map_or(Encoding::Unknown, |map| Encoding::Cid(Box::new(map))),
                 None => Encoding::Unknown,
             };
-            let mut metrics = Metrics::Unknown;
-            if let Some(value) = font.get(b"DescendantFonts".as_slice())
+            let metrics = if let Some(value) = font.get(b"DescendantFonts".as_slice())
                 && let Some(descendants) = resolved_array(document, value)?
                 && let Some(descendant) = descendants.first()
                 && let Some(descendant) = resolved_dictionary(document, Some(descendant))?
                 && let Some(cid) = CidMetrics::read(document, &descendant)?
             {
-                metrics = Metrics::Cid(Box::new(cid));
-            }
+                Metrics::Cid(Box::new(cid))
+            } else {
+                Metrics::Unknown
+            };
             (encoding, metrics)
         } else if matches!(
             subtype.as_slice(),
