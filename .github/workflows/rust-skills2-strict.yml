@@ -15,13 +15,13 @@ permissions:
 
 jobs:
   strict-rust:
-    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@3587a7eea66e312af57117e5b81a7c7fcfdcb73f # main
+    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@ec981ca3b9a8d582b1e037d0d49d5e59e4162bc3 # main
 
   merge-gate:
     name: Strict Rust merge gate
     if: ${{ always() }}
     needs: [strict-rust]
-    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@91bb8d966fdf886f55ef45916a46108c18e68789 # main
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@5354418032e30db83a5ca6836e9f394a6ab25262 # main
     with:
       needs-json: ${{ toJSON(needs) }}
       expected-results: '[["strict-rust","success"]]'
