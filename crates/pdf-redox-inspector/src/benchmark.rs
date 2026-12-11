@@ -421,17 +421,17 @@ fn source_query_timings(
         occurrences += actual.len();
     }
     for _ in 0..5 {
-        let (_, first_ms) = timed(|| {
+        let ((), first_ms) = timed(|| {
             for query in queries {
                 std::hint::black_box(linear_source_matches(page, query).next());
             }
         });
-        let (_, all_ms) = timed(|| {
+        let ((), all_ms) = timed(|| {
             for query in queries {
                 std::hint::black_box(linear_source_matches(page, query).collect::<Vec<_>>());
             }
         });
-        let (_, lookup_ms) = timed(|| {
+        let ((), lookup_ms) = timed(|| {
             for (stream, span) in queries {
                 std::hint::black_box(page.matching_paints(*stream, span));
             }
