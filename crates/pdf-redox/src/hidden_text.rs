@@ -4,7 +4,7 @@ use crate::content::{
     replace_page_content, verified_page_content,
 };
 use crate::content_stream::{ContentEdit, apply_content_edits};
-use crate::ext_gstate::{ExtGStateSemantics, PaintAlpha, ext_gstate_semantics};
+use crate::ext_gstate::{ExtGStateSemantics, PaintAlpha, StrokeGeometry, ext_gstate_semantics};
 use crate::geometry::{Matrix, Rect, Rectangle};
 use crate::report::{
     HiddenTextAction, HiddenTextBoundsKind, HiddenTextCategory, HiddenTextFinding,
@@ -105,6 +105,7 @@ struct GraphicsState {
     ctm: Matrix,
     fill_alpha: PaintAlpha,
     stroke_alpha: PaintAlpha,
+    stroke: StrokeGeometry,
     fill_color: Color,
     compositing: CompositingProof,
     clip: Option<Rect>,
@@ -182,12 +183,14 @@ impl GraphicsState {
         if let Some(value) = patch.stroke_alpha {
             self.stroke_alpha = value;
         }
+        self.stroke.apply(patch.stroke);
         self.compositing.apply(patch);
     }
 
     const fn invalidate_ext_gstate(&mut self) {
         self.fill_alpha = PaintAlpha::Other;
         self.stroke_alpha = PaintAlpha::Other;
+        self.stroke.invalidate();
         self.compositing.invalidate();
     }
 
@@ -409,13 +412,27 @@ struct TextEvent {
     text: String,
     bounds: Option<Rect>,
     bounds_kind: Option<HiddenTextBoundsKind>,
-    fill_bounds: Option<Rect>,
+    visibility_bounds: Option<Rect>,
     initial_mechanism: Option<HiddenTextMechanism>,
     ordinary_show: bool,
     automatic_removal_allowed: bool,
     diagonal: Option<DiagonalTextPaint>,
     actual_text: Option<String>,
     artifact: bool,
+}
+
+impl TextEvent {
+    fn covered_by(&self, cover: Rect) -> bool {
+        self.visibility_bounds.is_some_and(|bounds| {
+            if self.bounds_kind == Some(HiddenTextBoundsKind::StrokeEnvelope) {
+                // Coverage fractions of a conservative envelope are not
+                // fractions of ink. Require full containment of the envelope.
+                cover.contains(bounds, 0.0)
+            } else {
+                cover.coverage_of(bounds) >= COVERAGE_THRESHOLD
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -489,6 +506,7 @@ impl<'a> PageScanner<'a> {
                 ctm: Matrix::default(),
                 fill_alpha: PaintAlpha::Opaque,
                 stroke_alpha: PaintAlpha::Opaque,
+                stroke: StrokeGeometry::default(),
                 fill_color: Color::Gray(0.0),
                 compositing: CompositingProof::default(),
                 clip: Some(crop),
@@ -647,6 +665,32 @@ impl<'a> PageScanner<'a> {
         (run, false)
     }
 
+    fn paint_geometry(
+        &self,
+        bounds: Option<Rect>,
+        kind: Option<HiddenTextBoundsKind>,
+    ) -> (Option<Rect>, Option<HiddenTextBoundsKind>, Option<Rect>) {
+        if !matches!(self.text.render_mode, 1 | 2 | 5 | 6) {
+            return (bounds, kind, bounds);
+        }
+        // A nonpainting stroke in fill-and-stroke mode cannot extend the ink.
+        if matches!(self.text.render_mode, 2 | 6) && self.graphics.stroke_alpha == PaintAlpha::Zero
+        {
+            return (bounds, kind, bounds);
+        }
+        if kind == Some(HiddenTextBoundsKind::GlyphOutline)
+            && let Some(bounds) = bounds
+            && let Some(envelope) = self.graphics.stroke.envelope(bounds, self.graphics.ctm)
+        {
+            return (
+                Some(envelope),
+                Some(HiddenTextBoundsKind::StrokeEnvelope),
+                Some(envelope),
+            );
+        }
+        (bounds, kind, None)
+    }
+
     fn show_text(&mut self, strings: &[Vec<u8>], tj_adjustments: &[f64], span_start: usize) {
         let fallback_font = FontInfo::default();
         let font = self.font().unwrap_or(&fallback_font);
@@ -681,9 +725,7 @@ impl<'a> PageScanner<'a> {
                 HiddenTextBoundsKind::MetricEstimate
             }
         });
-        // Glyph outlines do not include stroke expansion. A stroke-only or
-        // fill-and-stroke paint cannot be classified by the outline box alone.
-        let visibility_bounds = bounds.filter(|_| !matches!(self.text.render_mode, 1 | 2 | 5 | 6));
+        let (bounds, bounds_kind, visibility_bounds) = self.paint_geometry(bounds, bounds_kind);
         let degenerate = transform.is_finite()
             && (transform
                 .a
@@ -725,7 +767,7 @@ impl<'a> PageScanner<'a> {
             text: run.decoded,
             bounds,
             bounds_kind,
-            fill_bounds: visibility_bounds,
+            visibility_bounds,
             initial_mechanism,
             ordinary_show,
             automatic_removal_allowed,
@@ -913,9 +955,7 @@ impl<'a> PageScanner<'a> {
             let relevant = self.text_events.iter().any(|text| {
                 text.initial_mechanism.is_none()
                     && paint.order > text.order
-                    && text.fill_bounds.is_some_and(|bounds| {
-                        paint.bounds.coverage_of(bounds) >= COVERAGE_THRESHOLD
-                    })
+                    && text.covered_by(paint.bounds)
             });
             if !relevant {
                 continue;
@@ -1098,6 +1138,14 @@ impl<'a> PageScanner<'a> {
                 }
             }
             b"cs" | b"sc" | b"scn" => self.graphics.fill_color = Color::Unknown,
+            b"w" | b"M" | b"J" | b"j" => {
+                let value = self
+                    .operands
+                    .first()
+                    .filter(|_| self.operands.len() == 1)
+                    .and_then(|operand| operand.object.number());
+                self.graphics.stroke.apply_operator(operator, value);
+            }
             b"gs" => {
                 if let Some(info) = self
                     .name_at(0)
@@ -1148,28 +1196,30 @@ impl<'a> PageScanner<'a> {
             .text_events
             .iter()
             .filter(|text| {
-                matches!(
-                    text.initial_mechanism,
-                    Some(
-                        HiddenTextMechanism::RenderingModeInvisible
-                            | HiddenTextMechanism::ZeroOpacity
+                !text.raw.is_empty()
+                    && matches!(
+                        text.initial_mechanism,
+                        Some(
+                            HiddenTextMechanism::RenderingModeInvisible
+                                | HiddenTextMechanism::ZeroOpacity
+                        )
                     )
-                )
             })
             .count();
 
         let mut findings = Vec::new();
         for text in self.text_events {
+            if text.raw.is_empty() && text.actual_text.is_none() {
+                continue;
+            }
             let mut mechanism = text.initial_mechanism;
             let mut covering_paint = None;
-            if mechanism.is_none()
-                && let Some(bounds) = text.fill_bounds
-            {
+            if mechanism.is_none() && text.visibility_bounds.is_some() {
                 covering_paint = self
                     .paints
                     .iter()
                     .filter(|paint| paint.order > text.order)
-                    .filter(|paint| paint.bounds.coverage_of(bounds) >= COVERAGE_THRESHOLD)
+                    .filter(|paint| text.covered_by(paint.bounds))
                     .min_by_key(|paint| paint.order)
                     .copied();
                 if let Some(paint) = covering_paint {
@@ -2304,7 +2354,7 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
             text: id.to_owned(),
             bounds: Some(bounds),
             bounds_kind: Some(HiddenTextBoundsKind::MetricEstimate),
-            fill_bounds: Some(bounds),
+            visibility_bounds: Some(bounds),
             initial_mechanism: mechanism,
             ordinary_show: true,
             automatic_removal_allowed: true,
@@ -2822,14 +2872,117 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
     }
 
     #[test]
-    fn outline_bounds_do_not_treat_stroked_text_as_covered_by_fill_geometry() -> Result<()> {
+    fn stroke_coverage_requires_the_entire_transformed_stroke_envelope() -> Result<()> {
+        for (setup, cover, expected) in [
+            (b"10 w 1 j ".as_slice(), b"10 49 6 9 re f".as_slice(), false),
+            (b"10 w 1 j ", b"0 35 40 30 re f", true),
+            (b"0 w ", b"0 0 100 100 re f", false),
+            (b"10 w 2 J 0 j 4 M ", b"0 20 60 60 re f", false),
+            (b"10 w 2 J 0 j 4 M ", b"0 0 100 100 re f", false),
+            (b"1 w 1 j [2 3] 1 d ", b"0 35 40 30 re f", true),
+        ] {
+            let input = [
+                b"q ".as_slice(),
+                setup,
+                b"BT /F 10 Tf 1 0 0 1 10 50 Tm 1 Tr (a) Tj ET Q 0 g ",
+                cover,
+            ]
+            .concat();
+            let document = hidden_text_fixture(&input, b"", &[127; 4], b"")?;
+            let findings = analyze_hidden_text(&document)?;
+            assert_eq!(
+                findings
+                    .iter()
+                    .any(|finding| finding.mechanism == HiddenTextMechanism::CoveredByOpaqueFill),
+                expected,
+                "{setup:?} {cover:?}"
+            );
+            if expected {
+                assert_eq!(
+                    findings[0].bounds_kind,
+                    Some(HiddenTextBoundsKind::StrokeEnvelope)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn affine_stroke_envelope_uses_ctm_and_restores_join_and_width() -> Result<()> {
+        let input = b"q 2 1 -1 3 40 30 cm 2 w 1 j BT /F 10 Tf 1 0 0 1 0 0 Tm 3 Tr (a) Tj ET q 4 w 2 J 0 j 3 M BT 1 0 0 1 0 0 Tm 1 Tr (a) Tj ET Q BT 1 0 0 1 0 0 Tm 1 Tr (a) Tj ET Q 0 g 0 0 100 100 re f";
+        let document = hidden_text_fixture(input, b"", &[127; 4], b"")?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 3);
+        let fill = outline_bounds(&findings[0])?;
+        for (finding, radius) in findings[1..].iter().zip([6.0_f64, 1.0]) {
+            assert_eq!(
+                finding.bounds_kind,
+                Some(HiddenTextBoundsKind::StrokeEnvelope)
+            );
+            let bounds = finding
+                .bounds
+                .ok_or_else(|| crate::Error::Invalid("missing stroke envelope".into()))?;
+            let dx = radius * 2.0_f64.hypot(-1.0);
+            let dy = radius * 1.0_f64.hypot(3.0);
+            for (actual, expected) in [
+                (bounds.x0, fill.x0 - dx),
+                (bounds.x1, fill.x1 + dx),
+                (bounds.y0, fill.y0 - dy),
+                (bounds.y1, fill.y1 + dy),
+            ] {
+                assert!((actual - expected).abs() < 1e-8, "{actual} != {expected}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stroke_extgstate_parameters_and_graphics_restore_are_respected() -> Result<()> {
+        let input = b"q 2 w 1 j /Wide gs BT /F 10 Tf 1 0 0 1 30 50 Tm 1 Tr (a) Tj ET Q 0 g 25 45 15 15 re f 0 0 100 100 re f";
+        let mut document = hidden_text_fixture(input, b"", &[127; 4], b"")?;
+        let page = document.page_handles()?[0];
+        let CowObjectHandle::Existing(id) = page else {
+            return Err(crate::Error::Invalid("fixture page is not indirect".into()));
+        };
+        let states = document
+            .edit_object(id)?
+            .as_dictionary_mut()
+            .and_then(|dict| dict.get_mut(b"Resources".as_slice()))
+            .and_then(OwnedObject::as_dictionary_mut)
+            .and_then(|dict| dict.get_mut(b"ExtGState".as_slice()))
+            .and_then(OwnedObject::as_dictionary_mut)
+            .ok_or_else(|| crate::Error::Invalid("fixture ExtGState map missing".into()))?;
+        states.insert(
+            b"Wide".to_vec(),
+            OwnedObject::Dictionary(OwnedDictionary::from([
+                (b"LW".to_vec(), OwnedObject::Integer(20)),
+                (b"LJ".to_vec(), OwnedObject::Integer(1)),
+            ])),
+        );
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].bounds_kind,
+            Some(HiddenTextBoundsKind::StrokeEnvelope)
+        );
+        // Only the second large rectangle covers the stroke, not the small
+        // redaction-like first rectangle. The large cover is not a leak.
+        assert_eq!(findings[0].category, HiddenTextCategory::OtherInvisible);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_invisible_shows_do_not_create_findings_or_ocr_evidence() -> Result<()> {
         let document = hidden_text_fixture(
-            b"BT /F 10 Tf 1 0 0 1 10 50 Tm 1 Tr (a) Tj ET 0 g 0 0 100 100 re f",
-            b"",
-            &[127; 4],
-            b"",
+            b"q 100 0 0 100 0 0 cm /Im Do Q BT /F 10 Tf 10 50 Td 3 Tr () Tj [() -500 ()] TJ (a) Tj ET",
+            b"", &[127; 4], b"",
         )?;
-        assert!(analyze_hidden_text(&document)?.is_empty());
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].text, "a");
+        assert_eq!(findings[0].category, HiddenTextCategory::OtherInvisible);
+        let bounds = outline_bounds(&findings[0])?;
+        assert!(bounds.x0 >= 15.0 && bounds.x1 < 22.0);
         Ok(())
     }
 

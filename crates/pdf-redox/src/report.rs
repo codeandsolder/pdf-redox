@@ -180,6 +180,9 @@ pub enum HiddenTextBoundsKind {
     /// Bounds of actual renderer glyph outlines at their interpreted positions.
     /// This does not account for stroke expansion, clipping or compositing.
     GlyphOutline,
+    /// Conservative enclosure of continuous stroke geometry, including joins, caps and affine scaling.
+    /// Device-pixel stroke adjustments are not included.
+    StrokeEnvelope,
     /// Approximate font metrics, or outlines reached through estimated advances.
     MetricEstimate,
 }
