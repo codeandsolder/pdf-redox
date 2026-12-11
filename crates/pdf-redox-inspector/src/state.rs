@@ -1101,12 +1101,12 @@ impl State {
             return;
         };
         if reveal_exact {
-            content.select_match(&self.query, span.clone());
+            content.select_match(&self.query, span);
         } else {
             if content.hex() {
                 content.set_hex(true);
             }
-            content.selected = Some(span.clone());
+            content.selected = Some(span);
         }
         self.update_source_occurrences(None);
         self.revision = self.revision.wrapping_add(1);

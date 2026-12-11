@@ -138,7 +138,7 @@ mod tests {
                 }
             }
         }
-        assert!(page.matching_paints(usize::MAX, &(0..1)).is_empty());
+        assert_eq!(page.matching_paints(usize::MAX, &(0..1)), [] as [usize; 0]);
         Ok(())
     }
 }
