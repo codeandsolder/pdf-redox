@@ -132,6 +132,7 @@ pub enum Request {
     LoadSettings(PathBuf, u64),
     SaveSettings(PathBuf, Box<Config>),
     SaveReport(PathBuf, Arc<[String]>),
+    SavePayload(PathBuf, Arc<[u8]>),
 }
 
 #[derive(Debug)]
@@ -902,6 +903,12 @@ impl Worker {
                 Ok(()) => Reply::Saved(path),
                 Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
             },
+            Request::SavePayload(path, bytes) => {
+                match session_io::write_new(&path, |writer| writer.write_all(&bytes)) {
+                    Ok(()) => Reply::Saved(path),
+                    Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
+                }
+            }
         })
     }
 }

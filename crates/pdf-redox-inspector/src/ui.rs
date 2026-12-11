@@ -669,7 +669,25 @@ fn payload_panel(
         ))
         .gap(3.px()),
         prose("Literal text or hex: bytes"),
+        flex_row((
+            text_input(s.payload_offset.clone(), |s: &mut State, value| {
+                s.payload_offset = value;
+            })
+            .on_enter(|s, value| {
+                s.payload_offset = value;
+                s.jump_payload_offset();
+            })
+            .flex(1.0),
+            text_button("Go to offset", State::jump_payload_offset)
+                .disabled(s.payload_offset.trim().is_empty() || content.bytes.is_empty()),
+        ))
+        .gap(3.px()),
         prose(content.selection_summary()),
+        text_input(s.payload_path.clone(), |s: &mut State, value| {
+            s.payload_path = value;
+        }),
+        text_button("Save complete payload", State::save_payload)
+            .disabled(s.busy || s.payload_path.trim().is_empty()),
         (content.bytes.is_empty()).then(|| prose("Empty stream.")),
         virtual_scroll(content.len(), payload_row)
             .jump_to(content.jump())

@@ -86,7 +86,9 @@ overwriting an existing path; enter a new destination when saving again.
   and **Decoded bytes**, loaded on demand through the same parser. The binary
   browser does not try to interpret font programs, images or other arbitrary
   payloads as page operators. Virtualized hex rows show exact offsets and
-  support wrapping literal/hex search and byte-range selection. Failed filter
+  support wrapping literal/hex search, direct decimal/hex offset navigation and
+  byte-range selection. Export the entire selected representation to a new
+  binary file, independently of search/selection, without replacing an existing path. Failed filter
   decoding is reported without substituting an encoded representation.
   Switching representations, objects or documents suppresses obsolete replies.
 - The Report tab shows exact input/output sizes and signed size change, a

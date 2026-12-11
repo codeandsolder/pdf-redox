@@ -74,6 +74,26 @@ impl<I> ContentView<I> {
         }
     }
 
+    /// Navigate to an exact byte offset; offsets are decimal or 0x-prefixed.
+    pub fn select_offset(&mut self, input: &str) -> Result<(), &'static str> {
+        let input = input.trim();
+        let offset = if let Some(hex) = input
+            .strip_prefix("0x")
+            .or_else(|| input.strip_prefix("0X"))
+        {
+            usize::from_str_radix(hex, 16)
+        } else {
+            input.parse::<usize>()
+        }
+        .map_err(|_| "Enter a decimal or 0x-prefixed byte offset")?;
+        if offset >= self.bytes.len() {
+            return Err("Byte offset is outside the stream");
+        }
+        self.hex = true;
+        self.select_span(offset..offset + 1);
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         if self.hex {
             self.bytes.len().div_ceil(16)
@@ -255,6 +275,13 @@ mod tests {
         assert_eq!(span, 3..5);
         content.select_span(span);
         assert_eq!(content.row(0).ok_or("row")?, "▶ 00000000  71 20 51 [00 ff]");
+        content.select_offset("0X4")?;
+        assert_eq!(content.selected, Some(4..5));
+        assert!(content.select_offset("5").is_err());
+        assert!(content.select_offset("-1").is_err());
+        assert_eq!(content.selected, Some(4..5));
+        content.select_offset("0")?;
+        assert_eq!(content.selected, Some(0..1));
         Ok(())
     }
 

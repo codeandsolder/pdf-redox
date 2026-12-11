@@ -120,6 +120,8 @@ pub struct State {
     pub object_detail: ObjectDetail,
     detail_ticket: InteractionTicket,
     pub payload_query: String,
+    pub payload_offset: String,
+    pub payload_path: String,
     pub payload_jump_revision: u64,
     pub content: Option<ContentView>,
     pub collapsed: BTreeSet<usize>,
@@ -191,6 +193,8 @@ impl State {
             object_detail: ObjectDetail::Fields,
             detail_ticket: InteractionTicket::default(),
             payload_query: String::new(),
+            payload_offset: String::new(),
+            payload_path: String::new(),
             payload_jump_revision: 0,
             content: None,
             collapsed: BTreeSet::new(),
@@ -494,6 +498,8 @@ impl State {
             self.detail_ticket.supersede();
             self.object_detail = ObjectDetail::Fields;
             self.payload_query.clear();
+            self.payload_offset.clear();
+            self.payload_path.clear();
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -536,6 +542,19 @@ impl State {
         }
         self.detail_ticket.supersede();
         self.object_detail = ObjectDetail::LoadingPayload(encoding);
+        self.payload_offset.clear();
+        let kind = match encoding {
+            StreamEncoding::Encoded => "encoded",
+            StreamEncoding::Decoded => "decoded",
+        };
+        let suffix = format!("object-{}-{}.{kind}.bin", id.number(), id.generation());
+        self.payload_path = self.docs[self.active.index()]
+            .as_ref()
+            .and_then(|document| document.path.as_ref())
+            .map_or_else(
+                || suffix.clone(),
+                |path| path.with_extension(&suffix).to_string_lossy().into_owned(),
+            );
         if !self.send(Request::Payload(
             self.detail_ticket.clone(),
             self.active,
@@ -567,6 +586,32 @@ impl State {
             }
             Err(error) => error.clone_into(&mut self.status),
         }
+    }
+
+    pub fn jump_payload_offset(&mut self) {
+        let ObjectDetail::Payload(_, content) = &mut self.object_detail else {
+            return;
+        };
+        match content.select_offset(&self.payload_offset) {
+            Ok(()) => {
+                self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Err(error) => error.clone_into(&mut self.status),
+        }
+    }
+
+    pub fn save_payload(&mut self) {
+        if self.busy || self.payload_path.trim().is_empty() {
+            return;
+        }
+        let ObjectDetail::Payload(_, content) = &self.object_detail else {
+            return;
+        };
+        let path = PathBuf::from(&self.payload_path);
+        let bytes = content.bytes.clone();
+        self.status = format!("Saving stream payload to {}…", path.display());
+        self.busy = self.send(Request::SavePayload(path, bytes));
     }
 
     pub fn select_payload_row(&mut self, row: usize) {
@@ -2060,6 +2105,19 @@ mod tests {
         assert_eq!(content.selected, Some(5..7));
         assert_eq!(content.stream, id);
         assert_eq!(content.jump(), Some(0));
+        state.payload_offset = "0xC".to_owned();
+        state.jump_payload_offset();
+        assert!(
+            matches!(&state.object_detail, ObjectDetail::Payload(_, content) if content.selected == Some(12..13))
+        );
+        state.payload_path = "payload.bin".to_owned();
+        state.save_payload();
+        let Request::SavePayload(path, snapshot) = rx.try_recv()? else {
+            return Err("expected payload export".into());
+        };
+        assert_eq!(path, PathBuf::from("payload.bin"));
+        assert_eq!(snapshot.as_ref(), b"first\x00needle last");
+        state.receive(Reply::Saved(path));
         state.show_payload(StreamEncoding::Encoded);
         let Request::Payload(ticket, Side::Before, _, StreamEncoding::Encoded) = rx.try_recv()?
         else {
