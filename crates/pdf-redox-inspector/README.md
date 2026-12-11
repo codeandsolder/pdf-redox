@@ -51,7 +51,11 @@ overwriting an existing path; enter a new destination when saving again.
   A separate bounded 48-tile comparison cache reuses the exact heatmap and
   per-tile statistics while both immutable raster identities and page extents
   match. Panning only recomputes new or changed tiles; statistics are still
-  accumulated over the current loaded tiles, not the cached history. Choose
+  accumulated over the current loaded tiles, not the cached history.
+  Obsolete raster jobs stop between render groups and comparison tiles when
+  changing pages, comparison mode, or disjoint viewports. Completed groups
+  remain cached; overlapping panning work is retained rather than continually
+  interrupted. A terminal cancellation reply schedules only the latest view. Choose
   **Before** or **After** to control which paint tree is inspected by clicks.
   If either page is missing, the comparison explicitly reports it.
 - Drag to pan and scroll to zoom around the cursor. **Fit paint** centers
