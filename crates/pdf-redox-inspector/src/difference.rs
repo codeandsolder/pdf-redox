@@ -361,6 +361,44 @@ mod tests {
     }
 
     #[test]
+    fn comparison_cache_evicts_old_pages_without_evicting_recently_revisited_pages()
+    -> Result<(), String> {
+        let extent = Rect::new(0.0, 0.0, 2.0, 2.0);
+        let raster = image([0, 0, 0, 255]);
+        let page_at = |index| {
+            page(
+                extent,
+                vec![(TileKey::at(index, 1.0, Point::ORIGIN), raster.clone())],
+            )
+        };
+        let mut cache = DifferenceCache::default();
+        let first = page_at(0);
+        let second = page_at(1);
+        let first_id = cache.build(&first, &first)?.tiles[0].1.image.data.id();
+        let second_id = cache.build(&second, &second)?.tiles[0].1.image.data.id();
+        for index in 2..CACHE_TILES {
+            let current = page_at(index);
+            cache.build(&current, &current)?;
+        }
+        assert_eq!(
+            cache.build(&first, &first)?.tiles[0].1.image.data.id(),
+            first_id
+        );
+        let next = page_at(CACHE_TILES);
+        cache.build(&next, &next)?;
+        assert_eq!(cache.tiles.len(), CACHE_TILES);
+        assert_eq!(
+            cache.build(&first, &first)?.tiles[0].1.image.data.id(),
+            first_id
+        );
+        let rebuilt = cache.build(&second, &second)?;
+        assert_ne!(rebuilt.tiles[0].1.image.data.id(), second_id);
+        assert_eq!(rebuilt.stats.compared, 4);
+        assert_eq!(rebuilt.stats.changed, 0);
+        Ok(())
+    }
+
+    #[test]
     fn raster_comparison_counts_only_covered_core_pixels_and_keeps_extent_changes_separate()
     -> Result<(), String> {
         let key = TileKey::at(0, 1.0, Point::ORIGIN);
