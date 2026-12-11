@@ -904,7 +904,7 @@ impl State {
             .nodes
             .get(self.selection?)?
             .bounds
-            .filter(|bounds| bounds.is_finite())
+            .filter(Rect::is_finite)
     }
 
     pub fn focus_selection(&mut self) {
@@ -1271,37 +1271,61 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn revisiting_a_page_during_another_render_reissues_the_lost_view()
-    -> Result<(), Box<dyn std::error::Error>> {
+    struct RenderFixture {
+        _runtime: tokio::runtime::Runtime,
+        state: State,
+        rx: tokio::sync::mpsc::UnboundedReceiver<Request>,
+    }
+
+    fn render_fixture() -> Result<RenderFixture, Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
         let (_, replies) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::new(runtime.handle().clone(), requests, replies);
         state.docs[0] = Some(document("original.pdf", 2));
         state.canvas_size = Size::new(1200.0, 800.0);
+        state.status = "Opened Before".to_owned();
         state.schedule();
-        let Request::Render(first) = rx.try_recv()? else {
-            return Err("expected first render".into());
-        };
-        let empty_result = || {
-            Box::new(crate::worker::RenderResult {
-                pages: [None, None],
-                difference: None,
-                errors: RenderErrors::default(),
-            })
-        };
-        state.receive(Reply::Rendered(first.clone(), empty_result()));
+        Ok(RenderFixture {
+            _runtime: runtime,
+            state,
+            rx,
+        })
+    }
+
+    fn next_render(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
+    ) -> Result<RenderKey, Box<dyn std::error::Error>> {
+        match rx.try_recv()? {
+            Request::Render(key) => Ok(key),
+            _ => Err("expected render request".into()),
+        }
+    }
+
+    fn empty_render_result() -> Box<crate::worker::RenderResult> {
+        Box::new(crate::worker::RenderResult {
+            pages: [None, None],
+            difference: None,
+            errors: RenderErrors::default(),
+        })
+    }
+
+    #[test]
+    fn revisiting_a_page_during_another_render_reissues_the_lost_view()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let first = next_render(&mut rx)?;
+        state.receive(Reply::Rendered(first.clone(), empty_render_result()));
         state.go(1);
-        let Request::Render(second) = rx.try_recv()? else {
-            return Err("expected second render".into());
-        };
+        let second = next_render(&mut rx)?;
         assert_eq!(second.page, 1);
         state.go(0);
-        state.receive(Reply::Rendered(second, empty_result()));
-        let Request::Render(revisited) = rx.try_recv()? else {
-            return Err("expected replacement render".into());
-        };
+        state.receive(Reply::Rendered(second, empty_render_result()));
+        let revisited = next_render(&mut rx)?;
         assert_eq!(revisited, first);
         Ok(())
     }
@@ -1309,33 +1333,19 @@ mod tests {
     #[test]
     fn pending_render_status_tracks_current_page_and_restores_last_action()
     -> Result<(), Box<dyn std::error::Error>> {
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
-        let mut state = State::new(runtime.handle().clone(), requests, replies);
-        state.docs[0] = Some(document("original.pdf", 2));
-        state.canvas_size = Size::new(1200.0, 800.0);
-        state.status = "Opened Before".to_owned();
-        state.schedule();
-        let Request::Render(first) = rx.try_recv()? else {
-            return Err("expected first render".into());
-        };
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let first = next_render(&mut rx)?;
         assert_eq!(state.display_status(), "Rendering page 1…");
         state.go(1);
         assert_eq!(state.display_status(), "Rendering page 2…");
-        let empty_result = || {
-            Box::new(crate::worker::RenderResult {
-                pages: [None, None],
-                difference: None,
-                errors: RenderErrors::default(),
-            })
-        };
-        state.receive(Reply::Rendered(first, empty_result()));
-        let Request::Render(second) = rx.try_recv()? else {
-            return Err("expected second render".into());
-        };
+        state.receive(Reply::Rendered(first, empty_render_result()));
+        let second = next_render(&mut rx)?;
         assert_eq!(second.page, 1);
-        state.receive(Reply::Rendered(second, empty_result()));
+        state.receive(Reply::Rendered(second, empty_render_result()));
         assert_eq!(state.display_status(), "Opened Before");
         Ok(())
     }
@@ -1343,17 +1353,12 @@ mod tests {
     #[test]
     fn render_diagnostics_are_page_scoped_and_retryable() -> Result<(), Box<dyn std::error::Error>>
     {
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
-        let mut state = State::new(runtime.handle().clone(), requests, replies);
-        state.docs[0] = Some(document("original.pdf", 2));
-        state.canvas_size = Size::new(1200.0, 800.0);
-        state.status = "Opened Before".to_owned();
-        state.schedule();
-        let Request::Render(first) = rx.try_recv()? else {
-            return Err("expected render".into());
-        };
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let first = next_render(&mut rx)?;
         let failed = || {
             Box::new(crate::worker::RenderResult {
                 pages: [None, None],
@@ -1373,25 +1378,14 @@ mod tests {
         );
         assert_eq!(state.display_status(), "Opened Before");
         state.retry_render();
-        let Request::Render(retry) = rx.try_recv()? else {
-            return Err("expected retry".into());
-        };
+        let retry = next_render(&mut rx)?;
         assert_eq!(retry, first);
         assert!(state.render_errors().is_none());
         state.go(1);
         state.receive(Reply::Rendered(retry, failed()));
-        let Request::Render(second) = rx.try_recv()? else {
-            return Err("expected new page render".into());
-        };
+        let second = next_render(&mut rx)?;
         assert_eq!(second.page, 1);
-        state.receive(Reply::Rendered(
-            second,
-            Box::new(crate::worker::RenderResult {
-                pages: [None, None],
-                difference: None,
-                errors: RenderErrors::default(),
-            }),
-        ));
+        state.receive(Reply::Rendered(second, empty_render_result()));
         assert!(state.render_errors().is_none());
         assert_eq!(state.display_status(), "Opened Before");
         Ok(())
