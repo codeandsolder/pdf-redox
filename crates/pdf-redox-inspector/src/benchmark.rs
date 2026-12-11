@@ -512,24 +512,24 @@ fn spatial_query_timings(page: &crate::source_paints::IndexedPage) -> Result<Val
     let mut geometry_linear_ms = Vec::new();
     let mut geometry_indexed_ms = Vec::new();
     for _ in 0..5 {
-        let (_, linear) = timed(|| {
+        let ((), linear) = timed(|| {
             for &point in &points {
                 std::hint::black_box(linear_visible_candidates(page, point, radius));
             }
         });
-        let (_, indexed) = timed(|| {
+        let ((), indexed) = timed(|| {
             for &point in &points {
                 std::hint::black_box(page.visible_candidates(point, radius));
             }
         });
-        let (_, geometry_linear) = timed(|| {
+        let ((), geometry_linear) = timed(|| {
             for &point in &points {
                 std::hint::black_box(pdf_redox::inspection::PageInspection::hit_test(
                     page, point, true,
                 ));
             }
         });
-        let (_, geometry_indexed) = timed(|| {
+        let ((), geometry_indexed) = timed(|| {
             for &point in &points {
                 std::hint::black_box(page.hit_test(point, true));
             }
