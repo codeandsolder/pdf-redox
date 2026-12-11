@@ -1141,11 +1141,20 @@ fn content_panel(s: &State) -> View {
         )),
         prose(stream_info),
         source_search_controls(s),
-        checkbox("Hex bytes", hex, State::content_hex).disabled(
-            !s.content
-                .as_ref()
-                .is_some_and(crate::content_view::ContentView::has_operators),
-        ),
+        flex_row((
+            checkbox("Hex bytes", hex, State::content_hex).disabled(
+                !s.content
+                    .as_ref()
+                    .is_some_and(crate::content_view::ContentView::has_operators),
+            ),
+            checkbox(
+                "All streams",
+                s.source_all_streams,
+                State::set_source_all_streams,
+            )
+            .disabled(streams.len() <= 1),
+        ))
+        .gap(4.px()),
         s.content
             .as_ref()
             .filter(|content| !content.has_index())

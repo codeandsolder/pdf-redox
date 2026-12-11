@@ -1,6 +1,8 @@
 //! Reverse navigation from exact decoded source ranges to paint occurrences.
-use pdf_redox::inspection::PageInspection;
+use crate::spatial_paints::PaintBoundsIndex;
+use pdf_redox::inspection::{PageInspection, PaintKind};
 use std::ops::{Deref, Range};
+use yarugc_app::kurbo::Point;
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -17,6 +19,7 @@ struct Entry {
 pub struct IndexedPage {
     page: PageInspection,
     streams: Vec<Vec<Entry>>,
+    bounds: PaintBoundsIndex,
 }
 
 impl Deref for IndexedPage {
@@ -57,7 +60,35 @@ impl IndexedPage {
                 entry.prefix_end = end;
             }
         }
-        Self { page, streams }
+        let bounds = PaintBoundsIndex::new(&page);
+        Self {
+            page,
+            streams,
+            bounds,
+        }
+    }
+
+    /// Exact geometry selection, using the core predicate after broadphase.
+    pub fn hit_test(&self, point: Point, include_invisible: bool) -> Vec<usize> {
+        self.bounds
+            .candidates(point, 0.0, false)
+            .into_iter()
+            .filter(|&id| self.page.paint_contains(id, point, include_invisible))
+            .collect()
+    }
+
+    /// Conservative candidates for the renderer's visible contribution test.
+    /// Preserve unknown bounds and the antialias margin; do not test outlines
+    /// or opacity here.
+    pub fn visible_candidates(&self, point: Point, radius: f64) -> Vec<usize> {
+        self.bounds
+            .candidates(point, radius, true)
+            .into_iter()
+            .filter(|&id| {
+                let node = &self.page.nodes[id];
+                node.address.is_some() && node.kind != PaintKind::InvisibleText
+            })
+            .collect()
     }
 
     /// Find every distinct paint whose direct or enclosing invocation
@@ -83,7 +114,49 @@ impl IndexedPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pdf_redox::{ObjectId, SourcePdf, inspection::PaintKind};
+    use pdf_redox::{ObjectId, SourcePdf};
+
+    #[test]
+    fn spatial_index_matches_geometry_and_renderer_broadphase_on_real_paints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for fixture in [
+            crate::worker::tests::fixture()?,
+            crate::worker::tests::repeated_form_fixture()?,
+            crate::worker::tests::hidden_inline_fixture()?,
+        ] {
+            let source = SourcePdf::from_bytes(fixture)?;
+            let page = IndexedPage::new(source.inspect_page(0)?);
+            for x in (-5..=105).step_by(5) {
+                for y in (-5..=105).step_by(5) {
+                    let point = Point::new(f64::from(x), f64::from(y));
+                    for invisible in [false, true] {
+                        assert_eq!(
+                            page.hit_test(point, invisible),
+                            page.page.hit_test(point, invisible)
+                        );
+                    }
+                    for radius in [0.125, 2.0, 20.0] {
+                        let expected = page
+                            .nodes
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .filter_map(|(id, node)| {
+                                (node.address.is_some()
+                                    && node.kind != PaintKind::InvisibleText
+                                    && node.bounds.is_none_or(|bounds| {
+                                        bounds.inflate(radius, radius).contains(point)
+                                    }))
+                                .then_some(id)
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(page.visible_candidates(point, radius), expected);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn reverse_index_matches_every_source_byte_and_repeated_invocation()

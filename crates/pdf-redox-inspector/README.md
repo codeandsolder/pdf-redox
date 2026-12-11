@@ -92,11 +92,22 @@ overwriting an existing path; enter a new destination when saving again.
   controls cycle every distinct matching occurrence in encounter order,
   retaining the exact source byte range; following source from a selected
   paint retains that occurrence rather than silently selecting the first.
+  The same cached page also owns a bounding-volume hierarchy for canvas
+  selection. It prunes unrelated geometry before exact outline/clip tests
+  and renderer-verified visible contribution checks. Unknown bounds remain
+  eligible for visible picking, and the antialias margin and topmost-first
+  ordering are unchanged.
   Literal and hexadecimal byte searches in both the source and binary payload
   panes run on the worker over immutable byte snapshots, with cooperative
   cancellation between bounded overlapping search chunks. A new query,
   selection or document cancels obsolete search results; matches crossing
   chunk boundaries and wraparound preserve exact byte offsets.
+  Enable **All streams** in Source to search every decoded stream reached on
+  the current page (including nested forms). Search walks the current
+  stream, the other streams in cyclic order, and the remaining portion of
+  the original stream; matches never cross distinct stream boundaries.
+  Matching another stream automatically reveals its exact bytes and paint
+  occurrences while retaining the query and search scope.
   Switching away cancels unneeded index work and ignores obsolete replies.
   **Incoming refs** finds all source indirect objects directly referencing the
   selected object, including nested direct dictionaries and arrays and stream
@@ -200,4 +211,7 @@ This reports interpreter and reverse-index construction times separately,
 then times up to 256 sampled real source ranges against both the old
 first-match linear scan and the all-occurrence linear reference. Every
 indexed query must return exactly the same ordered occurrences as the
-all-occurrence reference before timings are emitted.
+all-occurrence reference before timings are emitted. The same run also
+compares spatial candidate lookup and exact geometry selection against their
+linear references on a page grid and sampled paint centers; renderer pixel
+probes are not included in those timings.
