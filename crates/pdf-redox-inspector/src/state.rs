@@ -12,9 +12,11 @@ use crate::{
     },
 };
 use pdf_redox::{
-    Config, HiddenTextAction, HiddenTextFinding, ObjectId, cos_inspection::CosInspection,
+    Config, HiddenTextAction, HiddenTextFinding, ObjectId,
+    cos_inspection::CosInspection,
+    inspection::{InspectionContent, InstructionIndex},
 };
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use tokio::{
     runtime::Handle,
     sync::mpsc::{UnboundedReceiver, UnboundedSender},
@@ -124,6 +126,8 @@ pub struct State {
     pub payload_path: String,
     pub payload_jump_revision: u64,
     pub content: Option<ContentView>,
+    content_index_ticket: InteractionTicket,
+    indexing_content: Option<Arc<[u8]>>,
     pub collapsed: BTreeSet<usize>,
     pub rows: Vec<(usize, usize)>,
     pub object_rows: Vec<ObjectId>,
@@ -197,6 +201,8 @@ impl State {
             payload_path: String::new(),
             payload_jump_revision: 0,
             content: None,
+            content_index_ticket: InteractionTicket::default(),
+            indexing_content: None,
             collapsed: BTreeSet::new(),
             rows: Vec::new(),
             object_rows: Vec::new(),
@@ -230,6 +236,8 @@ impl State {
             return;
         }
         self.cancel_detail_request();
+        self.supersede_selection();
+        self.cancel_content_index();
         self.cancel_render();
         self.status = format!("Opening {}…", path.display());
         self.busy = self.send(Request::Open(side, path));
@@ -242,6 +250,8 @@ impl State {
         match self.config.config() {
             Ok(config) => {
                 self.cancel_detail_request();
+                self.supersede_selection();
+                self.cancel_content_index();
                 self.cancel_render();
                 "Optimizing…".clone_into(&mut self.status);
                 self.busy = self.send(Request::Optimize(Box::new(config)));
@@ -512,11 +522,14 @@ impl State {
     /// hidden-source reveals, regardless of which inspector tab is active.
     fn supersede_selection(&mut self) {
         self.pick_ticket.supersede();
-        self.pending_hidden = None;
+        if self.pending_hidden.take().is_some() {
+            self.cancel_content_index();
+        }
     }
 
     fn clear_page_selection(&mut self) {
         self.supersede_selection();
+        self.cancel_content_index();
         self.selection = None;
         self.content = None;
         self.collapsed.clear();
@@ -744,6 +757,7 @@ impl State {
 
     pub fn select_paint(&mut self, id: usize, reveal: bool) {
         self.supersede_selection();
+        self.cancel_content_index();
         self.cancel_detail_request();
         let Some(page) = &self.pages[self.active.index()] else {
             return;
@@ -814,6 +828,7 @@ impl State {
     fn display_object(&mut self, id: ObjectId, reveal: bool) {
         self.close_object_detail();
         self.supersede_selection();
+        self.cancel_content_index();
         self.tab = Tab::Objects;
         self.object = Some(id);
         self.details = None;
@@ -841,6 +856,9 @@ impl State {
         if tab != Tab::Objects {
             self.cancel_detail_request();
         }
+        if tab != Tab::Content {
+            self.cancel_content_index();
+        }
         self.tab = tab;
         self.query.clear();
         self.jump = None;
@@ -850,15 +868,114 @@ impl State {
         }
     }
 
+    fn cancel_content_index(&mut self) {
+        if self.indexing_content.take().is_some() {
+            self.content_index_ticket.supersede();
+        }
+    }
+
+    pub const fn content_index_pending(&self) -> bool {
+        self.indexing_content.is_some()
+    }
+
+    fn request_content_index(&mut self, content: InspectionContent) -> bool {
+        if self
+            .indexing_content
+            .as_ref()
+            .is_some_and(|bytes| Arc::ptr_eq(bytes, content.bytes()))
+        {
+            return true;
+        }
+        self.cancel_content_index();
+        let bytes = content.bytes().clone();
+        if self.send(Request::IndexContent(
+            self.content_index_ticket.clone(),
+            content,
+        )) {
+            self.indexing_content = Some(bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn retry_content_index(&mut self) {
+        let Some(view) = &self.content else {
+            return;
+        };
+        let Some(content) = self.pages[self.active.index()]
+            .as_ref()
+            .and_then(|page| page.inspection.contents.get(view.stream))
+            .filter(|content| Arc::ptr_eq(&view.bytes, content.bytes()))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(index) = content.cached_instruction_index() {
+            self.attach_content_index(index);
+        } else {
+            self.request_content_index(content);
+        }
+    }
+
+    fn attach_content_index(&mut self, index: Arc<InstructionIndex>) {
+        if let Some(view) = &mut self.content {
+            view.attach_index(index);
+            self.jump = view.jump();
+            self.jump_revision = self.jump_revision.wrapping_add(1);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn receive_content_index(
+        &mut self,
+        ticket: &InteractionTicket,
+        bytes: &Arc<[u8]>,
+        index: Arc<InstructionIndex>,
+    ) {
+        if !ticket.is_current()
+            || !self
+                .indexing_content
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, bytes))
+        {
+            return;
+        }
+        self.indexing_content = None;
+        if self.pending_hidden.is_some() {
+            self.apply_hidden_reveal();
+        } else if self.tab == Tab::Content
+            && self
+                .content
+                .as_ref()
+                .is_some_and(|view| Arc::ptr_eq(&view.bytes, bytes))
+        {
+            self.attach_content_index(index);
+        }
+    }
+
     pub fn show_content(&mut self, stream: usize, span: Option<std::ops::Range<usize>>) {
         let Some(content) = self.pages[self.active.index()]
             .as_ref()
             .and_then(|page| page.inspection.contents.get(stream))
+            .cloned()
         else {
             return;
         };
-        self.content = Some(ContentView::new(stream, content.bytes.clone(), span));
         self.set_tab(Tab::Content);
+        let index = content.cached_instruction_index();
+        let missing = index.is_none();
+        self.content = Some(ContentView::new(
+            stream,
+            content.bytes().clone(),
+            index,
+            span,
+        ));
+        if missing {
+            self.request_content_index(content);
+        } else {
+            self.cancel_content_index();
+        }
         self.jump = self.content.as_ref().and_then(ContentView::jump);
         self.jump_revision = self.jump_revision.wrapping_add(1);
     }
@@ -870,7 +987,7 @@ impl State {
         {
             return;
         }
-        let hex = self.content.as_ref().is_some_and(|content| content.hex);
+        let hex = self.content.as_ref().is_some_and(ContentView::prefers_hex);
         let query = if self.tab == Tab::Content {
             self.query.clone()
         } else {
@@ -886,7 +1003,7 @@ impl State {
 
     pub fn content_hex(&mut self, hex: bool) {
         if let Some(content) = &mut self.content {
-            content.hex = hex;
+            content.set_hex(hex);
             self.jump = content.jump();
             self.jump_revision = self.jump_revision.wrapping_add(1);
             self.revision = self.revision.wrapping_add(1);
@@ -928,6 +1045,9 @@ impl State {
         if reveal_exact {
             content.select_match(&self.query, span.clone());
         } else {
+            if content.hex() {
+                content.set_hex(true);
+            }
             content.selected = Some(span.clone());
         }
         let Some(page) = &self.pages[self.active.index()] else {
@@ -1019,31 +1139,24 @@ impl State {
         let Some(page) = &self.pages[0] else {
             return;
         };
-        // The optimizer counts untyped operators, excluding inline images.
-        // Match the source span rather than the interpreter's typed ordinal.
-        let location = page
-            .inspection
-            .contents
-            .iter()
-            .enumerate()
-            .find_map(|(stream, content)| {
-                if content.source.kind != hayro::hayro_interpret::ContentKind::Page {
-                    return None;
+        // Share the exact untyped instruction index with the source pane.
+        // Optimizer ordinals exclude inline images, unlike source rows.
+        let mut location = None;
+        for (stream, content) in page.inspection.contents.iter().enumerate() {
+            if content.source.kind != hayro::hayro_interpret::ContentKind::Page {
+                continue;
+            }
+            let Some(index) = content.cached_instruction_index() else {
+                if !self.request_content_index(content.clone()) {
+                    self.pending_hidden = None;
                 }
-                let mut instructions =
-                    pdf_redox::hayro_syntax::content::UntypedIter::new(&content.bytes);
-                let mut index = 0;
-                while let Some(instruction) = instructions.next() {
-                    if &instruction.operator[..] == b"BI" {
-                        continue;
-                    }
-                    if index == finding.operator_index {
-                        return Some((stream, instruction.span()));
-                    }
-                    index += 1;
-                }
-                None
-            });
+                return;
+            };
+            if let Some(span) = index.non_inline_span(finding.operator_index) {
+                location = Some((stream, span));
+                break;
+            }
+        }
         self.pending_hidden = None;
         let Some((stream, span)) = location else {
             "The hidden-text source location could not be resolved".clone_into(&mut self.status);
@@ -1300,6 +1413,28 @@ impl State {
         }
     }
 
+    fn current_object_reply(&self, ticket: &InteractionTicket, side: Side, id: ObjectId) -> bool {
+        ticket.is_current() && side == self.active && Some(id) == self.object
+    }
+
+    fn receive_payload(
+        &mut self,
+        ticket: &InteractionTicket,
+        side: Side,
+        id: ObjectId,
+        encoding: StreamEncoding,
+        result: Result<Arc<[u8]>, String>,
+    ) {
+        if self.current_object_reply(ticket, side, id) {
+            self.object_detail = match result {
+                Ok(bytes) => ObjectDetail::Payload(encoding, ContentView::binary(id, bytes)),
+                Err(error) => ObjectDetail::PayloadFailed(encoding, error),
+            };
+            self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub fn receive(&mut self, reply: Reply) {
         match reply {
             Reply::Opened(side, info) => self.opened(side, info),
@@ -1327,7 +1462,7 @@ impl State {
                 self.finish_render(&key);
             }
             Reply::Object(ticket, side, id, result) => {
-                if ticket.is_current() && side == self.active && Some(id) == self.object {
+                if self.current_object_reply(&ticket, side, id) {
                     match result {
                         Ok(details) => self.details = Some(details),
                         Err(error) => self.object_error = Some(error),
@@ -1335,7 +1470,7 @@ impl State {
                 }
             }
             Reply::Backlinks(ticket, side, id, result) => {
-                if ticket.is_current() && side == self.active && Some(id) == self.object {
+                if self.current_object_reply(&ticket, side, id) {
                     self.object_detail = match result {
                         Ok(backlinks) => ObjectDetail::Backlinks(backlinks),
                         Err(error) => ObjectDetail::BacklinksFailed(error),
@@ -1344,16 +1479,10 @@ impl State {
                 }
             }
             Reply::Payload(ticket, side, id, encoding, result) => {
-                if ticket.is_current() && side == self.active && Some(id) == self.object {
-                    self.object_detail = match result {
-                        Ok(bytes) => {
-                            ObjectDetail::Payload(encoding, ContentView::binary(id, bytes))
-                        }
-                        Err(error) => ObjectDetail::PayloadFailed(encoding, error),
-                    };
-                    self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
-                    self.revision = self.revision.wrapping_add(1);
-                }
+                self.receive_payload(&ticket, side, id, encoding, result);
+            }
+            Reply::ContentIndexed(ticket, bytes, index) => {
+                self.receive_content_index(&ticket, &bytes, index);
             }
             Reply::Picked(ticket, side, page, result) => {
                 if ticket.is_current() && side == self.active && page == self.page {
@@ -2032,6 +2161,12 @@ mod tests {
         state.pages[0] = Some(rendered);
         state.canvas_size = Size::new(1200.0, 800.0);
         state.browse_content(0);
+        let Request::IndexContent(index_ticket, source_content) = rx.try_recv()? else {
+            return Err("expected lazy content index".into());
+        };
+        assert!(state.content_index_pending());
+        assert!(state.content.as_ref().is_some_and(ContentView::hex));
+        assert!(source_content.cached_instruction_index().is_none());
         let point = state.pane(Side::Before).ok_or("missing pane")?.transform
             * yarugc_app::kurbo::Point::new(25.0, 25.0);
         state.input(CanvasInput::Click(point));
@@ -2046,7 +2181,29 @@ mod tests {
             .as_ref()
             .and_then(|view| view.selected.clone())
             .ok_or("source match missing")?;
-        assert_eq!(&inspection.contents[0].bytes[span.clone()], b"f");
+        assert_eq!(&inspection.contents[0].bytes()[span.clone()], b"f");
+        let index = source_content
+            .instruction_index(|| true)
+            .ok_or("cancelled index")?;
+        state.receive(Reply::ContentIndexed(
+            index_ticket,
+            source_content.bytes().clone(),
+            index,
+        ));
+        assert!(!state.content_index_pending());
+        assert!(
+            state
+                .content
+                .as_ref()
+                .is_some_and(|view| view.has_index() && !view.hex())
+        );
+        assert_eq!(
+            state
+                .content
+                .as_ref()
+                .and_then(|view| view.selected.clone()),
+            Some(span.clone())
+        );
         let other = inspection
             .nodes
             .iter()
@@ -2097,6 +2254,96 @@ mod tests {
                 .as_ref()
                 .and_then(|view| view.selected.clone()),
             row_span
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn revisiting_source_reuses_index_and_rejects_late_replies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.pages[0] = Some(crate::worker::tests::rendered_fixture()?);
+        state.browse_content(0);
+        let Request::IndexContent(first, stream) = rx.try_recv()? else {
+            return Err("expected index request".into());
+        };
+        state.set_tab(Tab::Paint);
+        assert!(!first.is_current());
+        // A worker can finish and cache an index immediately before it sees
+        // cancellation; the old UI reply must not reopen the source panel.
+        let index = stream.instruction_index(|| true).ok_or("index cancelled")?;
+        state.receive(Reply::ContentIndexed(first, stream.bytes().clone(), index));
+        assert!(state.tab == Tab::Paint);
+        state.browse_content(0);
+        assert!(
+            state
+                .content
+                .as_ref()
+                .is_some_and(|view| view.has_index() && !view.hex())
+        );
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_reveal_uses_shared_inline_aware_index_and_ignores_stale_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let fixture = crate::worker::tests::hidden_inline_fixture()?;
+        let source = pdf_redox::SourcePdf::from_bytes(fixture.clone())?;
+        let inspection = Arc::new(source.inspect_page(0)?);
+        state.pages[0] = Some(RenderedPage {
+            sampling_extent: inspection.extent,
+            inspection: inspection.clone(),
+            tiles: Vec::new(),
+        });
+        state.hidden = pdf_redox::analyze_pdf_hidden_text(&fixture)?;
+        let finding = state
+            .hidden
+            .iter()
+            .position(|finding| finding.text == "hidden")
+            .ok_or("hidden-text finding missing")?;
+        state.set_tab(Tab::Hidden);
+        state.reveal_hidden(finding);
+        let Request::IndexContent(ticket, content) = rx.try_recv()? else {
+            return Err("expected hidden source index".into());
+        };
+        assert!(state.selection.is_none());
+        state.set_tab(Tab::Report);
+        assert!(!ticket.is_current());
+        let index = content
+            .instruction_index(|| true)
+            .ok_or("index cancelled")?;
+        let span = index
+            .non_inline_span(state.hidden[finding].operator_index)
+            .ok_or("hidden-text span missing")?;
+        assert_eq!(&content.bytes()[span.clone()], b"(hidden) Tj");
+        state.receive(Reply::ContentIndexed(
+            ticket,
+            content.bytes().clone(),
+            index,
+        ));
+        assert!(state.tab == Tab::Report);
+        assert!(state.selection.is_none());
+        state.set_tab(Tab::Hidden);
+        state.reveal_hidden(finding);
+        let selected = state.selection.ok_or("invisible paint not selected")?;
+        let node = &inspection.nodes[selected];
+        assert_eq!(node.kind, pdf_redox::inspection::PaintKind::InvisibleText);
+        assert!(
+            node.positions
+                .iter()
+                .any(|position| position.operator.as_ref().is_some_and(|op| op.span == span))
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "cached index must not queue another parse"
         );
         Ok(())
     }

@@ -12,8 +12,12 @@ use hayro_interpret::{
     interpret_page,
     kurbo::{Affine, BezPath, Point, Rect, Shape, Stroke, StrokeOpts, stroke},
 };
-use hayro_syntax::{object::Dict, page::PageContentSegment};
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use hayro_syntax::{content::UntypedIter, object::Dict, page::PageContentSegment};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
 /// Kind of interpreted paint or structural scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +95,93 @@ pub struct InspectionContent {
     /// Kind and indirect identity of this stream.
     pub source: ContentSource,
     /// Unmodified decoded bytes, including whitespace and inline image data.
-    pub bytes: Arc<[u8]>,
+    bytes: Arc<[u8]>,
+    instructions: Arc<OnceLock<Arc<InstructionIndex>>>,
+}
+
+impl InspectionContent {
+    fn new(source: ContentSource, bytes: &[u8]) -> Self {
+        Self {
+            source,
+            bytes: Arc::from(bytes),
+            instructions: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Immutable decoded byte snapshot shared with the instruction index.
+    #[must_use = "these bytes are the source of all indexed ranges"]
+    pub const fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+
+    /// The already-built index, without parsing or waiting.
+    #[must_use = "the index is shared across cloned content snapshots"]
+    pub fn cached_instruction_index(&self) -> Option<Arc<InstructionIndex>> {
+        self.instructions.get().cloned()
+    }
+
+    /// Build or reuse the immutable instruction index. The caller can stop
+    /// between complete instructions, in which case no partial index is published.
+    #[must_use = "None indicates cancellation rather than an empty stream"]
+    pub fn instruction_index(
+        &self,
+        current: impl FnMut() -> bool,
+    ) -> Option<Arc<InstructionIndex>> {
+        if let Some(index) = self.cached_instruction_index() {
+            return Some(index);
+        }
+        let index = Arc::new(InstructionIndex::build(&self.bytes, current)?);
+        Some(self.instructions.get_or_init(|| index).clone())
+    }
+}
+
+/// Exact untyped instruction spans in decoded content, including inline
+/// images and instructions which the renderer does not interpret.
+#[derive(Debug)]
+pub struct InstructionIndex {
+    spans: Vec<Range<usize>>,
+    // The number of preceding non-inline instructions at each BI. This is
+    // monotone even for consecutive inline images.
+    inline_positions: Vec<usize>,
+}
+
+impl InstructionIndex {
+    /// Index the complete parseable instruction prefix, stopping cooperatively
+    /// if the caller no longer needs it.
+    #[must_use = "None indicates cancellation"]
+    pub fn build(bytes: &[u8], mut current: impl FnMut() -> bool) -> Option<Self> {
+        let mut iter = UntypedIter::new(bytes);
+        let mut spans = Vec::new();
+        let mut inline_positions = Vec::new();
+        while current() {
+            let Some(instruction) = iter.next() else {
+                return Some(Self {
+                    spans,
+                    inline_positions,
+                });
+            };
+            if &instruction.operator[..] == b"BI" {
+                inline_positions.push(spans.len() - inline_positions.len());
+            }
+            spans.push(instruction.span());
+        }
+        None
+    }
+
+    /// Byte ranges ordered by the original untyped instruction ordinal.
+    #[must_use = "the ranges index the original decoded bytes"]
+    pub const fn spans(&self) -> &[Range<usize>] {
+        self.spans.as_slice()
+    }
+
+    /// Match the optimizer's hidden-text ordinal, which excludes BI.
+    #[must_use = "the range identifies the original instruction bytes"]
+    pub fn non_inline_span(&self, ordinal: usize) -> Option<Range<usize>> {
+        let skipped = self
+            .inline_positions
+            .partition_point(|&position| position <= ordinal);
+        self.spans.get(ordinal.checked_add(skipped)?).cloned()
+    }
 }
 
 /// A location in an inspected content stream.
@@ -410,10 +500,9 @@ impl<'a> Device<'a> for Inspector<'_> {
                 return id;
             }
             let id = self.page.contents.len();
-            self.page.contents.push(InspectionContent {
-                source,
-                bytes: Arc::from(bytes),
-            });
+            self.page
+                .contents
+                .push(InspectionContent::new(source, bytes));
             if source.object.is_some() {
                 self.content_lookup.insert(source, id);
             }
@@ -573,6 +662,50 @@ mod tests {
     use crate::test_support::ClassicPdfBuilder;
 
     #[test]
+    fn instruction_index_is_lazy_shared_and_preserves_optimizer_ordinals() -> Result<()> {
+        let bytes = b"q BI /W 1 /H 1 /CS /G /BPC 8 ID x EI BI /W 1 /H 1 /CS /G /BPC 8 ID y EI (hi) Tj % comment\nQ";
+        let stream = InspectionContent::new(
+            ContentSource {
+                kind: ContentKind::Page,
+                object: None,
+            },
+            bytes,
+        );
+        let clone = stream.clone();
+        let mut calls = 0;
+        assert!(
+            stream
+                .instruction_index(|| {
+                    calls += 1;
+                    calls < 3
+                })
+                .is_none()
+        );
+        assert!(clone.cached_instruction_index().is_none());
+        let index = clone
+            .instruction_index(|| true)
+            .ok_or_else(|| Error::Invalid("index unexpectedly cancelled".to_owned()))?;
+        assert_eq!(index.spans().len(), 5);
+        assert_eq!(&bytes[index.spans()[0].clone()], b"q");
+        assert!(bytes[index.spans()[1].clone()].starts_with(b"BI "));
+        assert!(bytes[index.spans()[2].clone()].starts_with(b"BI "));
+        let non_inline = (0..3)
+            .map(|ordinal| index.non_inline_span(ordinal).map(|span| &bytes[span]))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            non_inline,
+            [Some(&b"q"[..]), Some(&b"(hi) Tj"[..]), Some(&b"Q"[..])]
+        );
+        assert!(index.non_inline_span(3).is_none());
+        assert!(index.non_inline_span(usize::MAX).is_none());
+        let shared = stream
+            .cached_instruction_index()
+            .ok_or_else(|| Error::Invalid("shared index missing".to_owned()))?;
+        assert!(Arc::ptr_eq(&index, &shared));
+        Ok(())
+    }
+
+    #[test]
     fn provenance_resolves_split_streams_and_repeated_forms() -> Result<()> {
         let mut pdf = ClassicPdfBuilder::new();
         pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
@@ -610,7 +743,7 @@ mod tests {
                 .positions
                 .last()
                 .ok_or_else(|| Error::Invalid("missing form position".to_owned()))?;
-            assert_eq!(page.contents[position.stream].bytes.as_ref(), form);
+            assert_eq!(page.contents[position.stream].bytes().as_ref(), form);
             assert_eq!(
                 vector
                     .origins

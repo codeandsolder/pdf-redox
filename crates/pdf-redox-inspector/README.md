@@ -79,6 +79,12 @@ overwriting an existing path; enter a new destination when saving again.
   branching after Back discards the forward path. Selecting a filtered row
   preserves the filter. COS inspection is independent of page navigation,
   and replacing a document clears only the applicable object history.
+  Page content instruction ranges are indexed lazily on the worker, shared
+  with hidden-text navigation, and retained by the immutable inspected
+  content snapshot. Exact byte browsing/search is immediately available
+  while indexing, with selected ranges preserved when operator rows arrive.
+  Inline images remain source rows but do not consume hidden-text ordinals.
+  Switching away cancels unneeded index work and ignores obsolete replies.
   **Incoming refs** finds all source indirect objects directly referencing the
   selected object, including nested direct dictionaries and arrays and stream
   dictionaries. It indexes the immutable source COS graph lazily without

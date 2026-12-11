@@ -1010,7 +1010,10 @@ fn content_panel(s: &State) -> View {
         .content
         .as_ref()
         .map_or(0, crate::content_view::ContentView::len);
-    let hex = s.content.as_ref().is_some_and(|content| content.hex);
+    let hex = s
+        .content
+        .as_ref()
+        .is_some_and(crate::content_view::ContentView::hex);
     let streams = s.pages[s.active.index()]
         .as_ref()
         .map_or(&[][..], |p| p.inspection.contents.as_slice());
@@ -1025,7 +1028,7 @@ fn content_panel(s: &State) -> View {
                     .source
                     .object
                     .map_or_else(|| "direct content".to_owned(), |id| object_name(id.into())),
-                content.bytes.len()
+                content.bytes().len()
             )
         },
     );
@@ -1062,7 +1065,21 @@ fn content_panel(s: &State) -> View {
         ))
         .gap(4.px()),
         prose("Literal text or hex: bytes (e.g. hex: 42 49)"),
-        checkbox("Hex bytes", hex, State::content_hex),
+        checkbox("Hex bytes", hex, State::content_hex).disabled(
+            !s.content
+                .as_ref()
+                .is_some_and(crate::content_view::ContentView::has_operators),
+        ),
+        s.content
+            .as_ref()
+            .filter(|content| !content.has_index())
+            .map(|_| {
+                if s.content_index_pending() {
+                    prose("Indexing instructions · byte view available").boxed()
+                } else {
+                    text_button("Retry instruction index", State::retry_content_index).boxed()
+                }
+            }),
         prose(s.content.as_ref().map_or_else(
             || "No byte selection".to_owned(),
             crate::content_view::ContentView::selection_summary,

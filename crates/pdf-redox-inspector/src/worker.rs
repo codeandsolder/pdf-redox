@@ -8,7 +8,9 @@ use hayro::hayro_interpret::PaintAddress;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use pdf_redox::{
     Config, HiddenTextFinding, ObjectId, OptimizationReport, SourcePdf, analyze_pdf_hidden_text,
-    cos_inspection::CosInspection, inspection::PageInspection, optimize_pdf,
+    cos_inspection::CosInspection,
+    inspection::{InspectionContent, InstructionIndex, PageInspection},
+    optimize_pdf,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -130,6 +132,7 @@ pub enum Request {
     Object(InteractionTicket, Side, ObjectId),
     Backlinks(InteractionTicket, Side, ObjectId),
     Payload(InteractionTicket, Side, ObjectId, StreamEncoding),
+    IndexContent(InteractionTicket, InspectionContent),
     Pick(PickRequest),
     Hidden,
     Save(PathBuf),
@@ -159,6 +162,7 @@ pub enum Reply {
         StreamEncoding,
         Result<Arc<[u8]>, String>,
     ),
+    ContentIndexed(InteractionTicket, Arc<[u8]>, Arc<InstructionIndex>),
     Picked(
         InteractionTicket,
         Side,
@@ -902,6 +906,10 @@ impl Worker {
                 })?;
                 Reply::Payload(ticket, side, id, encoding, result)
             }
+            Request::IndexContent(ticket, content) => {
+                let index = ticket.run(|| content.instruction_index(|| ticket.is_current()))?;
+                Reply::ContentIndexed(ticket, content.bytes().clone(), index)
+            }
             Request::Pick(request) => {
                 let result = request.ticket.run(|| {
                     Some(
@@ -1010,6 +1018,16 @@ pub mod tests {
             stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[0,255]),
         ];
         pdf(&objects)
+    }
+
+    pub fn hidden_inline_fixture() -> std::io::Result<Vec<u8>> {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>".to_vec(),
+            stream("", b"q BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q BT /F 10 Tf 10 50 Td 3 Tr (hidden) Tj ET"),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ])
     }
 
     #[test]
