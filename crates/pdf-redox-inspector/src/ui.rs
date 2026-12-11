@@ -629,6 +629,48 @@ fn backlink_row(s: &mut State, index: usize) -> View {
     text_button(object_name(id), move |s: &mut State| s.select_object(id)).boxed()
 }
 
+fn object_paint_use_row(s: &mut State, index: usize) -> View {
+    let Some(&id) = s.object_paint_uses().get(index) else {
+        return label("").boxed();
+    };
+    let (Some(object), Some(node)) = (
+        s.object,
+        s.pages[s.active.index()]
+            .as_ref()
+            .and_then(|page| page.inspection.nodes.get(id)),
+    ) else {
+        return label("").boxed();
+    };
+    let side = s.active;
+    let page = s.page;
+    flex_col((
+        text_button(format!("{id} · {:?}", node.kind), move |s: &mut State| {
+            s.reveal_object_paint_use(side, page, object, id);
+        }),
+        prose(node.label.clone()).text_color(tint(node.kind)),
+    ))
+    .gap(2.px())
+    .boxed()
+}
+
+fn object_paint_uses_panel(s: &State) -> View {
+    let count = s.object_paint_uses().len();
+    let message = if s.pages[s.active.index()].is_none() {
+        "Page inspection is not available.".to_owned()
+    } else {
+        format!("{count} paint/scope uses on page {}", s.page + 1)
+    };
+    flex_col((
+        prose(message),
+        (count != 0).then(|| prose("Select a use to reveal and fit its geometry.")),
+        virtual_scroll(count, object_paint_use_row)
+            .extent_revision(s.revision)
+            .flex(1.0),
+    ))
+    .gap(4.px())
+    .boxed()
+}
+
 fn byte_row(text: String, on_click: impl Fn(&mut State) + Send + Sync + 'static) -> View {
     button(
         label(text).font(GenericFamily::Monospace).text_size(12.0),
@@ -755,6 +797,7 @@ fn object_detail_body(s: &State, entries: usize) -> View {
         ObjectDetail::Fields => virtual_scroll(entries, detail_row)
             .extent_revision(s.revision)
             .boxed(),
+        ObjectDetail::PaintUses => object_paint_uses_panel(s),
         ObjectDetail::LoadingBacklinks => {
             prose("Indexing incoming references in source objects…").boxed()
         }
@@ -823,6 +866,11 @@ fn cos_detail(s: &State) -> View {
                     .flex(1.0),
             ))
             .gap(3.px()),
+            text_button(
+                format!("Page uses ({})", s.object_paint_uses().len()),
+                State::show_object_paint_uses,
+            )
+            .disabled(matches!(s.object_detail, ObjectDetail::PaintUses)),
             d.encoded_bytes.map(|_| {
                 flex_row((
                     text_button("Encoded bytes", |s: &mut State| {

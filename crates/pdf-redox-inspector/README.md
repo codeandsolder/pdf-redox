@@ -102,7 +102,9 @@ overwriting an existing path; enter a new destination when saving again.
   ordering are unchanged. Overlay drawing queries the same hierarchy for
   the visible viewport, including scopes and unknown bounds. Highlight-only
   mode visits just the selected paint or indexed uses of the selected COS
-  object, retaining painter order. Revealing a paint reuses the visible tree
+  object, retaining painter order. **Page uses** lists the exact referencing
+  paints and scopes on the active page, and selecting a row reveals and fits
+  that occurrence without losing the COS object history. Revealing a paint reuses the visible tree
   rows unless filtering or expansion actually changes them.
   Literal and hexadecimal byte searches in both the source and binary payload
   panes run on the worker over immutable byte snapshots, with cooperative

@@ -626,6 +626,47 @@ impl State {
         }
     }
 
+    pub fn object_paint_uses(&self) -> &[usize] {
+        self.object
+            .and_then(|object| {
+                self.pages[self.active.index()]
+                    .as_ref()
+                    .map(|page| page.inspection.object_nodes(object))
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn show_object_paint_uses(&mut self) {
+        if self.tab != Tab::Objects || self.object.is_none() {
+            return;
+        }
+        self.close_object_detail();
+        self.object_detail = ObjectDetail::PaintUses;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// The row may have been produced for an earlier page or object. Check
+    /// the exact snapshot and membership before navigating.
+    pub fn reveal_object_paint_use(
+        &mut self,
+        side: Side,
+        page: usize,
+        object: ObjectId,
+        id: usize,
+    ) {
+        if self.tab == Tab::Objects
+            && matches!(self.object_detail, ObjectDetail::PaintUses)
+            && self.active == side
+            && self.page == page
+            && self.object == Some(object)
+            && self.object_paint_uses().binary_search(&id).is_ok()
+        {
+            self.close_object_detail();
+            self.select_paint(id, true);
+            self.focus_selection();
+        }
+    }
+
     pub fn show_backlinks(&mut self) {
         let Some(id) = self.object.filter(|_| self.tab == Tab::Objects) else {
             return;
@@ -1782,6 +1823,7 @@ impl State {
 
 pub enum ObjectDetail {
     Fields,
+    PaintUses,
     LoadingBacklinks,
     Backlinks(Backlinks),
     BacklinksFailed(String),
