@@ -205,4 +205,7 @@ This reports interpreter and reverse-index construction times separately,
 then times up to 256 sampled real source ranges against both the old
 first-match linear scan and the all-occurrence linear reference. Every
 indexed query must return exactly the same ordered occurrences as the
-all-occurrence reference before timings are emitted.
+all-occurrence reference before timings are emitted. The same run also
+compares spatial candidate lookup and exact geometry selection against their
+linear references on a page grid and sampled paint centers; renderer pixel
+probes are not included in those timings.
