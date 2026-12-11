@@ -75,6 +75,13 @@ overwriting an existing path; enter a new destination when saving again.
   branching after Back discards the forward path. Selecting a filtered row
   preserves the filter. COS inspection is independent of page navigation,
   and replacing a document clears only the applicable object history.
+  **Incoming refs** finds all source indirect objects directly referencing the
+  selected object, including nested direct dictionaries and arrays and stream
+  dictionaries. It indexes the immutable source COS graph lazily without
+  decoding payloads or following cycles. Returning to fields or navigating
+  away cancels the scan, retaining completed work for subsequent queries.
+  Unreadable objects are reported separately, so partial results are not
+  presented as exhaustive. Clicking a referrer follows the normal COS history.
 - The Report tab shows exact input/output sizes and signed size change, a
   searchable schema-driven metric explorer, ranked stage timings, and full
   JSON. Metrics retain unambiguous JSON Pointer paths, including nested

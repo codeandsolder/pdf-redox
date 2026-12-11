@@ -1,3 +1,4 @@
+mod backlinks;
 mod camera;
 mod config_editor;
 mod content_view;

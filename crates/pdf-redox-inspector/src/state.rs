@@ -1,5 +1,6 @@
 use crate::tiles;
 use crate::{
+    backlinks::Backlinks,
     camera::{Camera, Pane},
     config_editor::ConfigEditor,
     content_view::{ContentView, SearchDirection},
@@ -116,6 +117,8 @@ pub struct State {
     object_ticket: InteractionTicket,
     pub object_error: Option<String>,
     pub details: Option<CosInspection>,
+    pub backlinks: BacklinkView,
+    backlink_ticket: InteractionTicket,
     pub content: Option<ContentView>,
     pub collapsed: BTreeSet<usize>,
     pub rows: Vec<(usize, usize)>,
@@ -183,6 +186,8 @@ impl State {
             object_ticket: InteractionTicket::default(),
             object_error: None,
             details: None,
+            backlinks: BacklinkView::Closed,
+            backlink_ticket: InteractionTicket::default(),
             content: None,
             collapsed: BTreeSet::new(),
             rows: Vec::new(),
@@ -216,6 +221,7 @@ impl State {
         if self.busy {
             return;
         }
+        self.cancel_backlink_scan();
         self.status = format!("Opening {}…", path.display());
         self.busy = self.send(Request::Open(side, path));
     }
@@ -226,6 +232,7 @@ impl State {
         }
         match self.config.config() {
             Ok(config) => {
+                self.cancel_backlink_scan();
                 "Optimizing…".clone_into(&mut self.status);
                 self.busy = self.send(Request::Optimize(Box::new(config)));
             }
@@ -478,7 +485,38 @@ impl State {
         self.jump = None;
     }
 
+    pub fn close_backlinks(&mut self) {
+        if !matches!(self.backlinks, BacklinkView::Closed) {
+            self.backlink_ticket.supersede();
+            self.backlinks = BacklinkView::Closed;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn cancel_backlink_scan(&mut self) {
+        if matches!(self.backlinks, BacklinkView::Loading) {
+            self.close_backlinks();
+        }
+    }
+
+    pub fn show_backlinks(&mut self) {
+        let Some(id) = self.object.filter(|_| self.tab == Tab::Objects) else {
+            return;
+        };
+        self.backlink_ticket.supersede();
+        self.backlinks = BacklinkView::Loading;
+        if !self.send(Request::Backlinks(
+            self.backlink_ticket.clone(),
+            self.active,
+            id,
+        )) {
+            self.backlinks = BacklinkView::Failed(self.status.clone());
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn clear_object_selection(&mut self) {
+        self.close_backlinks();
         self.object_ticket.supersede();
         self.object = None;
         self.details = None;
@@ -568,6 +606,7 @@ impl State {
 
     pub fn select_paint(&mut self, id: usize, reveal: bool) {
         self.supersede_selection();
+        self.cancel_backlink_scan();
         let Some(page) = &self.pages[self.active.index()] else {
             return;
         };
@@ -635,6 +674,7 @@ impl State {
     }
 
     fn display_object(&mut self, id: ObjectId, reveal: bool) {
+        self.close_backlinks();
         self.supersede_selection();
         self.tab = Tab::Objects;
         self.object = Some(id);
@@ -660,6 +700,9 @@ impl State {
 
     pub fn set_tab(&mut self, tab: Tab) {
         self.supersede_selection();
+        if tab != Tab::Objects {
+            self.cancel_backlink_scan();
+        }
         self.tab = tab;
         self.query.clear();
         self.jump = None;
@@ -1139,6 +1182,15 @@ impl State {
                     }
                 }
             }
+            Reply::Backlinks(ticket, side, id, result) => {
+                if ticket.is_current() && side == self.active && Some(id) == self.object {
+                    self.backlinks = match result {
+                        Ok(backlinks) => BacklinkView::Ready(backlinks),
+                        Err(error) => BacklinkView::Failed(error),
+                    };
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
             Reply::Picked(ticket, side, page, result) => {
                 if ticket.is_current() && side == self.active && page == self.page {
                     match result {
@@ -1184,6 +1236,13 @@ impl State {
         }
         self.schedule();
     }
+}
+
+pub enum BacklinkView {
+    Closed,
+    Loading,
+    Ready(Backlinks),
+    Failed(String),
 }
 
 pub fn object_name(id: ObjectId) -> String {
@@ -1853,6 +1912,65 @@ mod tests {
                 return Ok((ticket, side, id));
             }
         }
+    }
+
+    #[test]
+    fn backlink_queries_are_cancelled_on_tab_or_object_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let id = ObjectId::new(1, 0);
+        let other = ObjectId::new(2, 0);
+        state.select_object(id);
+        let _ = next_object_request(&mut rx)?;
+        state.show_backlinks();
+        let Request::Backlinks(first, Side::Before, requested) = rx.try_recv()? else {
+            return Err("expected backlink query".into());
+        };
+        assert_eq!(requested, id);
+        state.set_tab(Tab::Paint);
+        assert!(!first.is_current());
+        assert!(matches!(state.backlinks, BacklinkView::Closed));
+
+        state.set_tab(Tab::Objects);
+        state.show_backlinks();
+        let Request::Backlinks(second, Side::Before, requested) = rx.try_recv()? else {
+            return Err("expected backlink query".into());
+        };
+        assert_eq!(requested, id);
+        state.select_object(other);
+        let _ = next_object_request(&mut rx)?;
+        assert!(!second.is_current());
+
+        state.show_backlinks();
+        let Request::Backlinks(third, Side::Before, requested) = rx.try_recv()? else {
+            return Err("expected backlink query".into());
+        };
+        assert_eq!(requested, other);
+        state.receive(Reply::Backlinks(
+            second,
+            Side::Before,
+            id,
+            Err("stale".to_owned()),
+        ));
+        assert!(matches!(state.backlinks, BacklinkView::Loading));
+        state.receive(Reply::Backlinks(
+            third,
+            Side::Before,
+            other,
+            Ok(Backlinks {
+                owners: vec![id],
+                unreadable: 0,
+                scanned: 2,
+            }),
+        ));
+        assert!(matches!(&state.backlinks, BacklinkView::Ready(result) if result.owners == [id]));
+        state.select_object(id);
+        assert!(matches!(state.backlinks, BacklinkView::Closed));
+        assert!(state.can_previous_object());
+        Ok(())
     }
 
     #[test]

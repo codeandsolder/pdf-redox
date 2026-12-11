@@ -4,7 +4,7 @@ use crate::{
     content_view::SearchDirection,
     hidden_review::HiddenFilter,
     report_view::ReportMode,
-    state::{ComparisonMode, State, Tab, object_name},
+    state::{BacklinkView, ComparisonMode, State, Tab, object_name},
     worker::{RenderedPage, Side},
 };
 use pdf_redox::inspection::PaintKind;
@@ -614,6 +614,50 @@ fn detail_row(s: &mut State, index: usize) -> View {
     }
 }
 
+fn backlink_row(s: &mut State, index: usize) -> View {
+    let BacklinkView::Ready(result) = &s.backlinks else {
+        return label("").boxed();
+    };
+    let Some(&id) = result.owners.get(index) else {
+        return label("").boxed();
+    };
+    text_button(object_name(id), move |s: &mut State| s.select_object(id)).boxed()
+}
+
+fn object_detail_body(s: &State, entries: usize) -> View {
+    match &s.backlinks {
+        BacklinkView::Closed => virtual_scroll(entries, detail_row)
+            .extent_revision(s.revision)
+            .flex(1.0)
+            .boxed(),
+        BacklinkView::Loading => prose("Indexing incoming references in source objects…").boxed(),
+        BacklinkView::Failed(error) => flex_col((
+            prose(format!("Reference inspection failed: {error}")),
+            text_button("Retry", State::show_backlinks),
+        ))
+        .boxed(),
+        BacklinkView::Ready(result) => flex_col((
+            prose(format!(
+                "{} referring objects · {} indexed objects",
+                result.owners.len(),
+                result.scanned
+            )),
+            (result.unreadable != 0).then(|| {
+                prose(format!(
+                    "{} unreadable objects · reference results may be incomplete",
+                    result.unreadable
+                ))
+            }),
+            (result.owners.is_empty()).then(|| prose("No incoming references found.")),
+            virtual_scroll(result.owners.len(), backlink_row)
+                .extent_revision(s.revision)
+                .flex(1.0),
+        ))
+        .flex(1.0)
+        .boxed(),
+    }
+}
+
 fn detail(s: &State) -> View {
     if s.tab == Tab::Objects {
         if let Some(d) = &s.details {
@@ -625,9 +669,16 @@ fn detail(s: &State) -> View {
                     d.encoded_bytes
                         .map_or_else(String::new, |n| format!(" · {n} encoded bytes"))
                 )),
-                virtual_scroll(d.entries.len(), detail_row)
-                    .extent_revision(s.revision)
-                    .flex(1.0),
+                flex_row((
+                    text_button("Fields", State::close_backlinks)
+                        .disabled(matches!(s.backlinks, BacklinkView::Closed))
+                        .flex(1.0),
+                    text_button("Incoming refs", State::show_backlinks)
+                        .disabled(!matches!(s.backlinks, BacklinkView::Closed))
+                        .flex(1.0),
+                ))
+                .gap(3.px()),
+                object_detail_body(s, d.entries.len()),
             ))
             .boxed();
         }

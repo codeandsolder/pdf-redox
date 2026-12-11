@@ -1,4 +1,5 @@
 use crate::{
+    backlinks::{Backlinks, ReferenceIndex},
     report_view::ReportView,
     session_io,
     tiles::{EDGE, GUTTER, TileKey},
@@ -113,6 +114,7 @@ pub enum Request {
     Optimize(Box<Config>),
     Render(RenderKey),
     Object(InteractionTicket, Side, ObjectId),
+    Backlinks(InteractionTicket, Side, ObjectId),
     Pick(PickRequest),
     Hidden,
     Save(PathBuf),
@@ -132,6 +134,7 @@ pub enum Reply {
         ObjectId,
         Result<CosInspection, String>,
     ),
+    Backlinks(InteractionTicket, Side, ObjectId, Result<Backlinks, String>),
     Picked(
         InteractionTicket,
         Side,
@@ -167,6 +170,7 @@ struct Document {
     source: SourcePdf,
     path: Option<PathBuf>,
     inspections: VecDeque<(usize, Arc<PageInspection>)>,
+    references: Option<ReferenceIndex>,
     tiles: HashMap<TileKey, CachedTile>,
     clock: u64,
 }
@@ -180,9 +184,16 @@ impl Document {
             source,
             path,
             inspections: VecDeque::new(),
+            references: None,
             tiles: HashMap::new(),
             clock: 0,
         }
+    }
+
+    fn backlinks(&mut self, target: ObjectId, ticket: &InteractionTicket) -> Option<Backlinks> {
+        self.references
+            .get_or_insert_with(|| ReferenceIndex::new(&self.source))
+            .find(&self.source, target, || ticket.is_current())
     }
 
     fn inspect(&mut self, index: usize) -> Result<Arc<PageInspection>, String> {
@@ -771,6 +782,23 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
                 }
                 Reply::Object(ticket, side, id, result)
             }
+            Request::Backlinks(ticket, side, id) => {
+                if !ticket.is_current() {
+                    continue;
+                }
+                let result = if let Some(document) = documents[side.index()].as_mut() {
+                    let Some(backlinks) = document.backlinks(id, &ticket) else {
+                        continue;
+                    };
+                    Ok(backlinks)
+                } else {
+                    Err("Document not loaded".to_owned())
+                };
+                if !ticket.is_current() {
+                    continue;
+                }
+                Reply::Backlinks(ticket, side, id, result)
+            }
             Request::Pick(request) => {
                 if !request.ticket.is_current() {
                     continue;
@@ -871,6 +899,55 @@ pub mod tests {
             stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[0,255]),
         ];
         pdf(&objects)
+    }
+
+    #[test]
+    fn reverse_references_follow_cos_edges_not_stream_bytes_and_resume_after_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = SourcePdf::from_bytes(pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R /Custom [<< /A 1 0 R /B 4 0 R >> 4 0 R] >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_vec(),
+            stream("/Custom 5 0 R", b"6 0 R"),
+            b"<< /Link 4 0 R >>".to_vec(),
+            b"null".to_vec(),
+        ])?)?;
+        let mut index = ReferenceIndex::new(&source);
+        let mut calls = 0;
+        assert!(
+            index
+                .find(&source, ObjectId::new(4, 0), || {
+                    calls += 1;
+                    calls <= 2
+                })
+                .is_none()
+        );
+        let target = index
+            .find(&source, ObjectId::new(4, 0), || true)
+            .ok_or("cancelled unexpectedly")?;
+        assert_eq!(
+            target.owners,
+            [
+                ObjectId::new(1, 0),
+                ObjectId::new(3, 0),
+                ObjectId::new(5, 0)
+            ]
+        );
+        assert_eq!(target.scanned, 6);
+        assert_eq!(target.unreadable, 0);
+        let self_reference = index
+            .find(&source, ObjectId::new(1, 0), || true)
+            .ok_or("cancelled unexpectedly")?;
+        assert_eq!(self_reference.owners, [ObjectId::new(1, 0)]);
+        let stream_dictionary = index
+            .find(&source, ObjectId::new(5, 0), || true)
+            .ok_or("cancelled unexpectedly")?;
+        assert_eq!(stream_dictionary.owners, [ObjectId::new(4, 0)]);
+        let decoy = index
+            .find(&source, ObjectId::new(6, 0), || true)
+            .ok_or("cancelled unexpectedly")?;
+        assert!(decoy.owners.is_empty());
+        Ok(())
     }
 
     fn comparison_document(
