@@ -638,7 +638,7 @@ fn object_detail_body(s: &State, entries: usize) -> View {
         .boxed(),
         BacklinkView::Ready(result) => flex_col((
             prose(format!(
-                "{} referring objects · {} indexed objects",
+                "{} referring objects · {} examined objects",
                 result.owners.len(),
                 result.scanned
             )),

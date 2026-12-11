@@ -96,6 +96,16 @@ impl InteractionTicket {
     pub fn is_current(&self) -> bool {
         !self.0.load(Ordering::Relaxed)
     }
+
+    /// Skip obsolete work, and suppress its result if it was superseded
+    /// while executing. A cooperative scan can return None to stop early.
+    fn run<T>(&self, work: impl FnOnce() -> Option<T>) -> Option<T> {
+        if !self.is_current() {
+            return None;
+        }
+        let result = work()?;
+        self.is_current().then_some(result)
+    }
 }
 
 #[derive(Debug)]
@@ -731,114 +741,116 @@ fn render_documents(
     }
 }
 
-pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<Reply>) {
-    // All parsed PDFs and interpreter state stay on one worker thread. UI
-    // messages contain only owned, thread-safe inspection/rendering results.
-    let mut documents: [Option<Document>; 2] = [None, None];
-    let mut comparison_cache = difference::DifferenceCache::default();
-    while let Some(request) = requests.blocking_recv() {
-        let reply = match request {
-            Request::Open(side, path) => match open(path) {
-                Ok(document) => {
-                    let info = DocumentInfo::new(&document);
-                    if side == Side::Before {
-                        documents[1] = None;
-                    }
-                    documents[side.index()] = Some(document);
-                    comparison_cache.clear();
-                    Reply::Opened(side, info)
+#[derive(Default)]
+struct Worker {
+    documents: [Option<Document>; 2],
+    comparison_cache: difference::DifferenceCache,
+}
+
+impl Worker {
+    fn open_document(&mut self, side: Side, path: PathBuf) -> Reply {
+        match open(path) {
+            Ok(document) => {
+                let info = DocumentInfo::new(&document);
+                if side == Side::Before {
+                    self.documents[1] = None;
                 }
-                Err(error) => Reply::Failed(error),
-            },
-            Request::Optimize(config) => match optimize(documents[0].as_ref(), &config) {
-                Ok((document, report)) => {
-                    let info = DocumentInfo::new(&document);
-                    documents[1] = Some(document);
-                    comparison_cache.clear();
-                    Reply::Optimized(
-                        info,
-                        config,
-                        ReportView::new(&report)
-                            .map(Box::new)
-                            .map_err(|error| error.to_string()),
-                    )
-                }
-                Err(error) => Reply::Failed(error),
-            },
+                self.documents[side.index()] = Some(document);
+                self.comparison_cache.clear();
+                Reply::Opened(side, info)
+            }
+            Err(error) => Reply::Failed(error),
+        }
+    }
+
+    fn optimize_document(&mut self, config: Box<Config>) -> Reply {
+        match optimize(self.documents[0].as_ref(), &config) {
+            Ok((document, report)) => {
+                let info = DocumentInfo::new(&document);
+                self.documents[1] = Some(document);
+                self.comparison_cache.clear();
+                Reply::Optimized(
+                    info,
+                    config,
+                    ReportView::new(&report)
+                        .map(Box::new)
+                        .map_err(|error| error.to_string()),
+                )
+            }
+            Err(error) => Reply::Failed(error),
+        }
+    }
+
+    fn original_source(&self) -> Option<&SourcePdf> {
+        self.documents[Side::Before.index()]
+            .as_ref()
+            .map(|doc| &doc.source)
+    }
+
+    fn dispatch(&mut self, request: Request) -> Option<Reply> {
+        Some(match request {
+            Request::Open(side, path) => self.open_document(side, path),
+            Request::Optimize(config) => self.optimize_document(config),
             Request::Render(key) => {
-                let result = render_documents(&mut documents, &mut comparison_cache, &key);
+                let result =
+                    render_documents(&mut self.documents, &mut self.comparison_cache, &key);
                 Reply::Rendered(key, Box::new(result))
             }
             Request::Object(ticket, side, id) => {
-                if !ticket.is_current() {
-                    continue;
-                }
-                let result = documents[side.index()]
-                    .as_ref()
-                    .ok_or_else(|| "Document not loaded".to_owned())
-                    .and_then(|doc| doc.source.inspect_object(id).map_err(|e| e.to_string()));
-                if !ticket.is_current() {
-                    continue;
-                }
+                let result = ticket.run(|| {
+                    Some(
+                        self.documents[side.index()]
+                            .as_ref()
+                            .ok_or_else(|| "Document not loaded".to_owned())
+                            .and_then(|doc| {
+                                doc.source.inspect_object(id).map_err(|e| e.to_string())
+                            }),
+                    )
+                })?;
                 Reply::Object(ticket, side, id, result)
             }
             Request::Backlinks(ticket, side, id) => {
-                if !ticket.is_current() {
-                    continue;
-                }
-                let result = if let Some(document) = documents[side.index()].as_mut() {
-                    let Some(backlinks) = document.backlinks(id, &ticket) else {
-                        continue;
-                    };
-                    Ok(backlinks)
-                } else {
-                    Err("Document not loaded".to_owned())
-                };
-                if !ticket.is_current() {
-                    continue;
-                }
+                let result = ticket.run(|| {
+                    if let Some(document) = self.documents[side.index()].as_mut() {
+                        document.backlinks(id, &ticket).map(Ok)
+                    } else {
+                        Some(Err("Document not loaded".to_owned()))
+                    }
+                })?;
                 Reply::Backlinks(ticket, side, id, result)
             }
             Request::Pick(request) => {
-                if !request.ticket.is_current() {
-                    continue;
-                }
-                let result = documents[request.side.index()]
-                    .as_mut()
-                    .ok_or_else(|| "Document not loaded".to_owned())
-                    .and_then(|document| pick(document, &request));
-                if !request.ticket.is_current() {
-                    continue;
-                }
+                let result = request.ticket.run(|| {
+                    Some(
+                        self.documents[request.side.index()]
+                            .as_mut()
+                            .ok_or_else(|| "Document not loaded".to_owned())
+                            .and_then(|document| pick(document, &request)),
+                    )
+                })?;
                 Reply::Picked(request.ticket, request.side, request.tile.page, result)
             }
             Request::Hidden => {
-                let result = documents[0]
-                    .as_ref()
+                let result = self
+                    .original_source()
                     .ok_or_else(|| "Open the original PDF first".to_owned())
-                    .and_then(|doc| {
-                        analyze_pdf_hidden_text(doc.source.bytes())
-                            .map_err(|error| error.to_string())
+                    .and_then(|source| {
+                        analyze_pdf_hidden_text(source.bytes()).map_err(|error| error.to_string())
                     });
                 Reply::Hidden(result)
             }
-            Request::Save(path) => match save(&documents, &path) {
+            Request::Save(path) => match save(&self.documents, &path) {
                 Ok(()) => Reply::Saved(path),
                 Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
             },
             Request::LoadSettings(path, revision) => {
-                match session_io::load_settings(&path, documents[0].as_ref().map(|doc| &doc.source))
-                {
+                match session_io::load_settings(&path, self.original_source()) {
                     Ok(config) => Reply::SettingsLoaded(path, revision, Box::new(config)),
                     Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
                 }
             }
             Request::SaveSettings(path, config) => {
-                match session_io::save_settings(
-                    &path,
-                    *config,
-                    documents[0].as_ref().map(|doc| &doc.source),
-                ) {
+                match session_io::save_settings(&path, *config, self.original_source()) {
                     Ok(()) => Reply::Saved(path),
                     Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
                 }
@@ -847,8 +859,18 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
                 Ok(()) => Reply::Saved(path),
                 Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
             },
-        };
-        if replies.send(reply).is_err() {
+        })
+    }
+}
+
+pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<Reply>) {
+    // All parsed PDFs and interpreter state stay on one worker thread. UI
+    // messages contain only owned, thread-safe inspection/rendering results.
+    let mut worker = Worker::default();
+    while let Some(request) = requests.blocking_recv() {
+        if let Some(reply) = worker.dispatch(request)
+            && replies.send(reply).is_err()
+        {
             break;
         }
     }

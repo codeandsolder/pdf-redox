@@ -934,6 +934,7 @@ impl State {
         match event {
             CanvasInput::Click(point) => {
                 self.supersede_selection();
+                self.cancel_backlink_scan();
                 let side = if self.mode == ComparisonMode::Split {
                     if point.x < self.canvas_size.width / 2.0 {
                         Side::Before
@@ -1114,6 +1115,40 @@ impl State {
         }
     }
 
+    fn receive_render(&mut self, key: RenderKey, result: crate::worker::RenderResult) {
+        self.rendering = None;
+        let crate::worker::RenderResult {
+            pages,
+            difference,
+            errors,
+        } = result;
+        if key.page == self.page {
+            let active = self.active.index();
+            let changed = match (&self.pages[active], &pages[active]) {
+                (Some(old), Some(new)) => !std::sync::Arc::ptr_eq(&old.inspection, &new.inspection),
+                (None, None) => false,
+                _ => true,
+            };
+            self.pages = pages;
+            self.difference = if self.mode == ComparisonMode::Difference {
+                difference
+            } else {
+                None
+            };
+            self.rendered = Some(key);
+            self.render_errors = errors;
+            if changed {
+                self.refresh();
+            }
+            // Resolve an explicit hidden-source reveal before any
+            // automatic source-tab initialization can supersede it.
+            self.apply_hidden_reveal();
+            if self.pending_hidden.is_none() && self.tab == Tab::Content && self.content.is_none() {
+                self.browse_content(0);
+            }
+        }
+    }
+
     pub fn receive(&mut self, reply: Reply) {
         match reply {
             Reply::Opened(side, info) => self.opened(side, info),
@@ -1136,44 +1171,7 @@ impl State {
                 };
                 self.invalidate();
             }
-            Reply::Rendered(key, result) => {
-                self.rendering = None;
-                let crate::worker::RenderResult {
-                    pages,
-                    difference,
-                    errors,
-                } = *result;
-                if key.page == self.page {
-                    let active = self.active.index();
-                    let changed = match (&self.pages[active], &pages[active]) {
-                        (Some(old), Some(new)) => {
-                            !std::sync::Arc::ptr_eq(&old.inspection, &new.inspection)
-                        }
-                        (None, None) => false,
-                        _ => true,
-                    };
-                    self.pages = pages;
-                    self.difference = if self.mode == ComparisonMode::Difference {
-                        difference
-                    } else {
-                        None
-                    };
-                    self.rendered = Some(key);
-                    self.render_errors = errors;
-                    if changed {
-                        self.refresh();
-                    }
-                    // Resolve an explicit hidden-source reveal before any
-                    // automatic source-tab initialization can supersede it.
-                    self.apply_hidden_reveal();
-                    if self.pending_hidden.is_none()
-                        && self.tab == Tab::Content
-                        && self.content.is_none()
-                    {
-                        self.browse_content(0);
-                    }
-                }
-            }
+            Reply::Rendered(key, result) => self.receive_render(key, *result),
             Reply::Object(ticket, side, id, result) => {
                 if ticket.is_current() && side == self.active && Some(id) == self.object {
                     match result {
