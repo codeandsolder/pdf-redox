@@ -659,12 +659,12 @@ fn payload_tools(s: &State, empty: bool) -> Option<View> {
             }),
             flex_row((
                 text_button("Previous", |s: &mut State| {
-                    s.find_payload(SearchDirection::Backward)
+                    s.find_payload(SearchDirection::Backward);
                 })
                 .disabled(s.payload_query.is_empty() || empty)
                 .flex(1.0),
                 text_button("Next", |s: &mut State| {
-                    s.find_payload(SearchDirection::Forward)
+                    s.find_payload(SearchDirection::Forward);
                 })
                 .disabled(s.payload_query.is_empty() || empty)
                 .flex(1.0),
