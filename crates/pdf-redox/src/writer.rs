@@ -164,35 +164,103 @@ pub fn write_pdf(document: &EditDocument) -> Result<Vec<u8>> {
         output.extend_from_slice(b"\nendobj\n");
     }
     let trailer = write_trailer_entries(document, &plan, &mut streams)?;
+    drain_classic_streams(&mut output, document, &plan, &mut streams, &mut offsets)?;
+    finish_classic_pdf(&mut output, offsets, plan.catalog, &trailer)?;
+    Ok(output)
+}
+
+fn drain_classic_streams<'a>(
+    output: &mut Vec<u8>,
+    document: &'a EditDocument,
+    plan: &OutputPlan,
+    streams: &mut DirectStreams<'a>,
+    offsets: &mut Vec<usize>,
+) -> Result<()> {
     while let Some((id, stream)) = streams.pending.pop_front() {
         let offset = output.len();
         check_xref_offset(offset)?;
         debug_assert_eq!(id.0 as usize, offsets.len());
         offsets.push(offset);
-        writeln!(&mut output, "{} 0 obj", id.0)?;
-        write_current_object(&mut output, stream, document, &plan, &mut streams, true)?;
+        writeln!(&mut *output, "{} 0 obj", id.0)?;
+        write_current_object(output, stream, document, plan, streams, true)?;
         output.extend_from_slice(b"\nendobj\n");
     }
 
+    Ok(())
+}
+
+fn finish_classic_pdf(
+    output: &mut Vec<u8>,
+    offsets: Vec<usize>,
+    catalog: OutputObjectId,
+    trailer: &[u8],
+) -> Result<()> {
     let xref_offset = output.len();
     check_xref_offset(xref_offset)?;
-    writeln!(&mut output, "xref")?;
-    writeln!(&mut output, "0 {}", offsets.len())?;
+    writeln!(&mut *output, "xref")?;
+    writeln!(&mut *output, "0 {}", offsets.len())?;
     let size = offsets.len();
     output.extend_from_slice(b"0000000000 65535 f \n");
     for offset in offsets.into_iter().skip(1) {
         check_xref_offset(offset)?;
-        writeln!(&mut output, "{offset:010} 00000 n ")?;
+        writeln!(&mut *output, "{offset:010} 00000 n ")?;
     }
 
     output.extend_from_slice(b"trailer\n<< /Size ");
-    write!(&mut output, "{size}")?;
+    write!(&mut *output, "{size}")?;
     output.extend_from_slice(b" /Root ");
-    write!(&mut output, "{} 0 R", plan.catalog.0)?;
-    output.extend_from_slice(&trailer);
+    write!(&mut *output, "{} 0 R", catalog.0)?;
+    output.extend_from_slice(trailer);
     output.extend_from_slice(b" >>\nstartxref\n");
-    writeln!(&mut output, "{xref_offset}")?;
+    writeln!(&mut *output, "{xref_offset}")?;
     output.extend_from_slice(b"%%EOF\n");
+    Ok(())
+}
+
+/// Serialize the current closure of a selected COS value into an isolated PDF.
+/// Its catalog /Snapshot entry holds the value. No unrelated trailer roots or
+/// page content are copied, and ordinary writer semantics apply to references,
+/// stream promotion and edited payloads. Used by consumers of immutable Hayro
+/// syntax APIs that need current overlay objects.
+pub(crate) fn write_value_snapshot<'a>(
+    document: &'a EditDocument,
+    root: CurrentValue<'a>,
+) -> Result<Vec<u8>> {
+    let order = document.reachable_from(root.indirect_references())?;
+    let count = order
+        .len()
+        .checked_add(2)
+        .ok_or(Error::TooManyOutputObjects { count: order.len() })?;
+    output_object_count(count)?;
+    let mut ids = BTreeMap::new();
+    for (index, handle) in order.iter().copied().enumerate() {
+        ids.insert(handle, OutputObjectId(output_object_count(index + 3)?));
+    }
+    let plan = OutputPlan {
+        ids,
+        order,
+        catalog: OutputObjectId(1),
+    };
+    let mut streams = DirectStreams::new(count)?;
+    let mut output = b"%PDF-".to_vec();
+    output.extend_from_slice(version_bytes(document.source().version()));
+    output.extend_from_slice(b"\n%\xE2\xE3\xCF\xD3\n");
+    let mut offsets = vec![0; count + 1];
+    offsets[1] = output.len();
+    output.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Snapshot ");
+    write_current_object(&mut output, root, document, &plan, &mut streams, false)?;
+    output.extend_from_slice(b" >>\nendobj\n");
+    offsets[2] = output.len();
+    output.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    for handle in plan.order.iter().copied() {
+        let id = plan.id(handle)?;
+        offsets[id.0 as usize] = output.len();
+        writeln!(&mut output, "{} 0 obj", id.0)?;
+        write_handle_object(&mut output, document, &plan, handle, &mut streams)?;
+        output.extend_from_slice(b"\nendobj\n");
+    }
+    drain_classic_streams(&mut output, document, &plan, &mut streams, &mut offsets)?;
+    finish_classic_pdf(&mut output, offsets, plan.catalog, &[])?;
     Ok(output)
 }
 
@@ -937,6 +1005,41 @@ mod tests {
             dictionary: OwnedDictionary::new(),
             data: crate::StreamData::Owned(data.to_vec().into()),
         }
+    }
+
+    #[test]
+    fn selected_graph_snapshot_uses_current_references_and_promotes_direct_streams() -> Result<()> {
+        let mut document = EditDocument::from_bytes(sample_pdf(false))?;
+        let stream = document.add_object(direct_stream(b"selected-payload"));
+        let selected = OwnedObject::Dictionary(OwnedDictionary::from([
+            (
+                b"Ref".to_vec(),
+                OwnedObject::Reference(ObjectHandle::New(stream)),
+            ),
+            (b"Direct".to_vec(), direct_stream(b"direct-payload")),
+        ]));
+        let snapshot = SourcePdf::from_bytes(write_value_snapshot(
+            &document,
+            CurrentValue::Owned(&selected),
+        )?)?;
+        assert_eq!(snapshot.object_count(), 4);
+        let xref = snapshot.syntax().xref();
+        let catalog = xref
+            .get::<hayro_syntax::object::Dict<'_>>(xref.root_id())
+            .ok_or_else(|| Error::Invalid("missing snapshot catalog".into()))?;
+        let root = catalog
+            .get::<hayro_syntax::object::Dict<'_>>(b"Snapshot")
+            .ok_or_else(|| Error::Invalid("missing snapshot value".into()))?;
+        for (key, expected) in [
+            (b"Ref".as_slice(), b"selected-payload".as_slice()),
+            (b"Direct", b"direct-payload"),
+        ] {
+            let stream = root
+                .get::<hayro_syntax::object::Stream<'_>>(key)
+                .ok_or_else(|| Error::Invalid("missing snapshot stream".into()))?;
+            assert_eq!(stream.raw_data().as_ref(), expected);
+        }
+        Ok(())
     }
 
     #[test]
