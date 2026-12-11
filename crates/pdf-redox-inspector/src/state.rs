@@ -582,7 +582,7 @@ impl State {
                 self.revision = self.revision.wrapping_add(1);
             }
             Ok(None) => {
-                "No matching bytes in this stream representation".clone_into(&mut self.status)
+                "No matching bytes in this stream representation".clone_into(&mut self.status);
             }
             Err(error) => error.clone_into(&mut self.status),
         }

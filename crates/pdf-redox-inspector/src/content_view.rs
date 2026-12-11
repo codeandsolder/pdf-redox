@@ -77,15 +77,14 @@ impl<I> ContentView<I> {
     /// Navigate to an exact byte offset; offsets are decimal or 0x-prefixed.
     pub fn select_offset(&mut self, input: &str) -> Result<(), &'static str> {
         let input = input.trim();
-        let offset = if let Some(hex) = input
+        let offset = input
             .strip_prefix("0x")
             .or_else(|| input.strip_prefix("0X"))
-        {
-            usize::from_str_radix(hex, 16)
-        } else {
-            input.parse::<usize>()
-        }
-        .map_err(|_| "Enter a decimal or 0x-prefixed byte offset")?;
+            .map_or_else(
+                || input.parse::<usize>(),
+                |hex| usize::from_str_radix(hex, 16),
+            )
+            .map_err(|_| "Enter a decimal or 0x-prefixed byte offset")?;
         if offset >= self.bytes.len() {
             return Err("Byte offset is outside the stream");
         }

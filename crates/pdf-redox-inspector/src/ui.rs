@@ -747,59 +747,63 @@ fn object_detail_body(s: &State, entries: usize) -> View {
     }
 }
 
+fn cos_detail(s: &State) -> View {
+    if let Some(d) = &s.details {
+        return flex_col((
+            prose(format!(
+                "{} · {}{}",
+                object_name(d.id),
+                d.label,
+                d.encoded_bytes
+                    .map_or_else(String::new, |n| format!(" · {n} encoded bytes"))
+            )),
+            flex_row((
+                text_button("Fields", State::close_object_detail)
+                    .disabled(matches!(s.object_detail, ObjectDetail::Fields))
+                    .flex(1.0),
+                text_button("Incoming refs", State::show_backlinks)
+                    .disabled(matches!(
+                        s.object_detail,
+                        ObjectDetail::LoadingBacklinks
+                            | ObjectDetail::Backlinks(_)
+                            | ObjectDetail::BacklinksFailed(_)
+                    ))
+                    .flex(1.0),
+            ))
+            .gap(3.px()),
+            d.encoded_bytes.map(|_| {
+                flex_row((
+                    text_button("Encoded bytes", |s: &mut State| {
+                        s.show_payload(StreamEncoding::Encoded);
+                    })
+                    .disabled(s.object_detail.encoding() == Some(StreamEncoding::Encoded))
+                    .flex(1.0),
+                    text_button("Decoded bytes", |s: &mut State| {
+                        s.show_payload(StreamEncoding::Decoded);
+                    })
+                    .disabled(s.object_detail.encoding() == Some(StreamEncoding::Decoded))
+                    .flex(1.0),
+                ))
+                .gap(3.px())
+            }),
+            object_detail_body(s, d.entries.len()).flex(1.0),
+        ))
+        .boxed();
+    }
+    s.object_error.as_ref().map_or_else(
+        || {
+            s.object.map_or_else(
+                || label("Select a COS object").boxed(),
+                |id| prose(format!("Loading {}…", object_name(id))).boxed(),
+            )
+        },
+        |error| prose(format!("Object inspection failed: {error}")).boxed(),
+    )
+}
+
 fn detail(s: &State) -> View {
     if s.tab == Tab::Objects {
-        if let Some(d) = &s.details {
-            return flex_col((
-                prose(format!(
-                    "{} · {}{}",
-                    object_name(d.id),
-                    d.label,
-                    d.encoded_bytes
-                        .map_or_else(String::new, |n| format!(" · {n} encoded bytes"))
-                )),
-                flex_row((
-                    text_button("Fields", State::close_object_detail)
-                        .disabled(matches!(s.object_detail, ObjectDetail::Fields))
-                        .flex(1.0),
-                    text_button("Incoming refs", State::show_backlinks)
-                        .disabled(matches!(
-                            s.object_detail,
-                            ObjectDetail::LoadingBacklinks
-                                | ObjectDetail::Backlinks(_)
-                                | ObjectDetail::BacklinksFailed(_)
-                        ))
-                        .flex(1.0),
-                ))
-                .gap(3.px()),
-                d.encoded_bytes.map(|_| {
-                    flex_row((
-                        text_button("Encoded bytes", |s: &mut State| {
-                            s.show_payload(StreamEncoding::Encoded);
-                        })
-                        .disabled(s.object_detail.encoding() == Some(StreamEncoding::Encoded))
-                        .flex(1.0),
-                        text_button("Decoded bytes", |s: &mut State| {
-                            s.show_payload(StreamEncoding::Decoded);
-                        })
-                        .disabled(s.object_detail.encoding() == Some(StreamEncoding::Decoded))
-                        .flex(1.0),
-                    ))
-                    .gap(3.px())
-                }),
-                object_detail_body(s, d.entries.len()).flex(1.0),
-            ))
-            .boxed();
-        }
-        return s.object_error.as_ref().map_or_else(
-            || {
-                s.object.map_or_else(
-                    || label("Select a COS object").boxed(),
-                    |id| prose(format!("Loading {}…", object_name(id))).boxed(),
-                )
-            },
-            |error| prose(format!("Object inspection failed: {error}")).boxed(),
-        );
+        return cos_detail(s);
     }
     let Some(node) = s.pages[s.active.index()]
         .as_ref()
