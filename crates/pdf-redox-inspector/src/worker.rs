@@ -129,12 +129,14 @@ pub enum Request {
     Render(RenderKey, InteractionTicket),
     Object(InteractionTicket, Side, ObjectId),
     Backlinks(InteractionTicket, Side, ObjectId),
+    Payload(InteractionTicket, Side, ObjectId, StreamEncoding),
     Pick(PickRequest),
     Hidden,
     Save(PathBuf),
     LoadSettings(PathBuf, u64),
     SaveSettings(PathBuf, Box<Config>),
     SaveReport(PathBuf, Arc<[String]>),
+    SavePayload(PathBuf, Arc<[u8]>),
 }
 
 #[derive(Debug)]
@@ -150,6 +152,13 @@ pub enum Reply {
         Result<CosInspection, String>,
     ),
     Backlinks(InteractionTicket, Side, ObjectId, Result<Backlinks, String>),
+    Payload(
+        InteractionTicket,
+        Side,
+        ObjectId,
+        StreamEncoding,
+        Result<Arc<[u8]>, String>,
+    ),
     Picked(
         InteractionTicket,
         Side,
@@ -179,6 +188,21 @@ pub struct RenderResult {
     pub pages: [Option<RenderedPage>; 2],
     pub difference: Option<difference::RenderedDifference>,
     pub errors: RenderErrors,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamEncoding {
+    Encoded,
+    Decoded,
+}
+
+impl StreamEncoding {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Encoded => "Encoded (decrypted)",
+            Self::Decoded => "Decoded",
+        }
+    }
 }
 
 struct Document {
@@ -227,6 +251,15 @@ impl Document {
                 self.tiles.remove(key);
             }
         }
+    }
+
+    fn payload(&self, id: ObjectId, encoding: StreamEncoding) -> Result<Arc<[u8]>, String> {
+        let bytes = match encoding {
+            StreamEncoding::Encoded => self.source.stream_data(id),
+            StreamEncoding::Decoded => self.source.decoded_stream_data(id),
+        }
+        .map_err(|error| error.to_string())?;
+        Ok(Arc::from(bytes.as_ref()))
     }
 
     fn inspect(&mut self, index: usize) -> Result<Arc<PageInspection>, String> {
@@ -858,6 +891,17 @@ impl Worker {
                 })?;
                 Reply::Backlinks(ticket, side, id, result)
             }
+            Request::Payload(ticket, side, id, encoding) => {
+                let result = ticket.run(|| {
+                    Some(
+                        self.documents[side.index()]
+                            .as_ref()
+                            .ok_or_else(|| "Document not loaded".to_owned())
+                            .and_then(|document| document.payload(id, encoding)),
+                    )
+                })?;
+                Reply::Payload(ticket, side, id, encoding, result)
+            }
             Request::Pick(request) => {
                 let result = request.ticket.run(|| {
                     Some(
@@ -898,6 +942,12 @@ impl Worker {
                 Ok(()) => Reply::Saved(path),
                 Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
             },
+            Request::SavePayload(path, bytes) => {
+                match session_io::write_new(&path, |writer| writer.write_all(&bytes)) {
+                    Ok(()) => Reply::Saved(path),
+                    Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
+                }
+            }
         })
     }
 }
@@ -1006,6 +1056,35 @@ pub mod tests {
         let mut worker = Worker::default();
         assert!(
             matches!(worker.dispatch(Request::Render(key.clone(), ticket)), Some(Reply::RenderCancelled(actual)) if actual == key)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn object_payload_exposes_encoded_and_decoded_bytes_and_reports_non_streams()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let document = Document::new(
+            SourcePdf::from_bytes(pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R /Custom 4 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".to_vec(),
+                stream("/Filter /ASCIIHexDecode", b"410042ff>"),
+            ])?)?,
+            None,
+        );
+        let id = ObjectId::new(4, 0);
+        assert_eq!(
+            document.payload(id, StreamEncoding::Encoded)?.as_ref(),
+            b"410042ff>"
+        );
+        assert_eq!(
+            document.payload(id, StreamEncoding::Decoded)?.as_ref(),
+            b"A\x00B\xff"
+        );
+        assert!(
+            document
+                .payload(ObjectId::new(1, 0), StreamEncoding::Encoded)
+                .is_err()
         );
         Ok(())
     }
