@@ -2550,13 +2550,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn page_search_reveals_nested_stream_match_and_preserves_query_and_scope()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
-        let mut state = State::new(runtime.handle().clone(), requests, replies);
+    fn install_repeated_form_page(
+        state: &mut State,
+    ) -> Result<Arc<crate::source_paints::IndexedPage>, Box<dyn std::error::Error>> {
         let source =
             pdf_redox::SourcePdf::from_bytes(crate::worker::tests::repeated_form_fixture()?)?;
         let page = Arc::new(crate::source_paints::IndexedPage::new(
@@ -2567,6 +2563,17 @@ mod tests {
             inspection: page.clone(),
             tiles: Vec::new(),
         });
+        Ok(page)
+    }
+
+    #[test]
+    fn page_search_reveals_nested_stream_match_and_preserves_query_and_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let page = install_repeated_form_page(&mut state)?;
         state.browse_content(0);
         let Request::IndexContent(ticket, content) = rx.try_recv()? else {
             return Err("expected page index request".into());
@@ -2634,16 +2641,7 @@ mod tests {
         let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (_, replies) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::new(runtime.handle().clone(), requests, replies);
-        let source =
-            pdf_redox::SourcePdf::from_bytes(crate::worker::tests::repeated_form_fixture()?)?;
-        let page = Arc::new(crate::source_paints::IndexedPage::new(
-            source.inspect_page(0)?,
-        ));
-        state.pages[0] = Some(RenderedPage {
-            sampling_extent: page.extent,
-            inspection: page.clone(),
-            tiles: Vec::new(),
-        });
+        let page = install_repeated_form_page(&mut state)?;
         let occurrences = page
             .nodes
             .iter()
