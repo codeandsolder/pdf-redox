@@ -2187,6 +2187,13 @@ mod tests {
         Ok(())
     }
 
+    fn selected_source_span(state: &State) -> Option<std::ops::Range<usize>> {
+        state
+            .content
+            .as_ref()
+            .and_then(|view| view.selected.clone())
+    }
+
     #[test]
     fn source_search_and_row_selection_supersede_delayed_canvas_picks()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2217,11 +2224,7 @@ mod tests {
         state.query = "f".to_owned();
         state.find_content(SearchDirection::Forward);
         let selected = state.selection.ok_or("source match must select a paint")?;
-        let span = state
-            .content
-            .as_ref()
-            .and_then(|view| view.selected.clone())
-            .ok_or("source match missing")?;
+        let span = selected_source_span(&state).ok_or("source match missing")?;
         assert_eq!(&inspection.contents[0].bytes()[span.clone()], b"f");
         let index = source_content
             .instruction_index(|| true)
@@ -2238,13 +2241,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(|view| view.has_index() && !view.hex())
         );
-        assert_eq!(
-            state
-                .content
-                .as_ref()
-                .and_then(|view| view.selected.clone()),
-            Some(span.clone())
-        );
+        assert_eq!(selected_source_span(&state), Some(span.clone()));
         let other = inspection
             .nodes
             .iter()
@@ -2255,13 +2252,7 @@ mod tests {
         state.receive(Reply::Picked(pick.ticket, Side::Before, 0, Ok(Some(other))));
         assert!(state.tab == Tab::Content);
         assert_eq!(state.selection, Some(selected));
-        assert_eq!(
-            state
-                .content
-                .as_ref()
-                .and_then(|view| view.selected.clone()),
-            Some(span)
-        );
+        assert_eq!(selected_source_span(&state), Some(span));
 
         state.input(CanvasInput::Click(point));
         // A render can be queued by receive; select the actual pick request.
@@ -2276,10 +2267,7 @@ mod tests {
             .and_then(ContentView::jump)
             .ok_or("source row missing")?;
         state.select_content_row(row);
-        let row_span = state
-            .content
-            .as_ref()
-            .and_then(|view| view.selected.clone());
+        let row_span = selected_source_span(&state);
         let selected = state.selection;
         state.receive(Reply::Picked(
             second.ticket,
@@ -2289,13 +2277,7 @@ mod tests {
         ));
         assert!(state.tab == Tab::Content);
         assert_eq!(state.selection, selected);
-        assert_eq!(
-            state
-                .content
-                .as_ref()
-                .and_then(|view| view.selected.clone()),
-            row_span
-        );
+        assert_eq!(selected_source_span(&state), row_span);
         Ok(())
     }
 
