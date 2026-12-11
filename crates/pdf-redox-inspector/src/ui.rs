@@ -312,6 +312,8 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
                 s.camera = Camera::default();
                 s.schedule();
             }),
+            text_button("Fit paint", State::focus_selection)
+                .disabled(s.selected_bounds().is_none()),
         )),
         flex_row((
             label("View"),
@@ -1069,6 +1071,8 @@ fn difference_footer(s: &State) -> impl WidgetView<State> + use<> {
             "Loaded tiles: {overlap} · {} before-only · {} after-only",
             stats.before_only, stats.after_only
         )
+    } else if s.render_errors().is_some() {
+        "Comparison unavailable · see render diagnostics".to_owned()
     } else {
         "Comparison raster unavailable".to_owned()
     };
@@ -1129,8 +1133,24 @@ fn canvas_panel(s: &State) -> impl WidgetView<State> + use<> {
     } else {
         label(pane_title(s.active)).boxed()
     };
+    let mut diagnostics: Vec<View> = Vec::new();
+    if let Some(errors) = s.render_errors() {
+        for side in [Side::Before, Side::After] {
+            if let Some(error) = &errors.pages[side.index()] {
+                diagnostics.push(prose(format!("{side:?} render failed: {error}")).boxed());
+            }
+        }
+        if let Some(error) = &errors.comparison {
+            diagnostics.push(prose(format!("Comparison failed: {error}")).boxed());
+        }
+    }
     flex_col((
-        heading,
+        flex_row((
+            heading.flex(1.0),
+            s.render_errors()
+                .map(|_| text_button("Retry rendering", State::retry_render)),
+        )),
+        (!diagnostics.is_empty()).then(|| flex_col(diagnostics).gap(2.px())),
         canvas(|s: &mut State, ctx, scene, size| {
             let device_scale = ctx.scale_factor();
             draw(
