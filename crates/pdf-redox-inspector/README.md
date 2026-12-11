@@ -52,6 +52,9 @@ overwriting an existing path; enter a new destination when saving again.
   per-tile statistics while both immutable raster identities and page extents
   match. Panning only recomputes new or changed tiles; statistics are still
   accumulated over the current loaded tiles, not the cached history.
+  Comparison coverage is resolved once per tile axis at exact sample
+  centers; contiguous overlap spans are compared together, identical
+  rows skip channel deltas, and page-exclusive spans use bulk fills.
   Obsolete raster jobs stop between render groups and comparison tiles when
   changing pages, comparison mode, or disjoint viewports. Completed groups
   remain cached; overlapping panning work is retained rather than continually
@@ -79,6 +82,12 @@ overwriting an existing path; enter a new destination when saving again.
   branching after Back discards the forward path. Selecting a filtered row
   preserves the filter. COS inspection is independent of page navigation,
   and replacing a document clears only the applicable object history.
+  Page content instruction ranges are indexed lazily on the worker, shared
+  with hidden-text navigation, and retained by the immutable inspected
+  content snapshot. Exact byte browsing/search is immediately available
+  while indexing, with selected ranges preserved when operator rows arrive.
+  Inline images remain source rows but do not consume hidden-text ordinals.
+  Switching away cancels unneeded index work and ignores obsolete replies.
   **Incoming refs** finds all source indirect objects directly referencing the
   selected object, including nested direct dictionaries and arrays and stream
   dictionaries. It indexes the immutable source COS graph lazily without
@@ -141,6 +150,12 @@ resource links navigate to their COS objects.
 
 The native app uses the same parser revision and optimizer as the core library.
 It is an optional workspace member, not a dependency of the CLI or WASM UI.
+
+COS payloads and incoming references use the full inspector sidebar.
+Payload tools (Bytes, Find, Offset, Export) share the same exact selection,
+and monospace hex rows reflow to the available width. On compact windows,
+non-paint inspector tabs occupy the workspace; Workspace restores the
+canvas and sidebars without changing the open documents.
 
 ## Performance benchmark
 

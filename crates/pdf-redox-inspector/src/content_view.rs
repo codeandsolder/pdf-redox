@@ -1,13 +1,46 @@
 use memchr::memmem;
-use pdf_redox::hayro_syntax::content::UntypedIter;
+use pdf_redox::inspection::InstructionIndex;
 use std::{fmt::Write as _, ops::Range, sync::Arc};
+
+/// Number of complete bytes that fit in a monospace hex row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HexColumns {
+    Four,
+    Eight,
+    Sixteen,
+    ThirtyTwo,
+}
+
+impl HexColumns {
+    pub const fn for_width(width: f64) -> Self {
+        if width >= 900.0 {
+            Self::ThirtyTwo
+        } else if width >= 512.0 {
+            Self::Sixteen
+        } else if width >= 320.0 {
+            Self::Eight
+        } else {
+            Self::Four
+        }
+    }
+
+    const fn count(self) -> usize {
+        match self {
+            Self::Four => 4,
+            Self::Eight => 8,
+            Self::Sixteen => 16,
+            Self::ThirtyTwo => 32,
+        }
+    }
+}
 
 pub struct ContentView<I = usize> {
     pub stream: I,
     pub bytes: Arc<[u8]>,
-    operators: Vec<Range<usize>>,
+    index: Option<Arc<InstructionIndex>>,
     pub selected: Option<Range<usize>>,
-    pub hex: bool,
+    prefer_hex: bool,
+    columns: HexColumns,
 }
 
 /// Parse literal UTF-8 bytes or a whitespace-separated hexadecimal sequence.
@@ -43,19 +76,19 @@ pub enum SearchDirection {
 }
 
 impl<I> ContentView<I> {
-    pub fn new(stream: I, bytes: Arc<[u8]>, selected: Option<Range<usize>>) -> Self {
-        let mut iter = UntypedIter::new(&bytes);
-        let mut operators = Vec::new();
-        while let Some(op) = iter.next() {
-            operators.push(op.span());
-        }
-        let hex = operators.is_empty() && !bytes.is_empty();
+    pub fn new(
+        stream: I,
+        bytes: Arc<[u8]>,
+        index: Option<Arc<InstructionIndex>>,
+        selected: Option<Range<usize>>,
+    ) -> Self {
         let mut content = Self {
             stream,
             bytes,
-            operators,
+            index,
             selected: None,
-            hex,
+            prefer_hex: false,
+            columns: HexColumns::Sixteen,
         };
         if let Some(span) = selected {
             content.select_span(span);
@@ -68,9 +101,43 @@ impl<I> ContentView<I> {
         Self {
             stream,
             bytes,
-            operators: Vec::new(),
+            index: None,
             selected: None,
-            hex: true,
+            prefer_hex: true,
+            columns: HexColumns::Sixteen,
+        }
+    }
+
+    pub const fn has_index(&self) -> bool {
+        self.index.is_some()
+    }
+
+    fn operators(&self) -> &[Range<usize>] {
+        self.index.as_ref().map_or(&[], |index| index.spans())
+    }
+
+    pub fn has_operators(&self) -> bool {
+        !self.operators().is_empty()
+    }
+
+    pub fn hex(&self) -> bool {
+        self.prefer_hex || !self.has_operators()
+    }
+
+    pub const fn prefers_hex(&self) -> bool {
+        self.prefer_hex
+    }
+
+    pub const fn set_hex(&mut self, hex: bool) {
+        self.prefer_hex = hex;
+    }
+
+    pub fn attach_index(&mut self, index: Arc<InstructionIndex>) {
+        self.index = Some(index);
+        // Keep explicit hex selection and re-evaluate the exact byte range
+        // against the now-available operator previews.
+        if let Some(span) = self.selected.clone() {
+            self.select_span(span);
         }
     }
 
@@ -88,26 +155,34 @@ impl<I> ContentView<I> {
         if offset >= self.bytes.len() {
             return Err("Byte offset is outside the stream");
         }
-        self.hex = true;
+        self.prefer_hex = true;
         self.select_span(offset..offset + 1);
         Ok(())
     }
 
+    pub const fn set_columns(&mut self, columns: HexColumns) {
+        self.columns = columns;
+    }
+
     pub fn len(&self) -> usize {
-        if self.hex {
-            self.bytes.len().div_ceil(16)
+        if self.hex() {
+            self.bytes.len().div_ceil(self.columns.count())
         } else {
-            self.operators.len()
+            self.operators().len()
         }
     }
 
     pub fn range(&self, row: usize) -> Option<Range<usize>> {
-        if self.hex {
-            let start = row.checked_mul(16)?;
-            (start < self.bytes.len())
-                .then(|| start..start.saturating_add(16).min(self.bytes.len()))
+        if self.hex() {
+            let start = row.checked_mul(self.columns.count())?;
+            (start < self.bytes.len()).then(|| {
+                start
+                    ..start
+                        .saturating_add(self.columns.count())
+                        .min(self.bytes.len())
+            })
         } else {
-            self.operators.get(row).cloned()
+            self.operators().get(row).cloned()
         }
     }
 
@@ -117,8 +192,8 @@ impl<I> ContentView<I> {
         if span.is_empty() {
             return None;
         }
-        let index = self.operators.partition_point(|op| op.end <= span.start);
-        self.operators
+        let index = self.operators().partition_point(|op| op.end <= span.start);
+        self.operators()
             .get(index)
             .filter(|op| op.start < span.end)
             .map(|_| index)
@@ -126,8 +201,8 @@ impl<I> ContentView<I> {
 
     pub fn jump(&self) -> Option<usize> {
         let selected = self.selected.as_ref()?;
-        if self.hex {
-            (selected.start < self.bytes.len()).then_some(selected.start / 16)
+        if self.hex() {
+            (selected.start < self.bytes.len()).then_some(selected.start / self.columns.count())
         } else {
             self.overlapping_operator(selected)
         }
@@ -188,7 +263,7 @@ impl<I> ContentView<I> {
     /// containing operator has a readable text preview.
     pub fn select_match(&mut self, query: &str, span: Range<usize>) {
         if query.starts_with("hex:") {
-            self.hex = true;
+            self.prefer_hex = true;
         }
         self.select_span(span);
     }
@@ -198,11 +273,13 @@ impl<I> ContentView<I> {
     pub fn select_span(&mut self, span: Range<usize>) {
         // Operator previews show only the first 160 bytes. If the match is
         // outside that visible range or spans multiple operators, use hex.
-        if !self.overlapping_operator(&span).is_some_and(|index| {
-            let op = &self.operators[index];
-            op.start <= span.start && span.end <= op.end.min(op.start.saturating_add(160))
-        }) {
-            self.hex = true;
+        if self.has_index()
+            && !self.overlapping_operator(&span).is_some_and(|index| {
+                let op = &self.operators()[index];
+                op.start <= span.start && span.end <= op.end.min(op.start.saturating_add(160))
+            })
+        {
+            self.prefer_hex = true;
         }
         self.selected = Some(span);
     }
@@ -219,7 +296,7 @@ impl<I> ContentView<I> {
         } else {
             " "
         };
-        let value = if self.hex {
+        let value = if self.hex() {
             // Mark exactly the selected bytes, including matches that
             // cross the 16-byte row boundary. Avoid per-byte allocations.
             let mut value = String::with_capacity(bytes.len() * 3 + 2);
@@ -261,6 +338,11 @@ impl<I> ContentView<I> {
 mod tests {
     use super::*;
 
+    fn indexed(bytes: Arc<[u8]>) -> Result<ContentView, &'static str> {
+        let index = InstructionIndex::build(&bytes, || true).ok_or("cancelled test index")?;
+        Ok(ContentView::new(0, bytes, Some(Arc::new(index)), None))
+    }
+
     #[test]
     fn binary_payload_preserves_exact_bytes_without_operator_interpretation()
     -> Result<(), &'static str> {
@@ -286,7 +368,7 @@ mod tests {
 
     #[test]
     fn search_finds_overlapping_bytes_and_wraps_in_both_directions() -> Result<(), &'static str> {
-        let mut content = ContentView::new(0, Arc::from(&b"q (aaaa) Tj Q"[..]), None);
+        let mut content = indexed(Arc::from(&b"q (aaaa) Tj Q"[..]))?;
         let first = content.search("aaa", SearchDirection::Forward)?;
         assert_eq!(first, Some(3..6));
         content.select_span(first.ok_or("first match")?);
@@ -308,7 +390,7 @@ mod tests {
     #[test]
     fn hexadecimal_search_preserves_binary_offsets_and_reveals_unparsed_bytes()
     -> Result<(), &'static str> {
-        let mut content = ContentView::new(0, Arc::from(&b"q Q  %\xFF\x00"[..]), None);
+        let mut content = indexed(Arc::from(&b"q Q  %\xFF\x00"[..]))?;
         assert_eq!(
             content.search("hex: FF 00", SearchDirection::Forward)?,
             Some(6..8)
@@ -317,7 +399,7 @@ mod tests {
         assert!(content.search("hex: zz", SearchDirection::Forward).is_err());
         assert!(content.search("", SearchDirection::Forward).is_err());
         content.select_span(6..8);
-        assert!(content.hex);
+        assert!(content.hex());
         assert_eq!(content.jump(), Some(0));
         assert!(content.row(0).ok_or("hex row")?.contains("[ff 00]"));
         Ok(())
@@ -327,13 +409,13 @@ mod tests {
     fn search_beyond_an_operator_preview_is_revealed_at_its_byte_offset() -> Result<(), &'static str>
     {
         let bytes = format!("({}needle) Tj", "x".repeat(200));
-        let mut content = ContentView::new(0, Arc::from(bytes.into_bytes()), None);
+        let mut content = indexed(Arc::from(bytes.into_bytes()))?;
         let span = content
             .search("needle", SearchDirection::Forward)?
             .ok_or("match missing")?;
         assert_eq!(span, 201..207);
         content.select_span(span);
-        assert!(content.hex);
+        assert!(content.hex());
         assert_eq!(content.jump(), Some(12));
         Ok(())
     }
@@ -341,8 +423,8 @@ mod tests {
     #[test]
     fn hex_rows_mark_only_selected_bytes_across_row_boundaries() -> Result<(), &'static str> {
         let bytes = (0_u8..35).collect::<Vec<_>>();
-        let mut content = ContentView::new(0, Arc::from(bytes), None);
-        content.hex = true;
+        let mut content = indexed(Arc::from(bytes))?;
+        content.set_hex(true);
         content.select_span(14..19);
         assert_eq!(content.jump(), Some(0));
         assert_eq!(
@@ -362,32 +444,55 @@ mod tests {
     }
 
     #[test]
-    fn operator_navigation_preserves_gap_and_boundary_semantics() {
-        let mut content = ContentView::new(0, Arc::from(&b"q  1 2 m  Q"[..]), None);
+    fn reflow_preserves_exact_selection_and_final_partial_row() -> Result<(), &'static str> {
+        let mut content = ContentView::binary(0, Arc::from((0_u8..35).collect::<Vec<_>>()));
+        content.select_span(14..19);
+        content.set_columns(HexColumns::Eight);
+        assert_eq!(content.len(), 5);
+        assert_eq!(content.jump(), Some(1));
+        assert_eq!(content.range(4), Some(32..35));
+        assert_eq!(
+            content.row(1).ok_or("row")?,
+            "▶ 00000008  08 09 0a 0b 0c 0d [0e 0f]"
+        );
+        content.set_columns(HexColumns::Four);
+        assert_eq!(content.jump(), Some(3));
+        assert_eq!(content.selected, Some(14..19));
+        assert_eq!(content.range(8), Some(32..35));
+        content.set_columns(HexColumns::ThirtyTwo);
+        assert_eq!(content.jump(), Some(0));
+        assert_eq!(content.range(1), Some(32..35));
+        Ok(())
+    }
+
+    #[test]
+    fn operator_navigation_preserves_gap_and_boundary_semantics() -> Result<(), &'static str> {
+        let mut content = indexed(Arc::from(&b"q  1 2 m  Q"[..]))?;
         content.select_span(3..8);
-        assert!(!content.hex);
+        assert!(!content.hex());
         assert_eq!(content.jump(), Some(1));
         content.select_span(1..3);
-        assert!(content.hex);
+        assert!(content.hex());
         assert_eq!(content.jump(), Some(0));
-        content.hex = false;
+        content.set_hex(false);
         assert_eq!(content.jump(), None);
         content.select_span(1..4);
-        assert!(content.hex);
-        content.hex = false;
+        assert!(content.hex());
+        content.set_hex(false);
         assert_eq!(content.jump(), Some(1));
+        Ok(())
     }
 
     #[test]
     fn hex_query_reveals_exact_bytes_inside_an_operator_preview() -> Result<(), &'static str> {
-        let mut content = ContentView::new(0, Arc::from(&b"(abc) Tj"[..]), None);
+        let mut content = indexed(Arc::from(&b"(abc) Tj"[..]))?;
         let query = "hex: 62 63";
         let span = content
             .search(query, SearchDirection::Forward)?
             .ok_or("match missing")?;
         assert_eq!(span, 2..4);
         content.select_match(query, span);
-        assert!(content.hex);
+        assert!(content.hex());
         assert_eq!(
             content.row(0).ok_or("hex row")?,
             "▶ 00000000  28 61 [62 63] 29 20 54 6a"

@@ -4,7 +4,7 @@ use crate::{
     content_view::SearchDirection,
     hidden_review::HiddenFilter,
     report_view::ReportMode,
-    state::{ComparisonMode, ObjectDetail, State, Tab, object_name},
+    state::{ComparisonMode, ObjectDetail, PayloadTool, State, Tab, object_name},
     worker::{RenderedPage, Side, StreamEncoding},
 };
 use pdf_redox::inspection::PaintKind;
@@ -17,12 +17,13 @@ use yarugc_app::{
     peniko::{Fill, ImageBrush},
     style::Style as _,
     view::{
-        FlexExt, canvas, checkbox, flex_col, flex_row, label, portal, progress_bar, prose,
-        sized_box, slider, split, task, text_button, text_input, virtual_scroll,
+        FlexExt, button, canvas, checkbox, flex_col, flex_row, label, portal, progress_bar, prose,
+        resize_observer, sized_box, slider, split, task, text_button, text_input, virtual_scroll,
     },
     yarugc_widgets::{
         imaging::{ClipRef, Painter, record::Scene},
         layout::{AsUnit, Dim},
+        parley::GenericFamily,
     },
 };
 
@@ -624,17 +625,79 @@ fn backlink_row(s: &mut State, index: usize) -> View {
     text_button(object_name(id), move |s: &mut State| s.select_object(id)).boxed()
 }
 
+fn byte_row(text: String, on_click: impl Fn(&mut State) + Send + Sync + 'static) -> View {
+    button(
+        label(text).font(GenericFamily::Monospace).text_size(12.0),
+        on_click,
+    )
+    .boxed()
+}
+
 fn payload_row(s: &mut State, row: usize) -> View {
     let ObjectDetail::Payload(_, content) = &s.object_detail else {
         return label("").boxed();
     };
-    text_button(
+    byte_row(
         content.row(row).unwrap_or_default(),
         move |s: &mut State| {
             s.select_payload_row(row);
         },
     )
-    .boxed()
+}
+
+fn payload_tools(s: &State, empty: bool) -> Option<View> {
+    Some(match s.payload_tool {
+        PayloadTool::Browse => return None,
+        PayloadTool::Find => flex_col((
+            prose("Literal text or hex: bytes"),
+            text_input(s.payload_query.clone(), |s: &mut State, query| {
+                s.payload_query = query;
+            })
+            .on_enter(|s, query| {
+                s.payload_query = query;
+                s.find_payload(SearchDirection::Forward);
+            }),
+            flex_row((
+                text_button("Previous", |s: &mut State| {
+                    s.find_payload(SearchDirection::Backward);
+                })
+                .disabled(s.payload_query.is_empty() || empty)
+                .flex(1.0),
+                text_button("Next", |s: &mut State| {
+                    s.find_payload(SearchDirection::Forward);
+                })
+                .disabled(s.payload_query.is_empty() || empty)
+                .flex(1.0),
+            ))
+            .gap(3.px()),
+        ))
+        .boxed(),
+        PayloadTool::Offset => flex_col((
+            prose("Decimal or 0x-prefixed offset"),
+            flex_row((
+                text_input(s.payload_offset.clone(), |s: &mut State, value| {
+                    s.payload_offset = value;
+                })
+                .on_enter(|s, value| {
+                    s.payload_offset = value;
+                    s.jump_payload_offset();
+                })
+                .flex(1.0),
+                text_button("Go", State::jump_payload_offset)
+                    .disabled(s.payload_offset.trim().is_empty() || empty),
+            ))
+            .gap(3.px()),
+        ))
+        .boxed(),
+        PayloadTool::Export => flex_col((
+            text_input(s.payload_path.clone(), |s: &mut State, value| {
+                s.payload_path = value;
+            }),
+            text_button("Save complete payload", State::save_payload)
+                .disabled(s.busy || s.payload_path.trim().is_empty()),
+        ))
+        .boxed(),
+    })
 }
 
 fn payload_panel(
@@ -642,52 +705,28 @@ fn payload_panel(
     encoding: StreamEncoding,
     content: &crate::content_view::ContentView<pdf_redox::ObjectId>,
 ) -> View {
+    let tools = [
+        ("Bytes", PayloadTool::Browse),
+        ("Find", PayloadTool::Find),
+        ("Offset", PayloadTool::Offset),
+        ("Export", PayloadTool::Export),
+    ]
+    .into_iter()
+    .map(|(name, tool)| {
+        text_button(name, move |s: &mut State| s.payload_tool = tool)
+            .disabled(s.payload_tool == tool)
+            .flex(1.0)
+    })
+    .collect::<Vec<_>>();
     flex_col((
         prose(format!(
             "{} · {} bytes",
             encoding.label(),
             content.bytes.len()
         )),
-        text_input(s.payload_query.clone(), |s: &mut State, query| {
-            s.payload_query = query;
-        })
-        .on_enter(|s, query| {
-            s.payload_query = query;
-            s.find_payload(SearchDirection::Forward);
-        }),
-        flex_row((
-            text_button("Find previous", |s: &mut State| {
-                s.find_payload(SearchDirection::Backward);
-            })
-            .disabled(s.payload_query.is_empty())
-            .flex(1.0),
-            text_button("Find next", |s: &mut State| {
-                s.find_payload(SearchDirection::Forward);
-            })
-            .disabled(s.payload_query.is_empty())
-            .flex(1.0),
-        ))
-        .gap(3.px()),
-        prose("Literal text or hex: bytes"),
-        flex_row((
-            text_input(s.payload_offset.clone(), |s: &mut State, value| {
-                s.payload_offset = value;
-            })
-            .on_enter(|s, value| {
-                s.payload_offset = value;
-                s.jump_payload_offset();
-            })
-            .flex(1.0),
-            text_button("Go to offset", State::jump_payload_offset)
-                .disabled(s.payload_offset.trim().is_empty() || content.bytes.is_empty()),
-        ))
-        .gap(3.px()),
+        flex_row(tools).gap(3.px()),
+        payload_tools(s, content.bytes.is_empty()),
         prose(content.selection_summary()),
-        text_input(s.payload_path.clone(), |s: &mut State, value| {
-            s.payload_path = value;
-        }),
-        text_button("Save complete payload", State::save_payload)
-            .disabled(s.busy || s.payload_path.trim().is_empty()),
         (content.bytes.is_empty()).then(|| prose("Empty stream.")),
         virtual_scroll(content.len(), payload_row)
             .jump_to(content.jump())
@@ -758,7 +797,7 @@ fn cos_detail(s: &State) -> View {
                     .map_or_else(String::new, |n| format!(" · {n} encoded bytes"))
             )),
             flex_row((
-                text_button("Fields", State::close_object_detail)
+                text_button("Back to objects", State::close_object_detail)
                     .disabled(matches!(s.object_detail, ObjectDetail::Fields))
                     .flex(1.0),
                 text_button("Incoming refs", State::show_backlinks)
@@ -1010,7 +1049,10 @@ fn content_panel(s: &State) -> View {
         .content
         .as_ref()
         .map_or(0, crate::content_view::ContentView::len);
-    let hex = s.content.as_ref().is_some_and(|content| content.hex);
+    let hex = s
+        .content
+        .as_ref()
+        .is_some_and(crate::content_view::ContentView::hex);
     let streams = s.pages[s.active.index()]
         .as_ref()
         .map_or(&[][..], |p| p.inspection.contents.as_slice());
@@ -1025,7 +1067,7 @@ fn content_panel(s: &State) -> View {
                     .source
                     .object
                     .map_or_else(|| "direct content".to_owned(), |id| object_name(id.into())),
-                content.bytes.len()
+                content.bytes().len()
             )
         },
     );
@@ -1062,7 +1104,21 @@ fn content_panel(s: &State) -> View {
         ))
         .gap(4.px()),
         prose("Literal text or hex: bytes (e.g. hex: 42 49)"),
-        checkbox("Hex bytes", hex, State::content_hex),
+        checkbox("Hex bytes", hex, State::content_hex).disabled(
+            !s.content
+                .as_ref()
+                .is_some_and(crate::content_view::ContentView::has_operators),
+        ),
+        s.content
+            .as_ref()
+            .filter(|content| !content.has_index())
+            .map(|_| {
+                if s.content_index_pending() {
+                    prose("Indexing instructions · byte view available").boxed()
+                } else {
+                    text_button("Retry instruction index", State::retry_content_index).boxed()
+                }
+            }),
         prose(s.content.as_ref().map_or_else(
             || "No byte selection".to_owned(),
             crate::content_view::ContentView::selection_summary,
@@ -1074,7 +1130,7 @@ fn content_panel(s: &State) -> View {
         })
         .disabled(s.selection.is_none()),
         virtual_scroll(rows, |s: &mut State, row| {
-            text_button(
+            byte_row(
                 s.content
                     .as_ref()
                     .and_then(|content| content.row(row))
@@ -1181,7 +1237,19 @@ fn object_navigation(s: &State) -> Option<View> {
     })
 }
 
-fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
+fn inspect_panel(s: &State) -> View {
+    if s.tab == Tab::Objects && !matches!(s.object_detail, ObjectDetail::Fields) {
+        return flex_col((
+            label(format!("INSPECT · {:?} · COS", s.active)),
+            cos_detail(s).flex(1.0),
+        ))
+        .padding(6.px())
+        .boxed();
+    }
+    inspect_tabs(s)
+}
+
+fn inspect_tabs(s: &State) -> View {
     let list: View = match s.tab {
         Tab::Paint => virtual_scroll(s.rows.len(), paint_row)
             .jump_to(s.jump)
@@ -1206,7 +1274,7 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
     } else {
         split(list, detail(s))
             .split_axis(Axis::Vertical)
-            .split_point(0.6)
+            .split_point(if s.tab == Tab::Objects { 0.4 } else { 0.6 })
             .boxed()
     };
     let filter: View = if s.tab == Tab::Content {
@@ -1274,6 +1342,7 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
         content.flex(1.0),
     ))
     .padding(6.px())
+    .boxed()
 }
 
 fn swatch(name: String, color: Color) -> View {
@@ -1437,8 +1506,7 @@ fn workspace_footer(s: &State) -> View {
     }
 }
 
-pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
-    s.sync_hidden_review();
+fn full_workspace(s: &State) -> View {
     let summary = [Side::Before, Side::After]
         .into_iter()
         .map(|side| {
@@ -1457,10 +1525,13 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
         .collect::<Vec<_>>()
         .join("  |  ");
     let center: View = if s.show_inspector {
-        split(canvas_panel(s), inspect_panel(s))
-            .split_point(0.7)
-            .min_lengths(180.px(), 270.px())
-            .boxed()
+        split(
+            canvas_panel(s),
+            resize_observer(State::resize_inspector, inspect_panel(s)),
+        )
+        .split_point(0.7)
+        .min_lengths(180.px(), 270.px())
+        .boxed()
     } else {
         canvas_panel(s).boxed()
     };
@@ -1472,7 +1543,7 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
     } else {
         center
     };
-    let view = flex_col((
+    flex_col((
         toolbar(s),
         workspace.flex(1.0),
         workspace_footer(s),
@@ -1481,9 +1552,38 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
         prose(s.display_status()),
     ))
     .gap(5.px())
-    .padding(6.px());
+    .padding(6.px())
+    .boxed()
+}
+
+fn compact_workspace(s: &State) -> View {
+    flex_col((
+        flex_row((
+            text_button("Workspace", |s: &mut State| s.set_tab(Tab::Paint)),
+            label("Inspect").flex(1.0),
+            text_button("Before", |s: &mut State| s.set_side(Side::Before))
+                .disabled(s.active == Side::Before || s.docs[0].is_none()),
+            text_button("After", |s: &mut State| s.set_side(Side::After))
+                .disabled(s.active == Side::After || s.docs[1].is_none()),
+        ))
+        .gap(4.px()),
+        resize_observer(State::resize_inspector, inspect_panel(s)).flex(1.0),
+        prose(s.display_status()),
+    ))
+    .gap(4.px())
+    .padding(6.px())
+    .boxed()
+}
+
+pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
+    s.sync_hidden_review();
+    let workspace = if s.compact_inspection() {
+        compact_workspace(s)
+    } else {
+        full_workspace(s)
+    };
     fork(
-        view,
+        resize_observer(State::resize_window, workspace),
         task(
             &s.runtime,
             |proxy, s: &mut State| {
