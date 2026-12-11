@@ -8,7 +8,7 @@ use crate::{
     report_view::{ReportMode, ReportView},
     worker::{
         DocumentInfo, InteractionTicket, PickRequest, RenderErrors, RenderKey, RenderedPage, Reply,
-        Request, Side, difference::RenderedDifference,
+        Request, Side, StreamEncoding, difference::RenderedDifference,
     },
 };
 use pdf_redox::{
@@ -117,8 +117,10 @@ pub struct State {
     object_ticket: InteractionTicket,
     pub object_error: Option<String>,
     pub details: Option<CosInspection>,
-    pub backlinks: BacklinkView,
-    backlink_ticket: InteractionTicket,
+    pub object_detail: ObjectDetail,
+    detail_ticket: InteractionTicket,
+    pub payload_query: String,
+    pub payload_jump_revision: u64,
     pub content: Option<ContentView>,
     pub collapsed: BTreeSet<usize>,
     pub rows: Vec<(usize, usize)>,
@@ -186,8 +188,10 @@ impl State {
             object_ticket: InteractionTicket::default(),
             object_error: None,
             details: None,
-            backlinks: BacklinkView::Closed,
-            backlink_ticket: InteractionTicket::default(),
+            object_detail: ObjectDetail::Fields,
+            detail_ticket: InteractionTicket::default(),
+            payload_query: String::new(),
+            payload_jump_revision: 0,
             content: None,
             collapsed: BTreeSet::new(),
             rows: Vec::new(),
@@ -221,7 +225,7 @@ impl State {
         if self.busy {
             return;
         }
-        self.cancel_backlink_scan();
+        self.cancel_detail_request();
         self.status = format!("Opening {}…", path.display());
         self.busy = self.send(Request::Open(side, path));
     }
@@ -232,7 +236,7 @@ impl State {
         }
         match self.config.config() {
             Ok(config) => {
-                self.cancel_backlink_scan();
+                self.cancel_detail_request();
                 "Optimizing…".clone_into(&mut self.status);
                 self.busy = self.send(Request::Optimize(Box::new(config)));
             }
@@ -485,17 +489,21 @@ impl State {
         self.jump = None;
     }
 
-    pub fn close_backlinks(&mut self) {
-        if !matches!(self.backlinks, BacklinkView::Closed) {
-            self.backlink_ticket.supersede();
-            self.backlinks = BacklinkView::Closed;
+    pub fn close_object_detail(&mut self) {
+        if !matches!(self.object_detail, ObjectDetail::Fields) {
+            self.detail_ticket.supersede();
+            self.object_detail = ObjectDetail::Fields;
+            self.payload_query.clear();
             self.revision = self.revision.wrapping_add(1);
         }
     }
 
-    fn cancel_backlink_scan(&mut self) {
-        if matches!(self.backlinks, BacklinkView::Loading) {
-            self.close_backlinks();
+    fn cancel_detail_request(&mut self) {
+        if matches!(
+            self.object_detail,
+            ObjectDetail::LoadingBacklinks | ObjectDetail::LoadingPayload(_)
+        ) {
+            self.close_object_detail();
         }
     }
 
@@ -503,20 +511,75 @@ impl State {
         let Some(id) = self.object.filter(|_| self.tab == Tab::Objects) else {
             return;
         };
-        self.backlink_ticket.supersede();
-        self.backlinks = BacklinkView::Loading;
+        self.detail_ticket.supersede();
+        self.object_detail = ObjectDetail::LoadingBacklinks;
         if !self.send(Request::Backlinks(
-            self.backlink_ticket.clone(),
+            self.detail_ticket.clone(),
             self.active,
             id,
         )) {
-            self.backlinks = BacklinkView::Failed(self.status.clone());
+            self.object_detail = ObjectDetail::BacklinksFailed(self.status.clone());
         }
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub fn show_payload(&mut self, encoding: StreamEncoding) {
+        let Some(id) = self.object.filter(|_| self.tab == Tab::Objects) else {
+            return;
+        };
+        if !self
+            .details
+            .as_ref()
+            .is_some_and(|detail| detail.id == id && detail.encoded_bytes.is_some())
+        {
+            return;
+        }
+        self.detail_ticket.supersede();
+        self.object_detail = ObjectDetail::LoadingPayload(encoding);
+        if !self.send(Request::Payload(
+            self.detail_ticket.clone(),
+            self.active,
+            id,
+            encoding,
+        )) {
+            self.object_detail = ObjectDetail::PayloadFailed(encoding, self.status.clone());
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn find_payload(&mut self, direction: SearchDirection) {
+        let ObjectDetail::Payload(_, content) = &mut self.object_detail else {
+            return;
+        };
+        match content.search(&self.payload_query, direction) {
+            Ok(Some(span)) => {
+                self.status = format!(
+                    "Payload match at 0x{:08x} · {} bytes",
+                    span.start,
+                    span.len()
+                );
+                content.select_span(span);
+                self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Ok(None) => {
+                "No matching bytes in this stream representation".clone_into(&mut self.status)
+            }
+            Err(error) => error.clone_into(&mut self.status),
+        }
+    }
+
+    pub fn select_payload_row(&mut self, row: usize) {
+        if let ObjectDetail::Payload(_, content) = &mut self.object_detail
+            && let Some(span) = content.range(row)
+        {
+            content.select_span(span);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     fn clear_object_selection(&mut self) {
-        self.close_backlinks();
+        self.close_object_detail();
         self.object_ticket.supersede();
         self.object = None;
         self.details = None;
@@ -606,7 +669,7 @@ impl State {
 
     pub fn select_paint(&mut self, id: usize, reveal: bool) {
         self.supersede_selection();
-        self.cancel_backlink_scan();
+        self.cancel_detail_request();
         let Some(page) = &self.pages[self.active.index()] else {
             return;
         };
@@ -674,7 +737,7 @@ impl State {
     }
 
     fn display_object(&mut self, id: ObjectId, reveal: bool) {
-        self.close_backlinks();
+        self.close_object_detail();
         self.supersede_selection();
         self.tab = Tab::Objects;
         self.object = Some(id);
@@ -701,7 +764,7 @@ impl State {
     pub fn set_tab(&mut self, tab: Tab) {
         self.supersede_selection();
         if tab != Tab::Objects {
-            self.cancel_backlink_scan();
+            self.cancel_detail_request();
         }
         self.tab = tab;
         self.query.clear();
@@ -934,7 +997,7 @@ impl State {
         match event {
             CanvasInput::Click(point) => {
                 self.supersede_selection();
-                self.cancel_backlink_scan();
+                self.cancel_detail_request();
                 let side = if self.mode == ComparisonMode::Split {
                     if point.x < self.canvas_size.width / 2.0 {
                         Side::Before
@@ -1182,10 +1245,22 @@ impl State {
             }
             Reply::Backlinks(ticket, side, id, result) => {
                 if ticket.is_current() && side == self.active && Some(id) == self.object {
-                    self.backlinks = match result {
-                        Ok(backlinks) => BacklinkView::Ready(backlinks),
-                        Err(error) => BacklinkView::Failed(error),
+                    self.object_detail = match result {
+                        Ok(backlinks) => ObjectDetail::Backlinks(backlinks),
+                        Err(error) => ObjectDetail::BacklinksFailed(error),
                     };
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            Reply::Payload(ticket, side, id, encoding, result) => {
+                if ticket.is_current() && side == self.active && Some(id) == self.object {
+                    self.object_detail = match result {
+                        Ok(bytes) => {
+                            ObjectDetail::Payload(encoding, ContentView::binary(id, bytes))
+                        }
+                        Err(error) => ObjectDetail::PayloadFailed(encoding, error),
+                    };
+                    self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -1236,11 +1311,25 @@ impl State {
     }
 }
 
-pub enum BacklinkView {
-    Closed,
-    Loading,
-    Ready(Backlinks),
-    Failed(String),
+pub enum ObjectDetail {
+    Fields,
+    LoadingBacklinks,
+    Backlinks(Backlinks),
+    BacklinksFailed(String),
+    LoadingPayload(StreamEncoding),
+    Payload(StreamEncoding, ContentView<ObjectId>),
+    PayloadFailed(StreamEncoding, String),
+}
+
+impl ObjectDetail {
+    pub const fn encoding(&self) -> Option<StreamEncoding> {
+        match self {
+            Self::LoadingPayload(encoding)
+            | Self::Payload(encoding, _)
+            | Self::PayloadFailed(encoding, _) => Some(*encoding),
+            _ => None,
+        }
+    }
 }
 
 pub fn object_name(id: ObjectId) -> String {
@@ -1913,6 +2002,84 @@ mod tests {
     }
 
     #[test]
+    fn payload_selection_is_representation_and_document_scoped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let source = pdf_redox::SourcePdf::from_bytes(crate::worker::tests::fixture()?)?;
+        let id = ObjectId::new(4, 0);
+        state.select_object(id);
+        let (ticket, side, id) = next_object_request(&mut rx)?;
+        state.receive(Reply::Object(
+            ticket,
+            side,
+            id,
+            Ok(source.inspect_object(id)?),
+        ));
+        state.show_payload(StreamEncoding::Encoded);
+        let Request::Payload(encoded_ticket, Side::Before, requested, StreamEncoding::Encoded) =
+            rx.try_recv()?
+        else {
+            return Err("expected encoded query".into());
+        };
+        assert_eq!(requested, id);
+        state.show_payload(StreamEncoding::Decoded);
+        let Request::Payload(decoded_ticket, Side::Before, requested, StreamEncoding::Decoded) =
+            rx.try_recv()?
+        else {
+            return Err("expected decoded query".into());
+        };
+        assert_eq!(requested, id);
+        assert!(!encoded_ticket.is_current());
+        state.receive(Reply::Payload(
+            encoded_ticket,
+            Side::Before,
+            id,
+            StreamEncoding::Encoded,
+            Ok(std::sync::Arc::from(&b"encoded"[..])),
+        ));
+        assert!(matches!(
+            state.object_detail,
+            ObjectDetail::LoadingPayload(StreamEncoding::Decoded)
+        ));
+        let bytes = std::sync::Arc::from(&b"first\x00needle last"[..]);
+        state.receive(Reply::Payload(
+            decoded_ticket,
+            Side::Before,
+            id,
+            StreamEncoding::Decoded,
+            Ok(bytes),
+        ));
+        state.payload_query = "hex: 00 6e".to_owned();
+        state.find_payload(SearchDirection::Forward);
+        let ObjectDetail::Payload(StreamEncoding::Decoded, content) = &state.object_detail else {
+            return Err("expected decoded result".into());
+        };
+        assert_eq!(content.selected, Some(5..7));
+        assert_eq!(content.stream, id);
+        assert_eq!(content.jump(), Some(0));
+        state.show_payload(StreamEncoding::Encoded);
+        let Request::Payload(ticket, Side::Before, _, StreamEncoding::Encoded) = rx.try_recv()?
+        else {
+            return Err("expected encoded query".into());
+        };
+        state.receive(Reply::Opened(Side::Before, document("replacement.pdf", 1)));
+        assert!(!ticket.is_current());
+        state.receive(Reply::Payload(
+            ticket,
+            Side::Before,
+            id,
+            StreamEncoding::Encoded,
+            Ok(std::sync::Arc::from(&b"stale"[..])),
+        ));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
+        assert_eq!(state.payload_query, "");
+        Ok(())
+    }
+
+    #[test]
     fn backlink_queries_are_cancelled_on_tab_or_object_change()
     -> Result<(), Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
@@ -1930,7 +2097,7 @@ mod tests {
         assert_eq!(requested, id);
         state.set_tab(Tab::Paint);
         assert!(!first.is_current());
-        assert!(matches!(state.backlinks, BacklinkView::Closed));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
 
         state.set_tab(Tab::Objects);
         state.show_backlinks();
@@ -1953,7 +2120,10 @@ mod tests {
             id,
             Err("stale".to_owned()),
         ));
-        assert!(matches!(state.backlinks, BacklinkView::Loading));
+        assert!(matches!(
+            state.object_detail,
+            ObjectDetail::LoadingBacklinks
+        ));
         state.receive(Reply::Backlinks(
             third,
             Side::Before,
@@ -1964,9 +2134,11 @@ mod tests {
                 scanned: 2,
             }),
         ));
-        assert!(matches!(&state.backlinks, BacklinkView::Ready(result) if result.owners == [id]));
+        assert!(
+            matches!(&state.object_detail, ObjectDetail::Backlinks(result) if result.owners == [id])
+        );
         state.select_object(id);
-        assert!(matches!(state.backlinks, BacklinkView::Closed));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
         assert!(state.can_previous_object());
         Ok(())
     }

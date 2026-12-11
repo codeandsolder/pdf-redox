@@ -82,6 +82,13 @@ overwriting an existing path; enter a new destination when saving again.
   away cancels the scan, retaining completed work for subsequent queries.
   Unreadable objects are reported separately, so partial results are not
   presented as exhaustive. Clicking a referrer follows the normal COS history.
+  Stream objects also expose **Encoded bytes** (decrypted but still filtered)
+  and **Decoded bytes**, loaded on demand through the same parser. The binary
+  browser does not try to interpret font programs, images or other arbitrary
+  payloads as page operators. Virtualized hex rows show exact offsets and
+  support wrapping literal/hex search and byte-range selection. Failed filter
+  decoding is reported without substituting an encoded representation.
+  Switching representations, objects or documents suppresses obsolete replies.
 - The Report tab shows exact input/output sizes and signed size change, a
   searchable schema-driven metric explorer, ranked stage timings, and full
   JSON. Metrics retain unambiguous JSON Pointer paths, including nested

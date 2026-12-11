@@ -2,8 +2,8 @@ use memchr::memmem;
 use pdf_redox::hayro_syntax::content::UntypedIter;
 use std::{fmt::Write as _, ops::Range, sync::Arc};
 
-pub struct ContentView {
-    pub stream: usize,
+pub struct ContentView<I = usize> {
+    pub stream: I,
     pub bytes: Arc<[u8]>,
     operators: Vec<Range<usize>>,
     pub selected: Option<Range<usize>>,
@@ -42,8 +42,8 @@ pub enum SearchDirection {
     Backward,
 }
 
-impl ContentView {
-    pub fn new(stream: usize, bytes: Arc<[u8]>, selected: Option<Range<usize>>) -> Self {
+impl<I> ContentView<I> {
+    pub fn new(stream: I, bytes: Arc<[u8]>, selected: Option<Range<usize>>) -> Self {
         let mut iter = UntypedIter::new(&bytes);
         let mut operators = Vec::new();
         while let Some(op) = iter.next() {
@@ -61,6 +61,17 @@ impl ContentView {
             content.select_span(span);
         }
         content
+    }
+
+    /// Arbitrary binary payloads are not interpreted as PDF operators.
+    pub const fn binary(stream: I, bytes: Arc<[u8]>) -> Self {
+        Self {
+            stream,
+            bytes,
+            operators: Vec::new(),
+            selected: None,
+            hex: true,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -230,6 +241,22 @@ impl ContentView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_payload_preserves_exact_bytes_without_operator_interpretation()
+    -> Result<(), &'static str> {
+        let id = pdf_redox::ObjectId::new(4, 0);
+        let mut content = ContentView::binary(id, Arc::from(&b"q Q\x00\xff"[..]));
+        assert_eq!(content.stream, id);
+        assert_eq!(content.len(), 1);
+        let span = content
+            .search("hex: 00 ff", SearchDirection::Forward)?
+            .ok_or("missing match")?;
+        assert_eq!(span, 3..5);
+        content.select_span(span);
+        assert_eq!(content.row(0).ok_or("row")?, "▶ 00000000  71 20 51 [00 ff]");
+        Ok(())
+    }
 
     #[test]
     fn search_finds_overlapping_bytes_and_wraps_in_both_directions() -> Result<(), &'static str> {

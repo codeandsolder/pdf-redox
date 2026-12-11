@@ -4,8 +4,8 @@ use crate::{
     content_view::SearchDirection,
     hidden_review::HiddenFilter,
     report_view::ReportMode,
-    state::{BacklinkView, ComparisonMode, State, Tab, object_name},
-    worker::{RenderedPage, Side},
+    state::{ComparisonMode, ObjectDetail, State, Tab, object_name},
+    worker::{RenderedPage, Side, StreamEncoding},
 };
 use pdf_redox::inspection::PaintKind;
 use pdf_redox::{HiddenTextAction, config_schema::HIDDEN_CATEGORIES};
@@ -615,7 +615,7 @@ fn detail_row(s: &mut State, index: usize) -> View {
 }
 
 fn backlink_row(s: &mut State, index: usize) -> View {
-    let BacklinkView::Ready(result) = &s.backlinks else {
+    let ObjectDetail::Backlinks(result) = &s.object_detail else {
         return label("").boxed();
     };
     let Some(&id) = result.owners.get(index) else {
@@ -624,18 +624,91 @@ fn backlink_row(s: &mut State, index: usize) -> View {
     text_button(object_name(id), move |s: &mut State| s.select_object(id)).boxed()
 }
 
+fn payload_row(s: &mut State, row: usize) -> View {
+    let ObjectDetail::Payload(_, content) = &s.object_detail else {
+        return label("").boxed();
+    };
+    text_button(
+        content.row(row).unwrap_or_default(),
+        move |s: &mut State| {
+            s.select_payload_row(row);
+        },
+    )
+    .boxed()
+}
+
+fn payload_panel(
+    s: &State,
+    encoding: StreamEncoding,
+    content: &crate::content_view::ContentView<pdf_redox::ObjectId>,
+) -> View {
+    flex_col((
+        prose(format!(
+            "{} · {} bytes",
+            encoding.label(),
+            content.bytes.len()
+        )),
+        text_input(s.payload_query.clone(), |s: &mut State, query| {
+            s.payload_query = query;
+        })
+        .on_enter(|s, query| {
+            s.payload_query = query;
+            s.find_payload(SearchDirection::Forward);
+        }),
+        flex_row((
+            text_button("Find previous", |s: &mut State| {
+                s.find_payload(SearchDirection::Backward);
+            })
+            .disabled(s.payload_query.is_empty())
+            .flex(1.0),
+            text_button("Find next", |s: &mut State| {
+                s.find_payload(SearchDirection::Forward);
+            })
+            .disabled(s.payload_query.is_empty())
+            .flex(1.0),
+        ))
+        .gap(3.px()),
+        prose("Literal text or hex: bytes"),
+        prose(content.selection_summary()),
+        (content.bytes.is_empty()).then(|| prose("Empty stream.")),
+        virtual_scroll(content.len(), payload_row)
+            .jump_to(content.jump())
+            .jump_revision(s.payload_jump_revision)
+            .extent_revision(s.revision)
+            .flex(1.0),
+    ))
+    .boxed()
+}
+
 fn object_detail_body(s: &State, entries: usize) -> View {
-    match &s.backlinks {
-        BacklinkView::Closed => virtual_scroll(entries, detail_row)
+    match &s.object_detail {
+        ObjectDetail::Fields => virtual_scroll(entries, detail_row)
             .extent_revision(s.revision)
             .boxed(),
-        BacklinkView::Loading => prose("Indexing incoming references in source objects…").boxed(),
-        BacklinkView::Failed(error) => flex_col((
+        ObjectDetail::LoadingBacklinks => {
+            prose("Indexing incoming references in source objects…").boxed()
+        }
+        ObjectDetail::BacklinksFailed(error) => flex_col((
             prose(format!("Reference inspection failed: {error}")),
             text_button("Retry", State::show_backlinks),
         ))
         .boxed(),
-        BacklinkView::Ready(result) => flex_col((
+        ObjectDetail::LoadingPayload(encoding) => {
+            prose(format!("Loading {} stream bytes…", encoding.label())).boxed()
+        }
+        ObjectDetail::PayloadFailed(encoding, error) => {
+            let encoding = *encoding;
+            flex_col((
+                prose(format!(
+                    "{} stream inspection failed: {error}",
+                    encoding.label()
+                )),
+                text_button("Retry", move |s: &mut State| s.show_payload(encoding)),
+            ))
+            .boxed()
+        }
+        ObjectDetail::Payload(encoding, content) => payload_panel(s, *encoding, content),
+        ObjectDetail::Backlinks(result) => flex_col((
             prose(format!(
                 "{} referring objects · {} examined objects",
                 result.owners.len(),
@@ -668,14 +741,34 @@ fn detail(s: &State) -> View {
                         .map_or_else(String::new, |n| format!(" · {n} encoded bytes"))
                 )),
                 flex_row((
-                    text_button("Fields", State::close_backlinks)
-                        .disabled(matches!(s.backlinks, BacklinkView::Closed))
+                    text_button("Fields", State::close_object_detail)
+                        .disabled(matches!(s.object_detail, ObjectDetail::Fields))
                         .flex(1.0),
                     text_button("Incoming refs", State::show_backlinks)
-                        .disabled(!matches!(s.backlinks, BacklinkView::Closed))
+                        .disabled(matches!(
+                            s.object_detail,
+                            ObjectDetail::LoadingBacklinks
+                                | ObjectDetail::Backlinks(_)
+                                | ObjectDetail::BacklinksFailed(_)
+                        ))
                         .flex(1.0),
                 ))
                 .gap(3.px()),
+                d.encoded_bytes.map(|_| {
+                    flex_row((
+                        text_button("Encoded bytes", |s: &mut State| {
+                            s.show_payload(StreamEncoding::Encoded);
+                        })
+                        .disabled(s.object_detail.encoding() == Some(StreamEncoding::Encoded))
+                        .flex(1.0),
+                        text_button("Decoded bytes", |s: &mut State| {
+                            s.show_payload(StreamEncoding::Decoded);
+                        })
+                        .disabled(s.object_detail.encoding() == Some(StreamEncoding::Decoded))
+                        .flex(1.0),
+                    ))
+                    .gap(3.px())
+                }),
                 object_detail_body(s, d.entries.len()).flex(1.0),
             ))
             .boxed();
