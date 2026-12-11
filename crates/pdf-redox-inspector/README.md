@@ -52,6 +52,9 @@ overwriting an existing path; enter a new destination when saving again.
   per-tile statistics while both immutable raster identities and page extents
   match. Panning only recomputes new or changed tiles; statistics are still
   accumulated over the current loaded tiles, not the cached history.
+  Comparison coverage is resolved once per tile axis at exact sample
+  centers; contiguous overlap spans are compared together, identical
+  rows skip channel deltas, and page-exclusive spans use bulk fills.
   Obsolete raster jobs stop between render groups and comparison tiles when
   changing pages, comparison mode, or disjoint viewports. Completed groups
   remain cached; overlapping panning work is retained rather than continually

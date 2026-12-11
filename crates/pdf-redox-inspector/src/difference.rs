@@ -33,7 +33,7 @@ impl DifferenceStats {
 const BEFORE_ONLY: [u8; 4] = [45, 115, 255, 255];
 const AFTER_ONLY: [u8; 4] = [255, 145, 30, 255];
 
-fn unchanged_color(pixel: &[u8; 4]) -> [u8; 4] {
+const fn unchanged_color(pixel: [u8; 4]) -> [u8; 4] {
     let gray = 192 + (pixel[0] / 12 + pixel[1] / 12 + pixel[2] / 12);
     [gray, gray, gray, 255]
 }
@@ -83,7 +83,7 @@ fn compare_overlap(
     stats.compared += output.len();
     if before == after {
         for (pixel, dest) in before.iter().zip(output) {
-            *dest = unchanged_color(pixel);
+            *dest = unchanged_color(*pixel);
         }
     } else {
         for ((a, b), dest) in before.iter().zip(after).zip(output) {
@@ -92,7 +92,7 @@ fn compare_overlap(
                 .max(a[1].abs_diff(b[1]))
                 .max(a[2].abs_diff(b[2]));
             *dest = if delta == 0 {
-                unchanged_color(a)
+                unchanged_color(*a)
             } else {
                 stats.changed += 1;
                 stats.max_delta = stats.max_delta.max(delta);
@@ -336,25 +336,87 @@ mod tests {
         }
     }
 
+    fn check_sample_center_oracle(
+        key: TileKey,
+        extents: [Rect; 2],
+        rasters: [&[[u8; 4]]; 2],
+        pixels: &[[u8; 4]],
+    ) -> Result<DifferenceStats, String> {
+        let tile = key.rect();
+        let density = key.density();
+        let mut expected = DifferenceStats::default();
+        // Independently sample every output pixel, including padded
+        // gutters which must replicate the nearest core pixel.
+        for (offset, actual) in pixels.iter().enumerate() {
+            let pixel_x = (offset % DIMENSION).clamp(BORDER, BORDER + CORE - 1);
+            let pixel_y = (offset / DIMENSION).clamp(BORDER, BORDER + CORE - 1);
+            let core = pixel_x + pixel_y * DIMENSION;
+            let pixel_x = u16::try_from(pixel_x - BORDER).map_err(|e| e.to_string())?;
+            let pixel_y = u16::try_from(pixel_y - BORDER).map_err(|e| e.to_string())?;
+            let point = Point::new(
+                tile.x0 + (f64::from(pixel_x) + 0.5) / density,
+                tile.y0 + (f64::from(pixel_y) + 0.5) / density,
+            );
+            let count = core == offset;
+            let color = match extents.map(|extent| extent.contains(point)) {
+                [false, false] => [0; 4],
+                [true, false] => {
+                    expected.before_only += usize::from(count);
+                    [45, 115, 255, 255]
+                }
+                [false, true] => {
+                    expected.after_only += usize::from(count);
+                    [255, 145, 30, 255]
+                }
+                [true, true] => {
+                    expected.compared += usize::from(count);
+                    let [before, after] = rasters.map(|raster| raster[core]);
+                    let delta = before[..3]
+                        .iter()
+                        .zip(&after[..3])
+                        .map(|(&a, &b)| a.abs_diff(b))
+                        .max()
+                        .unwrap_or_default();
+                    if delta == 0 {
+                        let gray = 192 + (before[0] / 12 + before[1] / 12 + before[2] / 12);
+                        [gray, gray, gray, 255]
+                    } else {
+                        if count {
+                            expected.changed += 1;
+                            expected.max_delta = expected.max_delta.max(delta);
+                        }
+                        let shade = 255 - delta.max(72);
+                        [255, shade, shade, 255]
+                    }
+                }
+            };
+            assert_eq!(
+                *actual, color,
+                "pixel {offset}, key {key:?}, extents {extents:?}"
+            );
+        }
+        Ok(expected)
+    }
+
     #[test]
     fn row_spans_match_sample_center_oracle_across_fractional_and_translated_edges()
     -> Result<(), String> {
         // Distinct rasters with equal RGB in many pixels, changed RGB and
         // alpha-only differences. Alpha is not part of the heatmap delta.
-        let mut a = Vec::with_capacity(DIMENSION * DIMENSION * 4);
-        let mut b = Vec::with_capacity(DIMENSION * DIMENSION * 4);
+        let mut before_bytes = Vec::with_capacity(DIMENSION * DIMENSION * 4);
+        let mut after_bytes = Vec::with_capacity(DIMENSION * DIMENSION * 4);
         for index in 0..DIMENSION * DIMENSION {
             let v = index.to_le_bytes()[0];
-            a.extend_from_slice(&[v, v / 2, 255 - v, 255]);
-            b.extend_from_slice(&[
+            before_bytes.extend_from_slice(&[v, v / 2, 255 - v, 255]);
+            after_bytes.extend_from_slice(&[
                 v,
                 v / 2,
                 if index % 17 == 0 { v } else { 255 - v },
                 if index % 3 == 0 { 127 } else { 255 },
             ]);
         }
-        let before = tile_image(a);
-        let after = tile_image(b);
+        let before = tile_image(before_bytes);
+        let after = tile_image(after_bytes);
         let rasters = [
             before.image.data.data().as_chunks::<4>().0,
             after.image.data.data().as_chunks::<4>().0,
@@ -366,13 +428,13 @@ mod tests {
         ] {
             let key = TileKey::at(0, scale, center);
             let tile = key.rect();
-            let d = key.density();
+            let density = key.density();
             let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
                 Rect::new(
-                    tile.x0 + x0 / d,
-                    tile.y0 + y0 / d,
-                    tile.x0 + x1 / d,
-                    tile.y0 + y1 / d,
+                    tile.x0 + x0 / density,
+                    tile.y0 + y0 / density,
+                    tile.x0 + x1 / density,
+                    tile.y0 + y1 / density,
                 )
             };
             for extents in [
@@ -392,58 +454,12 @@ mod tests {
                     [Some(&before), Some(&after)],
                     &mut actual_stats,
                 )?;
-                let pixels = actual.image.data.data().as_chunks::<4>().0;
-                let mut expected = DifferenceStats::default();
-                // Independently sample every output pixel, including padded
-                // gutters which must replicate the nearest core pixel.
-                for (offset, actual) in pixels.iter().enumerate() {
-                    let x = (offset % DIMENSION).clamp(BORDER, BORDER + CORE - 1);
-                    let y = (offset / DIMENSION).clamp(BORDER, BORDER + CORE - 1);
-                    let core = x + y * DIMENSION;
-                    let x = u16::try_from(x - BORDER).map_err(|e| e.to_string())?;
-                    let y = u16::try_from(y - BORDER).map_err(|e| e.to_string())?;
-                    let point = Point::new(
-                        tile.x0 + (f64::from(x) + 0.5) / d,
-                        tile.y0 + (f64::from(y) + 0.5) / d,
-                    );
-                    let count = core == offset;
-                    let color = match extents.map(|extent| extent.contains(point)) {
-                        [false, false] => [0; 4],
-                        [true, false] => {
-                            expected.before_only += usize::from(count);
-                            [45, 115, 255, 255]
-                        }
-                        [false, true] => {
-                            expected.after_only += usize::from(count);
-                            [255, 145, 30, 255]
-                        }
-                        [true, true] => {
-                            expected.compared += usize::from(count);
-                            let [a, b] = rasters.map(|raster| raster[core]);
-                            let delta = a[..3]
-                                .iter()
-                                .zip(&b[..3])
-                                .map(|(&a, &b)| a.abs_diff(b))
-                                .max()
-                                .unwrap_or_default();
-                            if delta == 0 {
-                                let gray = 192 + (a[0] / 12 + a[1] / 12 + a[2] / 12);
-                                [gray, gray, gray, 255]
-                            } else {
-                                if count {
-                                    expected.changed += 1;
-                                    expected.max_delta = expected.max_delta.max(delta);
-                                }
-                                let shade = 255 - delta.max(72);
-                                [255, shade, shade, 255]
-                            }
-                        }
-                    };
-                    assert_eq!(
-                        *actual, color,
-                        "pixel {offset}, key {key:?}, extents {extents:?}"
-                    );
-                }
+                let expected = check_sample_center_oracle(
+                    key,
+                    extents,
+                    rasters,
+                    actual.image.data.data().as_chunks::<4>().0,
+                )?;
                 assert_eq!(actual_stats, expected);
             }
         }
