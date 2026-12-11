@@ -1,19 +1,25 @@
 use crate::config::HiddenTextPolicy;
 use crate::content::{
     PageRewriteResult, effective_page_resources, page_box_numbers, page_content,
-    replace_page_content, resolved_dictionary, resolved_name, resolved_number_value,
-    verified_page_content,
+    replace_page_content, verified_page_content,
 };
 use crate::content_stream::{ContentEdit, apply_content_edits};
-use crate::ext_gstate::{ExtGStateSemantics, PaintAlpha, ext_gstate_semantics};
+use crate::ext_gstate::{ExtGStateSemantics, PaintAlpha, StrokeGeometry, ext_gstate_semantics};
 use crate::geometry::{Matrix, Rect, Rectangle};
 use crate::report::{
-    HiddenTextAction, HiddenTextCategory, HiddenTextFinding, HiddenTextMechanism, PageRect,
+    HiddenTextAction, HiddenTextBoundsKind, HiddenTextCategory, HiddenTextFinding,
+    HiddenTextMechanism, PageRect,
 };
 use crate::{EditDocument, ObjectHandle as CowObjectHandle, OwnedDictionary, OwnedObject, Result};
 use hayro_syntax::object::{MaybeRef as HayroMaybeRef, Object as HayroObject};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+mod font;
+mod outline;
+use font::{Direction, FontInfo, TextRun, build_fonts};
+pub use outline::FontSources;
+use outline::OutlineFonts;
 
 const COVERAGE_THRESHOLD: f64 = 0.97;
 
@@ -87,101 +93,6 @@ impl Color {
 }
 
 #[derive(Debug, Clone)]
-struct FontInfo {
-    widths: HashMap<u32, f64>,
-    default_width: f64,
-    unicode: HashMap<Vec<u8>, String>,
-    max_code_bytes: usize,
-    identity_two_byte: bool,
-    ordinary_paint: bool,
-}
-
-impl Default for FontInfo {
-    fn default() -> Self {
-        Self {
-            widths: HashMap::new(),
-            default_width: 500.0,
-            unicode: HashMap::new(),
-            max_code_bytes: 1,
-            identity_two_byte: false,
-            ordinary_paint: false,
-        }
-    }
-}
-
-impl FontInfo {
-    fn codes<'a>(&self, bytes: &'a [u8]) -> Vec<&'a [u8]> {
-        if bytes.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut pos = 0;
-        while pos < bytes.len() {
-            let mut matched = None;
-            let max = self.max_code_bytes.min(bytes.len() - pos).max(1);
-            for len in (1..=max).rev() {
-                if self.unicode.contains_key(&bytes[pos..pos + len]) {
-                    matched = Some(len);
-                    break;
-                }
-            }
-            let len = matched.unwrap_or_else(|| {
-                if self.identity_two_byte && bytes.len() - pos >= 2 {
-                    2
-                } else {
-                    1
-                }
-            });
-            out.push(&bytes[pos..pos + len]);
-            pos += len;
-        }
-        out
-    }
-
-    fn decode(&self, bytes: &[u8]) -> String {
-        let mut out = String::new();
-        for code in self.codes(bytes) {
-            if let Some(mapped) = self.unicode.get(code) {
-                out.push_str(mapped);
-            } else if code.len() == 1 && code[0].is_ascii() {
-                let ch = code[0] as char;
-                if !ch.is_control() || matches!(ch, '\t' | '\n' | '\r') {
-                    out.push(ch);
-                }
-            }
-        }
-        out
-    }
-
-    fn code_value(code: &[u8]) -> u32 {
-        code.iter()
-            .fold(0_u32, |value, byte| (value << 8) | u32::from(*byte))
-    }
-
-    fn glyph_width(&self, code: &[u8]) -> f64 {
-        self.widths
-            .get(&Self::code_value(code))
-            .copied()
-            .unwrap_or(self.default_width)
-    }
-
-    fn advance(&self, bytes: &[u8], text: &TextState) -> f64 {
-        let hscale = text.horizontal_scale / 100.0;
-        self.codes(bytes)
-            .into_iter()
-            .map(|code| {
-                let mut advance = (self.glyph_width(code) / 1000.0) * text.font_size;
-                advance += text.char_spacing;
-                if code.len() == 1 && code[0] == b' ' {
-                    advance += text.word_spacing;
-                }
-                advance * hscale
-            })
-            .sum()
-    }
-}
-
-#[derive(Debug, Clone)]
 struct Resources {
     fonts: BTreeMap<Vec<u8>, FontInfo>,
     ext_gstates: BTreeMap<Vec<u8>, ExtGStateSemantics>,
@@ -194,6 +105,7 @@ struct GraphicsState {
     ctm: Matrix,
     fill_alpha: PaintAlpha,
     stroke_alpha: PaintAlpha,
+    stroke: StrokeGeometry,
     fill_color: Color,
     compositing: CompositingProof,
     clip: Option<Rect>,
@@ -271,12 +183,14 @@ impl GraphicsState {
         if let Some(value) = patch.stroke_alpha {
             self.stroke_alpha = value;
         }
+        self.stroke.apply(patch.stroke);
         self.compositing.apply(patch);
     }
 
     const fn invalidate_ext_gstate(&mut self) {
         self.fill_alpha = PaintAlpha::Other;
         self.stroke_alpha = PaintAlpha::Other;
+        self.stroke.invalidate();
         self.compositing.invalidate();
     }
 
@@ -297,6 +211,25 @@ fn axis_aligned(ctm: Matrix) -> bool {
     ctm.is_finite() && ((ctm.b == 0.0 && ctm.c == 0.0) || (ctm.a == 0.0 && ctm.d == 0.0))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PositionEvidence {
+    Renderer,
+    Estimated,
+    Unknown,
+}
+
+impl PositionEvidence {
+    const fn known(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+
+    const fn mark_estimated(&mut self) {
+        if self.known() {
+            *self = Self::Estimated;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TextState {
     font: Vec<u8>,
@@ -309,6 +242,7 @@ struct TextState {
     rise: f64,
     matrix: Matrix,
     line_matrix: Matrix,
+    position: PositionEvidence,
 }
 
 impl Default for TextState {
@@ -324,6 +258,7 @@ impl Default for TextState {
             rise: 0.0,
             matrix: Matrix::default(),
             line_matrix: Matrix::default(),
+            position: PositionEvidence::Renderer,
         }
     }
 }
@@ -476,12 +411,28 @@ struct TextEvent {
     raw: Vec<u8>,
     text: String,
     bounds: Option<Rect>,
+    bounds_kind: Option<HiddenTextBoundsKind>,
+    visibility_bounds: Option<Rect>,
     initial_mechanism: Option<HiddenTextMechanism>,
     ordinary_show: bool,
     automatic_removal_allowed: bool,
     diagonal: Option<DiagonalTextPaint>,
     actual_text: Option<String>,
     artifact: bool,
+}
+
+impl TextEvent {
+    fn covered_by(&self, cover: Rect) -> bool {
+        self.visibility_bounds.is_some_and(|bounds| {
+            if self.bounds_kind == Some(HiddenTextBoundsKind::StrokeEnvelope) {
+                // Coverage fractions of a conservative envelope are not
+                // fractions of ink. Require full containment of the envelope.
+                cover.contains(bounds, 0.0)
+            } else {
+                cover.coverage_of(bounds) >= COVERAGE_THRESHOLD
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -509,10 +460,73 @@ impl PathState {
     }
 }
 
+/// Text clipping paths are accumulated through the text object and applied
+/// together at ET. An unknown contribution must not shrink the outer clip.
+#[derive(Debug, Clone, Copy, Default)]
+enum TextClip {
+    #[default]
+    Empty,
+    Bounds {
+        page: Rect,
+        user: Rect,
+    },
+    // A recovered state transition can make a later clip uncertain, but
+    // must not itself act like a clipping paint.
+    UnreliableEmpty,
+    Unknown,
+}
+
+impl TextClip {
+    const fn include(&mut self, contribution: Self) {
+        if matches!(contribution, Self::Empty) {
+            return;
+        }
+        *self = match (*self, contribution) {
+            (Self::Empty, next) => next,
+            (Self::UnreliableEmpty, Self::UnreliableEmpty) => Self::UnreliableEmpty,
+            (
+                Self::Bounds { page, user },
+                Self::Bounds {
+                    page: next_page,
+                    user: next_user,
+                },
+            ) => Self::Bounds {
+                page: page.union(next_page),
+                user: user.union(next_user),
+            },
+            _ => Self::Unknown,
+        };
+    }
+
+    const fn invalidate_geometry(&mut self) {
+        self.include(Self::UnreliableEmpty);
+    }
+
+    fn apply(self, graphics: &mut GraphicsState) {
+        match self {
+            Self::Empty | Self::UnreliableEmpty => {}
+            Self::Unknown => graphics.clip_exact = false,
+            Self::Bounds { page, user } => {
+                graphics.clip_exact = false;
+                // Enclose both the path at the show transform and the
+                // renderer's user-space accumulation transformed at ET.
+                // Normally these coincide; cm inside BT can separate them.
+                if let Some(end_bounds) = user.transformed_bounds(graphics.ctm) {
+                    let outer = page.union(end_bounds);
+                    if outer.area().is_finite() && outer.area() > 0.0 {
+                        graphics.clip = graphics.clip.and_then(|clip| clip.intersection(outer));
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct PageScanner<'a> {
     page_number: usize,
     crop: Rect,
     resources: Resources,
+    outline_fonts: Option<OutlineFonts<'a>>,
     hidden_ocgs: &'a BTreeSet<ObjectKey>,
     base_ocg_off: bool,
     on_ocgs: &'a BTreeSet<ObjectKey>,
@@ -531,6 +545,7 @@ struct PageScanner<'a> {
     automatic_removal_allowed: bool,
     purpose: ScanPurpose,
     text_object_start: Option<usize>,
+    text_clip: TextClip,
 }
 
 impl<'a> PageScanner<'a> {
@@ -546,6 +561,7 @@ impl<'a> PageScanner<'a> {
             page_number,
             crop,
             resources,
+            outline_fonts: None,
             hidden_ocgs,
             base_ocg_off,
             on_ocgs,
@@ -553,6 +569,7 @@ impl<'a> PageScanner<'a> {
                 ctm: Matrix::default(),
                 fill_alpha: PaintAlpha::Opaque,
                 stroke_alpha: PaintAlpha::Opaque,
+                stroke: StrokeGeometry::default(),
                 fill_color: Color::Gray(0.0),
                 compositing: CompositingProof::default(),
                 clip: Some(crop),
@@ -572,6 +589,7 @@ impl<'a> PageScanner<'a> {
             automatic_removal_allowed: true,
             purpose: ScanPurpose::Diagnostic,
             text_object_start: None,
+            text_clip: TextClip::Empty,
         }
     }
 
@@ -612,23 +630,27 @@ impl<'a> PageScanner<'a> {
         combined
     }
 
-    fn text_bounds(&self, min_advance: f64, max_advance: f64) -> Option<Rect> {
-        if !min_advance.is_finite() || !max_advance.is_finite() || !self.text.font_size.is_finite()
-        {
+    fn text_bounds(&self, run: &TextRun) -> Option<Rect> {
+        if !self.text.position.known() || !run.complete {
             return None;
         }
-        let size = self.text.font_size.abs();
-        if size <= 1e-9 {
-            return None;
-        }
-        let local = Rectangle::new(
-            min_advance,
-            0.25_f64.mul_add(-size, self.text.rise),
-            max_advance,
-            0.9_f64.mul_add(size, self.text.rise),
-        );
-        let rect = self.combined_text_matrix().transform_rectangle(local)?;
+        let rect = run
+            .bounds?
+            .transformed_bounds(self.combined_text_matrix())?;
         (rect.area().is_finite() && rect.area() > 1e-12).then_some(rect)
+    }
+
+    fn text_direction(&self) -> Option<Direction> {
+        self.font()?.direction()
+    }
+
+    fn advance_text(&mut self, direction: Option<Direction>, advance: f64) {
+        if let Some(direction) = direction.filter(|_| advance.is_finite()) {
+            let (x, y) = direction.displacement(advance);
+            self.text.matrix.translate(x, y);
+        } else if advance != 0.0 {
+            self.text.position = PositionEvidence::Unknown;
+        }
     }
 
     fn diagonal_paint(&self, ordinary_show: bool) -> Option<DiagonalTextPaint> {
@@ -651,9 +673,14 @@ impl<'a> PageScanner<'a> {
         let combined = self.combined_text_matrix();
         let size = self.text.font_size.abs();
         let effective_size = size * combined.c.hypot(combined.d);
-        let horizontal_scale = self.text.horizontal_scale / 100.0;
-        let x = combined.a * horizontal_scale;
-        let y = combined.b * horizontal_scale;
+        let (x, y) = match self.text_direction() {
+            Some(Direction::Horizontal) => {
+                let scale = self.text.horizontal_scale / 100.0;
+                (combined.a * scale, combined.b * scale)
+            }
+            Some(Direction::Vertical) => (combined.c, combined.d),
+            None => return Some(paint),
+        };
         if !effective_size.is_finite() || !x.is_finite() || !y.is_finite() || x.hypot(y) <= 1.0e-12
         {
             return Some(paint);
@@ -672,34 +699,124 @@ impl<'a> PageScanner<'a> {
         Some(paint)
     }
 
-    fn show_text(&mut self, strings: &[Vec<u8>], tj_adjustments: &[f64], span_start: usize) {
-        let fallback_font = FontInfo::default();
-        let font = self.font().unwrap_or(&fallback_font);
-        let mut raw = Vec::new();
-        let mut decoded = String::new();
-        let mut advance = 0.0;
-        let mut min_advance = f64::INFINITY;
-        let mut max_advance = f64::NEG_INFINITY;
+    fn measure_text(
+        &self,
+        font: &FontInfo,
+        strings: &[Vec<u8>],
+        adjustments: &[f64],
+        transform: Matrix,
+        need_bounds: bool,
+    ) -> (TextRun, bool) {
+        if let Some(run) = self.outline_fonts.as_ref().and_then(|fonts| {
+            fonts.measure(
+                font,
+                strings,
+                adjustments,
+                &self.text,
+                transform,
+                need_bounds,
+            )
+        }) {
+            return (run, true);
+        }
+        let mut run = TextRun::default();
         for (index, bytes) in strings.iter().enumerate() {
-            raw.extend_from_slice(bytes);
-            decoded.push_str(&font.decode(bytes));
-            let next = advance + font.advance(bytes, &self.text);
-            if !bytes.is_empty() {
-                min_advance = min_advance.min(advance).min(next);
-                max_advance = max_advance.max(advance).max(next);
-            }
-            advance = next;
-            if let Some(adjustment) = tj_adjustments.get(index) {
-                advance += adjustment;
+            font.measure(bytes, &self.text, &mut run);
+            if let Some(&adjustment) = adjustments.get(index) {
+                run.adjust(adjustment);
             }
         }
+        (run, false)
+    }
 
-        let ordinary_show = font.ordinary_paint && matches!(self.text.render_mode, 0..=3);
-        let automatic_removal_allowed = self.automatic_removal_allowed
-            && self.graphics.compositing.effects_known()
-            && !self.marked.iter().any(|state| state.optional_content);
-        let bounds = self.text_bounds(min_advance, max_advance);
-        let transform = self.combined_text_matrix();
+    const fn active_text_stroke(&self) -> bool {
+        matches!(self.text.render_mode, 1 | 2 | 5 | 6)
+            && !matches!(self.graphics.stroke_alpha, PaintAlpha::Zero)
+    }
+
+    fn paint_geometry(
+        &self,
+        bounds: Option<Rect>,
+        kind: Option<HiddenTextBoundsKind>,
+    ) -> (Option<Rect>, Option<HiddenTextBoundsKind>, Option<Rect>) {
+        if self.active_text_stroke() {
+            if kind == Some(HiddenTextBoundsKind::GlyphOutline)
+                && let Some(bounds) = bounds
+                && let Some(envelope) = self.graphics.stroke.envelope(bounds, self.graphics.ctm)
+                && envelope.area().is_finite()
+                && envelope.area() > 0.0
+            {
+                return (
+                    Some(envelope),
+                    Some(HiddenTextBoundsKind::StrokeEnvelope),
+                    Some(envelope),
+                );
+            }
+            return (bounds, kind, None);
+        }
+        let visible = bounds.filter(|bounds| bounds.area().is_finite() && bounds.area() > 0.0);
+        (visible, kind.filter(|_| visible.is_some()), visible)
+    }
+
+    fn text_clip_contribution(
+        &self,
+        font: &FontInfo,
+        strings: &[Vec<u8>],
+        adjustments: &[f64],
+        page_run: &TextRun,
+        from_outlines: bool,
+    ) -> TextClip {
+        if !matches!(self.text.render_mode, 4..=7)
+            || strings.iter().all(Vec::is_empty)
+            || self.optional_hidden()
+        {
+            return TextClip::Empty;
+        }
+        if self.text_object_start.is_none()
+            || self.marked.iter().any(|state| state.optional_content)
+            || self.text.position != PositionEvidence::Renderer
+            || !from_outlines
+        {
+            return TextClip::Unknown;
+        }
+        let Some(page) = page_run.bounds else {
+            // Empty glyph outlines, such as a space, add no path.
+            return TextClip::Empty;
+        };
+        if self.graphics.ctm == Matrix::default() {
+            return TextClip::Bounds { page, user: page };
+        }
+        let Some(user) = self
+            .outline_fonts
+            .as_ref()
+            .and_then(|fonts| {
+                fonts.measure(
+                    font,
+                    strings,
+                    adjustments,
+                    &self.text,
+                    self.text.matrix,
+                    true,
+                )
+            })
+            .and_then(|run| run.bounds)
+        else {
+            return TextClip::Unknown;
+        };
+        TextClip::Bounds { page, user }
+    }
+
+    fn finish_text_object(&mut self) {
+        std::mem::take(&mut self.text_clip).apply(&mut self.graphics);
+        self.text_object_start = None;
+    }
+
+    fn text_mechanism(
+        &self,
+        transform: Matrix,
+        visibility_bounds: Option<Rect>,
+        ordinary_font: bool,
+    ) -> Option<HiddenTextMechanism> {
         let degenerate = transform.is_finite()
             && (transform
                 .a
@@ -707,7 +824,7 @@ impl<'a> PageScanner<'a> {
                 == 0.0
                 || self.text.font_size == 0.0
                 || self.text.horizontal_scale == 0.0);
-        let initial_mechanism = if self.text.render_mode == 3 {
+        if self.text.render_mode == 3 {
             Some(HiddenTextMechanism::RenderingModeInvisible)
         } else if self.text.render_mode == 7 {
             Some(HiddenTextMechanism::ClipOnlyRenderingMode)
@@ -715,11 +832,11 @@ impl<'a> PageScanner<'a> {
             Some(HiddenTextMechanism::ZeroOpacity)
         } else if self.optional_hidden() {
             Some(HiddenTextMechanism::OptionalContentHidden)
-        } else if degenerate {
+        } else if degenerate && !self.active_text_stroke() && ordinary_font {
             Some(HiddenTextMechanism::DegenerateTransform)
-        } else if bounds.is_some_and(|rect| self.crop.intersection(rect).is_none()) {
+        } else if visibility_bounds.is_some_and(|rect| self.crop.intersection(rect).is_none()) {
             Some(HiddenTextMechanism::OutsideCropBox)
-        } else if bounds.is_some_and(|rect| {
+        } else if visibility_bounds.is_some_and(|rect| {
             self.graphics
                 .clip
                 .and_then(|clip| clip.intersection(rect))
@@ -728,7 +845,47 @@ impl<'a> PageScanner<'a> {
             Some(HiddenTextMechanism::ClippedOut)
         } else {
             None
+        }
+    }
+
+    fn show_text(&mut self, strings: &[Vec<u8>], tj_adjustments: &[f64], span_start: usize) {
+        let fallback_font = FontInfo::default();
+        let font = self.font().unwrap_or(&fallback_font);
+        let direction = font.direction();
+        let raw: Vec<u8> = strings.iter().flatten().copied().collect();
+        let has_codes = !raw.is_empty();
+        let need_bounds = matches!(self.purpose, ScanPurpose::Diagnostic)
+            || self.graphics.zero_text_alpha(self.text.render_mode)
+            || matches!(self.text.render_mode, 4..=7);
+        let transform = self.combined_text_matrix();
+        let (run, from_outlines) =
+            self.measure_text(font, strings, tj_adjustments, transform, need_bounds);
+        let clip = self.text_clip_contribution(font, strings, tj_adjustments, &run, from_outlines);
+        let ordinary_show = font.ordinary_paint && matches!(self.text.render_mode, 0..=3);
+        let automatic_removal_allowed = self.automatic_removal_allowed
+            && self.graphics.compositing.effects_known()
+            && self.text.position.known()
+            && run.complete
+            && font.metrics_known()
+            && !self.marked.iter().any(|state| state.optional_content);
+        let bounds = if from_outlines {
+            run.bounds
+                .filter(|bounds| self.text.position.known() && bounds.area().is_finite())
+        } else if need_bounds {
+            self.text_bounds(&run)
+        } else {
+            None
         };
+        let bounds_kind = bounds.map(|_| {
+            if from_outlines && self.text.position == PositionEvidence::Renderer {
+                HiddenTextBoundsKind::GlyphOutline
+            } else {
+                HiddenTextBoundsKind::MetricEstimate
+            }
+        });
+        let (bounds, bounds_kind, visibility_bounds) = self.paint_geometry(bounds, bounds_kind);
+        let initial_mechanism =
+            self.text_mechanism(transform, visibility_bounds, font.ordinary_paint);
 
         let id = format!("p{}-o{}", self.page_number, self.operator_index);
         self.text_events.push(TextEvent {
@@ -738,19 +895,29 @@ impl<'a> PageScanner<'a> {
             order: self.operator_index,
             span_start,
             raw,
-            text: decoded,
+            text: run.decoded,
             bounds,
+            bounds_kind,
+            visibility_bounds,
             initial_mechanism,
             ordinary_show,
             automatic_removal_allowed,
-            diagonal: self.diagonal_paint(ordinary_show),
+            diagonal: self.diagonal_paint(ordinary_show && run.complete),
             actual_text: self.marked_actual_text(),
             artifact: self.marked_artifact(),
         });
 
-        self.text.matrix.translate(advance, 0.0);
-        if matches!(self.text.render_mode, 4..=7) {
-            self.graphics.clip_exact = false;
+        if !from_outlines && has_codes {
+            self.text.position.mark_estimated();
+        }
+        if run.complete {
+            self.advance_text(direction, run.advance);
+        } else {
+            self.text.position = PositionEvidence::Unknown;
+        }
+        self.text_clip.include(clip);
+        if self.text_object_start.is_none() {
+            self.finish_text_object();
         }
     }
 
@@ -761,12 +928,13 @@ impl<'a> PageScanner<'a> {
     fn show_tj_array(&mut self, array: &[OperandObject], span_start: usize) {
         let mut strings = Vec::new();
         let mut adjustments = Vec::new();
-        let hscale = self.text.horizontal_scale / 100.0;
+        let direction = self.text_direction();
+        let scale = direction.map_or(1.0, |direction| direction.advance_scale(&self.text));
         let mut pending_adjustment = 0.0;
         for item in array {
             if let Some(bytes) = item.as_string() {
                 if strings.is_empty() {
-                    self.text.matrix.translate(pending_adjustment, 0.0);
+                    self.advance_text(direction, pending_adjustment);
                 } else {
                     adjustments.push(pending_adjustment);
                 }
@@ -774,11 +942,11 @@ impl<'a> PageScanner<'a> {
                 strings.push(bytes.to_vec());
             } else if let Some(value) = item.number() {
                 pending_adjustment =
-                    ((-value / 1000.0) * self.text.font_size).mul_add(hscale, pending_adjustment);
+                    ((-value / 1000.0) * self.text.font_size).mul_add(scale, pending_adjustment);
             }
         }
         if strings.is_empty() {
-            self.text.matrix.translate(pending_adjustment, 0.0);
+            self.advance_text(direction, pending_adjustment);
         } else {
             adjustments.push(pending_adjustment);
             self.show_text(&strings, &adjustments, span_start);
@@ -788,6 +956,7 @@ impl<'a> PageScanner<'a> {
     fn new_line(&mut self) {
         self.text.line_matrix.translate(0.0, -self.text.leading);
         self.text.matrix = self.text.line_matrix;
+        self.text.position = PositionEvidence::Renderer;
     }
 
     fn property_hidden(&self, name: &[u8]) -> bool {
@@ -918,9 +1087,7 @@ impl<'a> PageScanner<'a> {
             let relevant = self.text_events.iter().any(|text| {
                 text.initial_mechanism.is_none()
                     && paint.order > text.order
-                    && text.bounds.is_some_and(|bounds| {
-                        paint.bounds.coverage_of(bounds) >= COVERAGE_THRESHOLD
-                    })
+                    && text.covered_by(paint.bounds)
             });
             if !relevant {
                 continue;
@@ -948,10 +1115,26 @@ impl<'a> PageScanner<'a> {
     )]
     fn apply_operator(&mut self, operator: &[u8], span_start: usize) {
         match operator {
-            b"q" => self.graphics_stack.push((self.graphics, self.text.clone())),
+            b"q" => {
+                // In-text q/Q is recovered differently by PDF interpreters:
+                // the accumulated clip may be restored with the text state.
+                // Do not infer exclusion from such a partially restored path.
+                if self.text_object_start.is_some() {
+                    self.text_clip.invalidate_geometry();
+                }
+                self.graphics_stack.push((self.graphics, self.text.clone()));
+            }
             b"Q" => {
-                if let Some((graphics, text)) = self.graphics_stack.pop() {
+                if self.text_object_start.is_some() {
+                    self.text_clip.invalidate_geometry();
+                }
+                if let Some((graphics, mut text)) = self.graphics_stack.pop() {
                     self.graphics = graphics;
+                    // q/Q restores text state parameters, not the current
+                    // text and text-line matrices.
+                    text.matrix = self.text.matrix;
+                    text.line_matrix = self.text.line_matrix;
+                    text.position = self.text.position;
                     self.text = text;
                 }
             }
@@ -965,14 +1148,23 @@ impl<'a> PageScanner<'a> {
                         .concat(Matrix::new(v[0], v[1], v[2], v[3], v[4], v[5]));
                 } else {
                     self.graphics.clip_exact = false;
+                    if self.text_object_start.is_some() {
+                        self.text_clip.invalidate_geometry();
+                    }
                 }
             }
             b"BT" => {
+                if self.text_object_start.is_some() {
+                    self.text_clip.invalidate_geometry();
+                } else {
+                    self.text_clip = TextClip::Empty;
+                }
                 self.text.matrix = Matrix::default();
                 self.text.line_matrix = Matrix::default();
+                self.text.position = PositionEvidence::Renderer;
                 self.text_object_start = Some(span_start);
             }
-            b"ET" => self.text_object_start = None,
+            b"ET" => self.finish_text_object(),
             b"Tf" => {
                 if self.operands.len() == 2
                     && let Some(font) = self.name_at(0)
@@ -1031,12 +1223,14 @@ impl<'a> PageScanner<'a> {
                     let matrix = Matrix::new(v[0], v[1], v[2], v[3], v[4], v[5]);
                     self.text.matrix = matrix;
                     self.text.line_matrix = matrix;
+                    self.text.position = PositionEvidence::Renderer;
                 }
             }
             b"Td" => {
                 if let Some(v) = self.numbers().filter(|v| v.len() >= 2) {
                     self.text.line_matrix.translate(v[0], v[1]);
                     self.text.matrix = self.text.line_matrix;
+                    self.text.position = PositionEvidence::Renderer;
                 }
             }
             b"TD" => {
@@ -1044,6 +1238,7 @@ impl<'a> PageScanner<'a> {
                     self.text.leading = -v[1];
                     self.text.line_matrix.translate(v[0], v[1]);
                     self.text.matrix = self.text.line_matrix;
+                    self.text.position = PositionEvidence::Renderer;
                 }
             }
             b"T*" => self.new_line(),
@@ -1094,6 +1289,14 @@ impl<'a> PageScanner<'a> {
                 }
             }
             b"cs" | b"sc" | b"scn" => self.graphics.fill_color = Color::Unknown,
+            b"w" | b"M" | b"J" | b"j" => {
+                let value = self
+                    .operands
+                    .first()
+                    .filter(|_| self.operands.len() == 1)
+                    .and_then(|operand| operand.object.number());
+                self.graphics.stroke.apply_operator(operator, value);
+            }
             b"gs" => {
                 if let Some(info) = self
                     .name_at(0)
@@ -1144,28 +1347,30 @@ impl<'a> PageScanner<'a> {
             .text_events
             .iter()
             .filter(|text| {
-                matches!(
-                    text.initial_mechanism,
-                    Some(
-                        HiddenTextMechanism::RenderingModeInvisible
-                            | HiddenTextMechanism::ZeroOpacity
+                !text.raw.is_empty()
+                    && matches!(
+                        text.initial_mechanism,
+                        Some(
+                            HiddenTextMechanism::RenderingModeInvisible
+                                | HiddenTextMechanism::ZeroOpacity
+                        )
                     )
-                )
             })
             .count();
 
         let mut findings = Vec::new();
         for text in self.text_events {
+            if text.raw.is_empty() && text.actual_text.is_none() {
+                continue;
+            }
             let mut mechanism = text.initial_mechanism;
             let mut covering_paint = None;
-            if mechanism.is_none()
-                && let Some(bounds) = text.bounds
-            {
+            if mechanism.is_none() && text.visibility_bounds.is_some() {
                 covering_paint = self
                     .paints
                     .iter()
                     .filter(|paint| paint.order > text.order)
-                    .filter(|paint| paint.bounds.coverage_of(bounds) >= COVERAGE_THRESHOLD)
+                    .filter(|paint| text.covered_by(paint.bounds))
                     .min_by_key(|paint| paint.order)
                     .copied();
                 if let Some(paint) = covering_paint {
@@ -1183,7 +1388,9 @@ impl<'a> PageScanner<'a> {
                 page_images
                     .iter()
                     .any(|image| image.coverage_of(bounds) >= COVERAGE_THRESHOLD)
-            });
+            }) || (text.bounds_kind
+                != Some(HiddenTextBoundsKind::GlyphOutline)
+                && !page_images.is_empty());
             let (category, suggested_action, confidence) = classify_hidden_text(
                 &text,
                 mechanism,
@@ -1207,6 +1414,7 @@ impl<'a> PageScanner<'a> {
                     text: display_text,
                     raw_hex: hex(&text.raw),
                     bounds: text.bounds.map(rect_to_public),
+                    bounds_kind: text.bounds_kind,
                     confidence,
                     artifact: text.artifact,
                 },
@@ -1655,155 +1863,6 @@ pub fn prune_physically_hidden_text(
     Ok(result)
 }
 
-fn resolved_array(
-    document: &EditDocument,
-    value: Option<&OwnedObject>,
-) -> Result<Vec<OwnedObject>> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    Ok(match document.resolve_owned_value(value)? {
-        Some(OwnedObject::Array(values)) => values.into_vec(),
-        _ => Vec::new(),
-    })
-}
-
-fn resolved_u32(document: &EditDocument, value: &OwnedObject) -> Result<Option<u32>> {
-    Ok(match document.resolve_owned_value(value)? {
-        Some(OwnedObject::Integer(value)) => u32::try_from(value).ok(),
-        _ => None,
-    })
-}
-
-fn build_fonts(
-    document: &EditDocument,
-    resources: &OwnedDictionary,
-) -> Result<BTreeMap<Vec<u8>, FontInfo>> {
-    let Some(fonts) = resolved_dictionary(document, resources.get(b"Font".as_slice()))? else {
-        return Ok(BTreeMap::new());
-    };
-    let mut out = BTreeMap::new();
-    for (key, value) in &fonts {
-        let Some(font) = resolved_dictionary(document, Some(value))? else {
-            continue;
-        };
-        out.insert(key.clone(), font_info(document, &font)?);
-    }
-    Ok(out)
-}
-
-fn font_info(document: &EditDocument, font: &OwnedDictionary) -> Result<FontInfo> {
-    let mut info = FontInfo::default();
-    let subtype = resolved_name(document, font.get(b"Subtype".as_slice()))?.unwrap_or_default();
-    info.ordinary_paint = matches!(
-        subtype.as_slice(),
-        b"Type1" | b"MMType1" | b"TrueType" | b"Type0"
-    );
-    let encoding = resolved_name(document, font.get(b"Encoding".as_slice()))?.unwrap_or_default();
-    info.identity_two_byte =
-        subtype == b"Type0" && matches!(encoding.as_slice(), b"Identity-H" | b"Identity-V");
-    if info.identity_two_byte {
-        info.max_code_bytes = 2;
-    }
-
-    if let Some(to_unicode) = font.get(b"ToUnicode".as_slice())
-        && let Some(stream) = document.resolve_owned_value(to_unicode)?
-        && matches!(stream, OwnedObject::Stream { .. })
-        && let Ok(data) =
-            document.verified_lossless_stream_value(&crate::source::CurrentValue::Owned(&stream))
-    {
-        info.unicode = parse_to_unicode(&data);
-        if let Some(max) = info.unicode.keys().map(Vec::len).max() {
-            info.max_code_bytes = info.max_code_bytes.max(max);
-        }
-    }
-
-    if subtype == b"Type0" {
-        let descendants = resolved_array(document, font.get(b"DescendantFonts".as_slice()))?;
-        if let Some(descendant) = descendants.first()
-            && let Some(descendant) = resolved_dictionary(document, Some(descendant))?
-        {
-            if let Some(dw) = descendant.get(b"DW".as_slice())
-                && let Some(value) =
-                    resolved_number_value(document, crate::source::CurrentValue::Owned(dw))?
-            {
-                info.default_width = value;
-            } else {
-                info.default_width = 1000.0;
-            }
-            if let Some(widths) = descendant.get(b"W".as_slice()) {
-                parse_cid_widths(document, widths, &mut info.widths)?;
-            }
-        }
-    } else {
-        let first = match font.get(b"FirstChar".as_slice()) {
-            Some(value) => resolved_u32(document, value)?.unwrap_or(0),
-            None => 0,
-        };
-        let widths = resolved_array(document, font.get(b"Widths".as_slice()))?;
-        for (offset, width) in widths.iter().enumerate() {
-            if let Some(width) =
-                resolved_number_value(document, crate::source::CurrentValue::Owned(width))?
-            {
-                info.widths.insert(
-                    first.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX)),
-                    width,
-                );
-            }
-        }
-    }
-    Ok(info)
-}
-
-fn parse_cid_widths(
-    document: &EditDocument,
-    widths: &OwnedObject,
-    out: &mut HashMap<u32, f64>,
-) -> Result<()> {
-    let items = resolved_array(document, Some(widths))?;
-    let mut index = 0;
-    while index < items.len() {
-        let Some(start) = resolved_u32(document, &items[index])? else {
-            index += 1;
-            continue;
-        };
-        index += 1;
-        let Some(next) = items.get(index) else {
-            break;
-        };
-        let array = resolved_array(document, Some(next))?;
-        if !array.is_empty() {
-            for (offset, width) in array.iter().enumerate() {
-                if let Some(width) =
-                    resolved_number_value(document, crate::source::CurrentValue::Owned(width))?
-                {
-                    out.insert(
-                        start.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX)),
-                        width,
-                    );
-                }
-            }
-            index += 1;
-            continue;
-        }
-        index += 1;
-        if let Some(end) = resolved_u32(document, next)? {
-            let Some(width) = items.get(index) else {
-                break;
-            };
-            if let Some(width) =
-                resolved_number_value(document, crate::source::CurrentValue::Owned(width))?
-            {
-                for code in start..=end.min(start.saturating_add(65_535)) {
-                    out.insert(code, width);
-                }
-            }
-            index += 1;
-        }
-    }
-    Ok(())
-}
-
 fn build_images(
     document: &EditDocument,
     resources: &OwnedDictionary,
@@ -1843,14 +1902,17 @@ fn build_properties(
     Ok(out)
 }
 
-fn build_page_resources(document: &EditDocument, page: CowObjectHandle) -> Result<Resources> {
-    let dictionary = effective_page_resources(document, page)?;
+fn build_resources(document: &EditDocument, dictionary: &OwnedDictionary) -> Result<Resources> {
     Ok(Resources {
-        fonts: build_fonts(document, &dictionary)?,
-        ext_gstates: ext_gstate_semantics(document, &dictionary)?,
-        images: build_images(document, &dictionary)?,
-        properties: build_properties(document, &dictionary)?,
+        fonts: build_fonts(document, dictionary)?,
+        ext_gstates: ext_gstate_semantics(document, dictionary)?,
+        images: build_images(document, dictionary)?,
+        properties: build_properties(document, dictionary)?,
     })
+}
+
+fn build_page_resources(document: &EditDocument, page: CowObjectHandle) -> Result<Resources> {
+    build_resources(document, &effective_page_resources(document, page)?)
 }
 
 fn optional_content_state(document: &EditDocument) -> Result<OptionalContentState> {
@@ -2185,6 +2247,7 @@ impl<'a> PhysicalHiddenTextScanner<'a> {
         page: CowObjectHandle,
         page_number: usize,
         shared_context: &'a HiddenTextSharedContext,
+        font_sources: &'a FontSources<'_>,
     ) -> Result<Self> {
         let crop = page_crop(document, page)?;
         let resources = build_page_resources(document, page)?;
@@ -2197,6 +2260,7 @@ impl<'a> PhysicalHiddenTextScanner<'a> {
             &shared_context.ocg.on,
         );
         scanner.purpose = ScanPurpose::Physical;
+        scanner.outline_fonts = Some(font_sources.load());
         scanner.automatic_removal_allowed = page_allows_automatic_removal(document, page)?;
         Ok(Self { scanner })
     }
@@ -2232,7 +2296,9 @@ fn scan_page(
     purpose: ScanPurpose,
 ) -> Result<ScannedPage> {
     let crop = page_crop(document, page)?;
-    let resources = build_page_resources(document, page)?;
+    let dictionary = effective_page_resources(document, page)?;
+    let font_sources = FontSources::new(document, &dictionary)?;
+    let resources = build_resources(document, &dictionary)?;
     let mut scanner = PageScanner::new(
         page_number,
         crop,
@@ -2242,6 +2308,7 @@ fn scan_page(
         &ocg.on,
     );
     scanner.purpose = purpose;
+    scanner.outline_fonts = Some(font_sources.load());
     scanner.automatic_removal_allowed = page_allows_automatic_removal(document, page)?;
     let complete = !scanner.scan(&content)?;
     if matches!(purpose, ScanPurpose::Diagnostic) {
@@ -2252,158 +2319,6 @@ fn scan_page(
         content,
         scan: scanner.finish(),
     })
-}
-
-fn parse_to_unicode(data: &[u8]) -> HashMap<Vec<u8>, String> {
-    let tokens = cmap_tokens(data);
-    let mut out = HashMap::new();
-    let mut index = 0;
-    while index < tokens.len() {
-        match tokens[index].as_slice() {
-            b"beginbfchar" => {
-                index += 1;
-                while index + 1 < tokens.len() && tokens[index].as_slice() != b"endbfchar" {
-                    if let (Some(source), Some(dest)) =
-                        (hex_token(&tokens[index]), hex_token(&tokens[index + 1]))
-                    {
-                        out.insert(source, decode_utf16be(&dest));
-                    }
-                    index += 2;
-                }
-            }
-            b"beginbfrange" => {
-                index += 1;
-                while index + 2 < tokens.len() && tokens[index].as_slice() != b"endbfrange" {
-                    let (Some(start), Some(end)) =
-                        (hex_token(&tokens[index]), hex_token(&tokens[index + 1]))
-                    else {
-                        index += 1;
-                        continue;
-                    };
-                    index += 2;
-                    let start_num = bytes_to_u32(&start);
-                    let end_num = bytes_to_u32(&end);
-                    if tokens.get(index).is_some_and(|t| t.as_slice() == b"[") {
-                        index += 1;
-                        let mut code = start_num;
-                        while index < tokens.len()
-                            && tokens[index].as_slice() != b"]"
-                            && code <= end_num
-                        {
-                            if let Some(dest) = hex_token(&tokens[index]) {
-                                out.insert(u32_to_bytes(code, start.len()), decode_utf16be(&dest));
-                            }
-                            code = code.saturating_add(1);
-                            index += 1;
-                        }
-                        if index < tokens.len() && tokens[index].as_slice() == b"]" {
-                            index += 1;
-                        }
-                    } else if let Some(dest) = tokens.get(index).and_then(|t| hex_token(t)) {
-                        let mut dest_num = bytes_to_u32(&dest);
-                        for code in start_num..=end_num.min(start_num.saturating_add(65_535)) {
-                            let mapped = u32_to_bytes(dest_num, dest.len());
-                            out.insert(u32_to_bytes(code, start.len()), decode_utf16be(&mapped));
-                            dest_num = dest_num.saturating_add(1);
-                        }
-                        index += 1;
-                    } else {
-                        index += 1;
-                    }
-                }
-            }
-            _ => index += 1,
-        }
-    }
-    out
-}
-
-fn cmap_tokens(data: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < data.len() {
-        if data[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if data[i] == b'%' {
-            while i < data.len() && !matches!(data[i], b'\n' | b'\r') {
-                i += 1;
-            }
-            continue;
-        }
-        if matches!(data[i], b'[' | b']') {
-            out.push(vec![data[i]]);
-            i += 1;
-            continue;
-        }
-        if data[i] == b'<' && data.get(i + 1) != Some(&b'<') {
-            let start = i;
-            i += 1;
-            while i < data.len() && data[i] != b'>' {
-                i += 1;
-            }
-            i = (i + 1).min(data.len());
-            out.push(data[start..i].to_vec());
-            continue;
-        }
-        let start = i;
-        while i < data.len()
-            && !data[i].is_ascii_whitespace()
-            && !matches!(data[i], b'[' | b']' | b'<')
-        {
-            i += 1;
-        }
-        if i > start {
-            out.push(data[start..i].to_vec());
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-fn hex_token(token: &[u8]) -> Option<Vec<u8>> {
-    if token.len() < 2 || token.first() != Some(&b'<') || token.last() != Some(&b'>') {
-        return None;
-    }
-    let mut digits = token[1..token.len() - 1]
-        .iter()
-        .copied()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect::<Vec<_>>();
-    if digits.len() % 2 == 1 {
-        digits.push(b'0');
-    }
-    let mut out = Vec::with_capacity(digits.len() / 2);
-    for pair in digits.as_chunks::<2>().0 {
-        let high = hex_nibble(pair[0])?;
-        let low = hex_nibble(pair[1])?;
-        out.push((high << 4) | low);
-    }
-    Some(out)
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn bytes_to_u32(bytes: &[u8]) -> u32 {
-    bytes
-        .iter()
-        .fold(0_u32, |value, byte| (value << 8) | u32::from(*byte))
-}
-
-fn u32_to_bytes(value: u32, len: usize) -> Vec<u8> {
-    (0..len)
-        .rev()
-        .map(|shift| ((value >> (shift * 8)) & 0xff) as u8)
-        .collect()
 }
 
 fn decode_utf16be(bytes: &[u8]) -> String {
@@ -2555,24 +2470,6 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
     }
 
     #[test]
-    fn parses_basic_to_unicode_bfchar_and_bfrange() {
-        let cmap = br"
-            2 beginbfchar
-            <01> <0041>
-            <02> <03A9>
-            endbfchar
-            1 beginbfrange
-            <10> <12> <0061>
-            endbfrange
-        ";
-        let map = parse_to_unicode(cmap);
-        assert_eq!(map.get(&vec![0x01]).map(String::as_str), Some("A"));
-        assert_eq!(map.get(&vec![0x02]).map(String::as_str), Some("Ω"));
-        assert_eq!(map.get(&vec![0x10]).map(String::as_str), Some("a"));
-        assert_eq!(map.get(&vec![0x12]).map(String::as_str), Some("c"));
-    }
-
-    #[test]
     fn checked_edits_preserve_token_boundaries_and_reject_overlap() -> Result<()> {
         assert_eq!(
             apply_content_edits(
@@ -2607,6 +2504,8 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
             raw: id.as_bytes().to_vec(),
             text: id.to_owned(),
             bounds: Some(bounds),
+            bounds_kind: Some(HiddenTextBoundsKind::MetricEstimate),
+            visibility_bounds: Some(bounds),
             initial_mechanism: mechanism,
             ordinary_show: true,
             automatic_removal_allowed: true,
@@ -2680,7 +2579,9 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
         let mut document = hidden_text_fixture(content, b"", &[127; 4], b"")?;
         let pages = document.page_handles()?;
         let shared_context = hidden_text_shared_context(&document)?;
-        let mut shared = PhysicalHiddenTextScanner::new(&document, pages[0], 1, &shared_context)?;
+        let sources = FontSources::new(&document, &effective_page_resources(&document, pages[0])?)?;
+        let mut shared =
+            PhysicalHiddenTextScanner::new(&document, pages[0], 1, &shared_context, &sources)?;
         let incomplete = crate::content_stream::visit_instructions(content, |instruction| {
             shared.instruction(instruction);
             Ok(())
@@ -2867,22 +2768,462 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
         Ok(())
     }
 
+    fn outline_bounds(finding: &HiddenTextFinding) -> Result<PageRect> {
+        assert_eq!(
+            finding.bounds_kind,
+            Some(HiddenTextBoundsKind::GlyphOutline)
+        );
+        finding
+            .bounds
+            .ok_or_else(|| crate::Error::Invalid("missing outline bounds".into()))
+    }
+
+    fn assert_translation(first: PageRect, second: PageRect, dx: f64, dy: f64) {
+        for (actual, expected) in [
+            (second.x0 - first.x0, dx),
+            (second.x1 - first.x1, dx),
+            (second.y0 - first.y0, dy),
+            (second.y1 - first.y1, dy),
+        ] {
+            assert!((actual - expected).abs() < 1e-8, "{actual} != {expected}");
+        }
+    }
+
     #[test]
     fn tj_adjustments_preserve_diagnostic_position_without_inflating_paint_bounds() -> Result<()> {
-        let input = b"BT /F 10 Tf 10 10 Td /Zero gs [-1000 (a) -2000] TJ [-1000] TJ (b) Tj ET";
+        let input = b"BT /F 10 Tf 10 10 Td /Zero gs [-1000 (a) -2000] TJ [-1000] TJ (a) Tj ET";
         let document = hidden_text_fixture(input, b"", &[127; 4], b"")?;
         let findings = analyze_hidden_text(&document)?;
         assert_eq!(findings.len(), 2);
-        let first = findings[0]
+        let first = outline_bounds(&findings[0])?;
+        let second = outline_bounds(&findings[1])?;
+        assert!(first.x0 >= 20.0 && first.x1 <= 26.0);
+        // Helvetica 'a' has a 556-unit advance, plus 20 and 10 point
+        // trailing/numeric-only adjustments. No adjustment adds to ink.
+        assert_translation(first, second, 35.56, 0.0);
+        Ok(())
+    }
+
+    fn cid_text_pdf(
+        content: &[u8],
+        encoding: &[u8],
+        widths: &[u8],
+        unicode: &[u8],
+    ) -> Result<crate::test_support::ClassicPdfBuilder> {
+        use crate::test_support::ClassicPdfBuilder;
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F 5 0 R /Simple 9 0 R >> >> >>")?;
+        pdf.stream(4, b"", content)?;
+        let font = [
+            b"<< /Type /Font /Subtype /Type0 /BaseFont /Example /DescendantFonts [6 0 R] /ToUnicode 7 0 R /Encoding ".as_slice(),
+            encoding,
+            b" >>",
+        ].concat();
+        pdf.object(5, &font)?;
+        let descendant = [
+            b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Example /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> ".as_slice(),
+            widths,
+            b" >>",
+        ].concat();
+        pdf.object(6, &descendant)?;
+        pdf.stream(7, b"", unicode)?;
+        pdf.object(9, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")?;
+        Ok(pdf)
+    }
+
+    fn assert_text_bounds(finding: &HiddenTextFinding, expected: [f64; 4]) -> Result<()> {
+        let bounds = finding
             .bounds
-            .ok_or_else(|| crate::Error::Invalid("first text bounds missing".into()))?;
-        let second = findings[1]
+            .ok_or_else(|| crate::Error::Invalid("missing diagnostic text bounds".into()))?;
+        for (actual, expected) in [bounds.x0, bounds.y0, bounds.x1, bounds.y1]
+            .into_iter()
+            .zip(expected)
+        {
+            assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vertical_cid_metrics_and_tj_follow_the_writing_axis() -> Result<()> {
+        let pdf = cid_text_pdf(
+            b"BT /F 10 Tf 50 Tz 2 Tc 9 Tw 3 Ts 1 0 0 1 40 80 Tm 3 Tr [-100 <0001> 200] TJ [300] TJ <0002> Tj <0003> Tj ET",
+            b"/Identity-V",
+            b"/DW2 [900 -1100] /W [1 [600 800] 3 100000 400] /W2 [1 [-750 300 700] 2 2 -500 400 600]",
+            b"1 beginbfrange <0001> <0002> <004100420043> endbfrange 1 beginbfchar <0003> <03A9> endbfchar",
+        )?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 3);
+        assert_eq!(
+            findings[0].bounds_kind,
+            Some(HiddenTextBoundsKind::MetricEstimate)
+        );
+        assert_eq!(findings[0].text, "ABC");
+        assert_eq!(findings[1].text, "ABD");
+        assert_eq!(findings[2].text, "Ω");
+        assert_text_bounds(&findings[0], [38.5, 74.5, 41.5, 86.0])?;
+        assert_text_bounds(&findings[1], [38.0, 65.0, 42.0, 76.5])?;
+        assert_text_bounds(&findings[2], [39.0, 59.0, 41.0, 70.5])?;
+        Ok(())
+    }
+
+    #[test]
+    fn nonidentity_cmap_uses_cids_not_unicode_key_lengths_and_retains_large_ranges() -> Result<()> {
+        let mut pdf = cid_text_pdf(
+            b"BT /F 10 Tf 1 0 0 1 10 50 Tm 3 Tr <41418140> Tj <42> Tj ET",
+            b"8 0 R",
+            b"/W [65536 200000 200 80000 [600] 2 [700]]",
+            b"4 beginbfchar <41> <0041> <4141> <0058> <8140> <03A9> <42> <0042> endbfchar",
+        )?;
+        pdf.stream(
+            8,
+            b"/UseCMap 10 0 R",
+            b"/CMapName /Child def /Parent usecmap 1 begincidchar <41> 80000 endcidchar",
+        )?;
+        pdf.stream(10, b"/CMapName /Parent", b"/CMapName /Parent def /WMode 0 def 2 begincodespacerange <00> <7F> <8100> <81FF> endcodespacerange 2 begincidchar <8140> 2 <42> 200000 endcidchar")?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].text, "AAΩ");
+        assert_eq!(findings[1].text, "B");
+        assert_text_bounds(&findings[0], [10.0, 47.5, 29.0, 59.0])?;
+        assert_text_bounds(&findings[1], [29.0, 47.5, 31.0, 59.0])?;
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_character_position_stays_unknown_until_text_reset() -> Result<()> {
+        let mut pdf = cid_text_pdf(
+            b"BT /F 10 Tf 1 0 0 1 10 50 Tm 3 Tr <ff> Tj /Simple 10 Tf (a) Tj 1 0 0 1 20 60 Tm (b) Tj ET",
+            b"8 0 R",
+            b"/DW 500",
+            b"1 beginbfchar <41> <0041> endbfchar",
+        )?;
+        pdf.stream(8, b"", b"1 begincidchar <41> 1 endcidchar")?;
+        let document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].bounds, None);
+        assert_eq!(findings[1].bounds, None);
+        let bounds = outline_bounds(&findings[2])?;
+        assert!(bounds.x0 >= 20.0 && bounds.x1 <= 26.0 && bounds.y0 >= 59.0 && bounds.y1 <= 70.0);
+        Ok(())
+    }
+
+    #[test]
+    fn horizontal_spacing_and_graphics_restore_do_not_inflate_or_rewind_bounds() -> Result<()> {
+        let document = hidden_text_fixture(
+            b"BT /F 10 Tf 1 0 0 1 10 50 Tm 3 Tr 4 Tc q (a) Tj Q (a) Tj ET",
+            b"",
+            &[127; 4],
+            b"",
+        )?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 2);
+        let first = outline_bounds(&findings[0])?;
+        let second = outline_bounds(&findings[1])?;
+        assert_translation(first, second, 9.56, 0.0);
+        assert!(first.x1 - first.x0 < 5.56);
+        Ok(())
+    }
+
+    #[test]
+    fn actual_glyph_bounds_follow_current_indirect_and_direct_font_bindings() -> Result<()> {
+        use crate::ObjectId;
+        let mut pdf = crate::test_support::ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>")?;
+        pdf.stream(
+            4,
+            b"",
+            b"BT /F 10 Tf 1 0 0 1 10 50 Tm 3 Tr (i) Tj (i) Tj ET",
+        )?;
+        pdf.object(
+            5,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont 8 0 R /Encoding /WinAnsiEncoding >>",
+        )?;
+        pdf.object(8, b"/Helvetica")?;
+        let mut document = EditDocument::from_bytes(pdf.finish(1)?)?;
+        let original = analyze_hidden_text(&document)?;
+        let first = outline_bounds(&original[0])?;
+        assert_translation(first, outline_bounds(&original[1])?, 2.22, 0.0);
+
+        // Change only a font dependency in the editable graph. Rendering the
+        // original source dictionary would keep the old Helvetica advance.
+        *document.edit_object(ObjectId::new(8, 0))? = OwnedObject::Name(b"Courier".to_vec());
+        let updated = analyze_hidden_text(&document)?;
+        let first = outline_bounds(&updated[0])?;
+        assert_translation(first, outline_bounds(&updated[1])?, 6.0, 0.0);
+        let reparsed = EditDocument::from_bytes(document.write_compact()?)?;
+        let round_trip = analyze_hidden_text(&reparsed)?;
+        assert_eq!(updated[0].bounds, round_trip[0].bounds);
+        assert_eq!(updated[1].bounds, round_trip[1].bounds);
+
+        // A direct binding is not assigned a source object identifier. It
+        // must still use the same current-graph font path.
+        let mut direct = document.source().materialize(ObjectId::new(5, 0))?;
+        direct
+            .as_dictionary_mut()
+            .ok_or_else(|| crate::Error::Invalid("fixture font missing dictionary".into()))?
+            .insert(
+                b"BaseFont".to_vec(),
+                OwnedObject::Name(b"Helvetica".to_vec()),
+            );
+        let page = document.page_handles()?[0];
+        let CowObjectHandle::Existing(page_id) = page else {
+            return Err(crate::Error::Invalid(
+                "fixture page is not a source object".into(),
+            ));
+        };
+        let page_dict = document
+            .edit_object(page_id)?
+            .as_dictionary_mut()
+            .ok_or_else(|| crate::Error::Invalid("fixture page missing dictionary".into()))?;
+        let fonts = page_dict
+            .get_mut(b"Resources".as_slice())
+            .and_then(OwnedObject::as_dictionary_mut)
+            .and_then(|resources| resources.get_mut(b"Font".as_slice()))
+            .and_then(OwnedObject::as_dictionary_mut)
+            .ok_or_else(|| crate::Error::Invalid("fixture font map missing dictionary".into()))?;
+        fonts.insert(b"F".to_vec(), direct);
+        let direct = analyze_hidden_text(&document)?;
+        let first = outline_bounds(&direct[0])?;
+        assert_translation(first, outline_bounds(&direct[1])?, 2.22, 0.0);
+        assert_eq!(direct[0].bounds, original[0].bounds);
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_glyph_bounds_follow_curves_and_spaces_have_no_ink() -> Result<()> {
+        let document = hidden_text_fixture(
+            b"BT /F 20 Tf 3 Tr 1 0 0 1 30 30 Tm (O) Tj 0.7071067811865476 0.7071067811865476 -0.7071067811865476 0.7071067811865476 60 60 Tm (O) Tj 1 0 0 1 10 50 Tm ( ) Tj (i) Tj 1 0 0 1 10 50 Tm (i) Tj ET",
+            b"", &[127; 4], b"",
+        )?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 5);
+        let unrotated = outline_bounds(&findings[0])?;
+        let rotated = outline_bounds(&findings[1])?;
+        let corner_width = ((unrotated.x1 - unrotated.x0) + (unrotated.y1 - unrotated.y0))
+            * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(rotated.x1 - rotated.x0 < corner_width - 0.5);
+        assert!(rotated.y1 - rotated.y0 < corner_width - 0.5);
+        assert_eq!(findings[2].bounds, None);
+        assert_eq!(findings[2].bounds_kind, None);
+        assert_translation(
+            outline_bounds(&findings[4])?,
+            outline_bounds(&findings[3])?,
+            5.56,
+            0.0,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stroke_coverage_requires_the_entire_transformed_stroke_envelope() -> Result<()> {
+        for (setup, cover, expected) in [
+            (b"10 w 1 j ".as_slice(), b"10 49 6 9 re f".as_slice(), false),
+            (b"10 w 1 j ", b"0 35 40 30 re f", true),
+            (b"0 w ", b"0 0 100 100 re f", false),
+            (b"10 w 2 J 0 j 4 M ", b"0 20 60 60 re f", false),
+            (b"10 w 2 J 0 j 4 M ", b"0 0 100 100 re f", false),
+            (b"1 w 1 j [2 3] 1 d ", b"0 35 40 30 re f", true),
+        ] {
+            let input = [
+                b"q ".as_slice(),
+                setup,
+                b"BT /F 10 Tf 1 0 0 1 10 50 Tm 1 Tr (a) Tj ET Q 0 g ",
+                cover,
+            ]
+            .concat();
+            let document = hidden_text_fixture(&input, b"", &[127; 4], b"")?;
+            let findings = analyze_hidden_text(&document)?;
+            assert_eq!(
+                findings
+                    .iter()
+                    .any(|finding| finding.mechanism == HiddenTextMechanism::CoveredByOpaqueFill),
+                expected,
+                "{setup:?} {cover:?}"
+            );
+            if expected {
+                assert_eq!(
+                    findings[0].bounds_kind,
+                    Some(HiddenTextBoundsKind::StrokeEnvelope)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn affine_stroke_envelope_uses_ctm_and_restores_join_and_width() -> Result<()> {
+        let input = b"q 2 1 -1 3 40 30 cm 2 w 1 j BT /F 10 Tf 1 0 0 1 0 0 Tm 3 Tr (a) Tj ET q 4 w 2 J 0 j 3 M BT 1 0 0 1 0 0 Tm 1 Tr (a) Tj ET Q BT 1 0 0 1 0 0 Tm 1 Tr (a) Tj ET Q 0 g 0 0 100 100 re f";
+        let document = hidden_text_fixture(input, b"", &[127; 4], b"")?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 3);
+        let fill = outline_bounds(&findings[0])?;
+        for (finding, radius) in findings[1..].iter().zip([6.0_f64, 1.0]) {
+            assert_eq!(
+                finding.bounds_kind,
+                Some(HiddenTextBoundsKind::StrokeEnvelope)
+            );
+            let bounds = finding
+                .bounds
+                .ok_or_else(|| crate::Error::Invalid("missing stroke envelope".into()))?;
+            let dx = radius * 2.0_f64.hypot(-1.0);
+            let dy = radius * 1.0_f64.hypot(3.0);
+            for (actual, expected) in [
+                (bounds.x0, fill.x0 - dx),
+                (bounds.x1, fill.x1 + dx),
+                (bounds.y0, fill.y0 - dy),
+                (bounds.y1, fill.y1 + dy),
+            ] {
+                assert!((actual - expected).abs() < 1e-8, "{actual} != {expected}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stroke_extgstate_parameters_and_graphics_restore_are_respected() -> Result<()> {
+        let input = b"q 2 w 1 j /Wide gs BT /F 10 Tf 1 0 0 1 30 50 Tm 1 Tr (a) Tj ET Q 0 g 25 45 15 15 re f 0 0 100 100 re f";
+        let mut document = hidden_text_fixture(input, b"", &[127; 4], b"")?;
+        let page = document.page_handles()?[0];
+        let CowObjectHandle::Existing(id) = page else {
+            return Err(crate::Error::Invalid("fixture page is not indirect".into()));
+        };
+        let states = document
+            .edit_object(id)?
+            .as_dictionary_mut()
+            .and_then(|dict| dict.get_mut(b"Resources".as_slice()))
+            .and_then(OwnedObject::as_dictionary_mut)
+            .and_then(|dict| dict.get_mut(b"ExtGState".as_slice()))
+            .and_then(OwnedObject::as_dictionary_mut)
+            .ok_or_else(|| crate::Error::Invalid("fixture ExtGState map missing".into()))?;
+        states.insert(
+            b"Wide".to_vec(),
+            OwnedObject::Dictionary(OwnedDictionary::from([
+                (b"LW".to_vec(), OwnedObject::Integer(20)),
+                (b"LJ".to_vec(), OwnedObject::Integer(1)),
+            ])),
+        );
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].bounds_kind,
+            Some(HiddenTextBoundsKind::StrokeEnvelope)
+        );
+        // Only the second large rectangle covers the stroke, not the small
+        // redaction-like first rectangle. The large cover is not a leak.
+        assert_eq!(findings[0].category, HiddenTextCategory::OtherInvisible);
+        Ok(())
+    }
+
+    #[test]
+    fn singular_text_matrix_does_not_hide_a_painted_stroke() -> Result<()> {
+        for (setup, mode, expected) in [
+            (b"".as_slice(), 1, None),
+            (b"", 2, None),
+            (b"", 0, Some(HiddenTextMechanism::DegenerateTransform)),
+            (b"/Zero gs", 1, Some(HiddenTextMechanism::ZeroOpacity)),
+        ] {
+            let input = [
+                b"1 w 1 j ".as_slice(),
+                setup,
+                format!(" BT /F 10 Tf 0 Tz 1 0 0 1 30 50 Tm {mode} Tr (a) Tj ET").as_bytes(),
+            ]
+            .concat();
+            let document = hidden_text_fixture(&input, b"", &[127; 4], b"")?;
+            let findings = analyze_hidden_text(&document)?;
+            assert_eq!(findings.first().map(|finding| finding.mechanism), expected);
+        }
+        let document = hidden_text_fixture(
+            b"1 w 1 j BT /F 10 Tf 0 Tz 1 0 0 1 30 50 Tm 1 Tr (a) Tj ET 0 g 25 45 10 20 re f",
+            b"",
+            &[127; 4],
+            b"",
+        )?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].mechanism,
+            HiddenTextMechanism::CoveredByOpaqueFill
+        );
+        assert_eq!(
+            findings[0].bounds_kind,
+            Some(HiddenTextBoundsKind::StrokeEnvelope)
+        );
+        let bounds = findings[0]
             .bounds
-            .ok_or_else(|| crate::Error::Invalid("second text bounds missing".into()))?;
-        assert!((first.x0 - 20.0).abs() < 1e-9);
-        assert!((first.x1 - 25.0).abs() < 1e-9);
-        assert!((second.x0 - 55.0).abs() < 1e-9);
-        assert!((second.x1 - 60.0).abs() < 1e-9);
+            .ok_or_else(|| crate::Error::Invalid("missing stroke envelope".into()))?;
+        assert!((bounds.x1 - bounds.x0 - 1.0).abs() < 1e-8);
+        Ok(())
+    }
+
+    #[test]
+    fn text_clipping_applies_union_at_end_text_and_is_restored_by_q() -> Result<()> {
+        let document = hidden_text_fixture(
+            b"q BT /F 10 Tf 4 Tr 1 0 0 1 10 20 Tm (a) Tj 1 0 0 1 70 60 Tm (a) Tj ET BT 0 Tr 1 0 0 1 70 60 Tm (a) Tj 1 0 0 1 90 90 Tm (outside) Tj ET Q BT 0 Tr 1 0 0 1 90 90 Tm (a) Tj ET",
+            b"", &[127; 4], b"",
+        )?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].text, "outside");
+        assert_eq!(findings[0].mechanism, HiddenTextMechanism::ClippedOut);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_text_graphics_save_does_not_invalidate_cover_evidence() -> Result<()> {
+        let document = hidden_text_fixture(
+            b"BT /F 10 Tf 10 20 Td q (a) Tj Q ET 0 g 5 15 20 20 re f",
+            b"",
+            &[127; 4],
+            b"",
+        )?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].mechanism,
+            HiddenTextMechanism::CoveredByOpaqueFill
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_or_empty_text_clips_do_not_invent_exclusion() -> Result<()> {
+        for clip in [
+            b"BT /F 10 Tf 7 Tr 10 20 Td ( ) Tj ET".as_slice(),
+            b"BT /Missing 10 Tf 7 Tr 10 20 Td (a) Tj ET",
+            b"BT /F 10 Tf 7 Tr q 10 20 Td (a) Tj Q ET",
+        ] {
+            let input = [clip, b" BT /F 10 Tf 0 Tr 80 80 Td (a) Tj ET"].concat();
+            let document = hidden_text_fixture(&input, b"", &[127; 4], b"")?;
+            assert!(
+                !analyze_hidden_text(&document)?
+                    .iter()
+                    .any(|finding| finding.mechanism == HiddenTextMechanism::ClippedOut),
+                "{clip:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_invisible_shows_do_not_create_findings_or_ocr_evidence() -> Result<()> {
+        let document = hidden_text_fixture(
+            b"q 100 0 0 100 0 0 cm /Im Do Q BT /F 10 Tf 10 50 Td 3 Tr () Tj [() -500 ()] TJ (a) Tj ET",
+            b"", &[127; 4], b"",
+        )?;
+        let findings = analyze_hidden_text(&document)?;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].text, "a");
+        assert_eq!(findings[0].category, HiddenTextCategory::OtherInvisible);
+        let bounds = outline_bounds(&findings[0])?;
+        assert!(bounds.x0 >= 15.0 && bounds.x1 < 22.0);
         Ok(())
     }
 

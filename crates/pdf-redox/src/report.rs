@@ -59,13 +59,13 @@ pub enum HiddenTextMechanism {
     OptionalContentHidden,
     /// The estimated glyph bounds are outside the page crop box.
     OutsideCropBox,
-    /// A rectangular clipping path excludes the estimated glyph bounds.
+    /// The known outer bounds of the clipping path exclude the glyph paint bounds.
     ClippedOut,
     /// A later opaque filled rectangle covers the estimated text bounds.
     CoveredByOpaqueFill,
     /// A later raster image covers the estimated text bounds.
     CoveredByImage,
-    /// The text transform/font size collapses to an effectively zero-sized result.
+    /// The text transform or font size collapses non-stroked glyph paint.
     DegenerateTransform,
 }
 
@@ -173,6 +173,20 @@ pub enum DocumentRepresentation {
     Mixed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+/// Provenance of a reported text bounding rectangle.
+pub enum HiddenTextBoundsKind {
+    /// Bounds of actual renderer glyph outlines at their interpreted positions.
+    /// This does not account for stroke expansion, clipping or compositing.
+    GlyphOutline,
+    /// Conservative enclosure of continuous stroke geometry, including joins, caps and affine scaling.
+    /// Device-pixel stroke adjustments are not included.
+    StrokeEnvelope,
+    /// Approximate font metrics, or outlines reached through estimated advances.
+    MetricEstimate,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// One text paint classified as invisible in the default page appearance.
 pub struct HiddenTextFinding {
@@ -192,8 +206,10 @@ pub struct HiddenTextFinding {
     pub text: String,
     /// Original PDF character-code bytes, useful when Unicode mapping is unavailable.
     pub raw_hex: String,
-    /// Approximate page-space bounds. Text metrics in broken PDFs can make this approximate.
+    /// Unclipped page-space glyph bounds; see the associated provenance.
     pub bounds: Option<PageRect>,
+    /// Distinguishes renderer outline geometry from approximate metrics.
+    pub bounds_kind: Option<HiddenTextBoundsKind>,
     /// Heuristic confidence in the semantic category, not in the mechanism itself.
     pub confidence: f32,
     /// True when the content is explicitly marked as a PDF /Artifact.
