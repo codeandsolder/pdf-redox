@@ -131,7 +131,8 @@ impl ByteSearch {
                     |bytes| finder.rfind(bytes),
                 )
             }
-        }?;
+        }
+        .ok()?;
         current().then(|| Ok(offset.map(|start| start..start + needle.len())))
     }
 }
@@ -145,14 +146,14 @@ fn scan_starts(
     direction: SearchDirection,
     mut current: impl FnMut() -> bool,
     mut find: impl FnMut(&[u8]) -> Option<usize>,
-) -> Option<Option<usize>> {
+) -> Result<Option<usize>, ()> {
     // Large needles do not cause repeated scans of nearly identical giant
     // windows: the number of candidate starts grows with needle length.
     let chunk = SEARCH_CHUNK.max(needle_len);
     for mut range in ranges {
         while !range.is_empty() {
             if !current() {
-                return None;
+                return Err(());
             }
             let starts = match direction {
                 SearchDirection::Forward => {
@@ -169,11 +170,11 @@ fn scan_starts(
                 }
             };
             if let Some(offset) = find(&bytes[starts.start..starts.end + needle_len - 1]) {
-                return Some(Some(starts.start + offset));
+                return Ok(Some(starts.start + offset));
             }
         }
     }
-    Some(None)
+    Ok(None)
 }
 
 impl<I> ContentView<I> {
