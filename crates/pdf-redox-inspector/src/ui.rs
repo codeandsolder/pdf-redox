@@ -487,7 +487,27 @@ fn config_panel(s: &State) -> impl WidgetView<State> + use<> {
     })
     .collect::<Vec<_>>();
     let second_presets = presets.split_off(2);
-    let mut fields: Vec<View> = Vec::new();
+    let mut fields: Vec<View> = vec![
+        label("Settings JSON").boxed(),
+        text_input(s.settings_path.clone(), |s: &mut State, path| {
+            s.settings_path = path;
+        })
+        .boxed(),
+        flex_row((
+            text_button("Load", State::load_settings)
+                .disabled(s.busy || s.settings_path.trim().is_empty())
+                .flex(1.0),
+            text_button("Save draft", |s: &mut State| s.save_settings(false))
+                .disabled(s.busy || s.settings_path.trim().is_empty())
+                .flex(1.0),
+        ))
+        .boxed(),
+        text_button("Save result settings", |s: &mut State| {
+            s.save_settings(true)
+        })
+        .disabled(s.busy || s.settings_path.trim().is_empty() || !s.has_result_config())
+        .boxed(),
+    ];
     let mut group = "";
     let mut all_fields = s.config.fields();
     all_fields.sort_by_key(|field| field.meta.group);
@@ -869,6 +889,11 @@ fn report_panel(s: &State) -> View {
             report.input_bytes, report.output_bytes
         )),
         label(report.size_change()),
+        text_input(s.report_path.clone(), |s: &mut State, path| {
+            s.report_path = path
+        }),
+        text_button("Save complete report JSON", State::save_report)
+            .disabled(s.busy || s.report_path.trim().is_empty()),
         flex_row((
             text_button("Metrics", |s: &mut State| {
                 s.set_report_mode(ReportMode::Metrics);

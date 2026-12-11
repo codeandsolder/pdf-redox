@@ -18,6 +18,16 @@ with the current settings, with earlier settings, or opened externally.
 Editing settings while optimization runs does not change the configuration
 recorded for its result. **Restore after settings** restores the exact
 configuration that generated the result, including hidden-text overrides.
+The configuration panel can load and save JSON settings independently of
+PDF output paths. **Save draft** exports the current validated settings;
+**Save result settings** exports the exact configuration of the after PDF.
+Files without per-occurrence hidden-text overrides are portable presets.
+Files with occurrence overrides include the SHA-256 of the original PDF
+and can only be loaded with that exact original open. Invalid files or
+imports superseded by edits leave the current draft untouched.
+The Report tab can save the complete structured JSON independently of search
+and display mode. All three export types publish complete new files without
+overwriting an existing path; enter a new destination when saving again.
 
 ## Inspecting a page
 

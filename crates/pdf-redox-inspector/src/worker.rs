@@ -1,5 +1,6 @@
 use crate::{
     report_view::ReportView,
+    session_io,
     tiles::{EDGE, GUTTER, TileKey},
 };
 use hayro::hayro_interpret::PaintAddress;
@@ -11,7 +12,6 @@ use pdf_redox::{
 use std::{
     collections::{HashMap, VecDeque},
     fs,
-    io::Write as _,
     path::PathBuf,
     sync::Arc,
 };
@@ -97,6 +97,9 @@ pub enum Request {
     Pick(PickRequest),
     Hidden,
     Save(PathBuf),
+    LoadSettings(PathBuf, u64),
+    SaveSettings(PathBuf, Box<Config>),
+    SaveReport(PathBuf, Arc<[String]>),
 }
 
 #[derive(Debug)]
@@ -108,6 +111,7 @@ pub enum Reply {
     Picked(u64, Side, usize, Result<Option<usize>, String>),
     Hidden(Result<Vec<HiddenTextFinding>, String>),
     Saved(PathBuf),
+    SettingsLoaded(PathBuf, u64, Box<Config>),
     Failed(String),
 }
 
@@ -598,15 +602,8 @@ fn save(documents: &[Option<Document>; 2], path: &PathBuf) -> Result<(), String>
     {
         return Err("Choose an output path distinct from the original PDF".to_owned());
     }
-    // Exclusive create also avoids overwriting an unrelated existing file or
-    // an alias of the input (e.g. a hard link).
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    file.write_all(after.source.bytes())
-        .map_err(|e| e.to_string())
+    session_io::write_new(path, |writer| writer.write_all(after.source.bytes()))
+        .map_err(|error| error.to_string())
 }
 
 fn common_sampling_extent(documents: &[Option<Document>; 2], page: usize) -> Option<Rect> {
@@ -733,7 +730,28 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
             }
             Request::Save(path) => match save(&documents, &path) {
                 Ok(()) => Reply::Saved(path),
-                Err(error) => Reply::Failed(error),
+                Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
+            },
+            Request::LoadSettings(path, revision) => {
+                match session_io::load_settings(&path, documents[0].as_ref().map(|doc| &doc.source))
+                {
+                    Ok(config) => Reply::SettingsLoaded(path, revision, Box::new(config)),
+                    Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
+                }
+            }
+            Request::SaveSettings(path, config) => {
+                match session_io::save_settings(
+                    &path,
+                    *config,
+                    documents[0].as_ref().map(|doc| &doc.source),
+                ) {
+                    Ok(()) => Reply::Saved(path),
+                    Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
+                }
+            }
+            Request::SaveReport(path, lines) => match session_io::save_report(&path, &lines) {
+                Ok(()) => Reply::Saved(path),
+                Err(error) => Reply::Failed(format!("{}: {error}", path.display())),
             },
         };
         if replies.send(reply).is_err() {

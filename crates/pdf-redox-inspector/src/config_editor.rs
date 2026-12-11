@@ -56,6 +56,7 @@ pub struct ConfigEditor {
     // Preserve incomplete numeric input while keeping the underlying Rust
     // value valid. Failed drafts block optimization rather than being ignored.
     drafts: BTreeMap<FieldKey, (String, Option<String>)>,
+    revision: u64,
 }
 
 impl ConfigEditor {
@@ -63,6 +64,7 @@ impl ConfigEditor {
         Self {
             value: Config::default(),
             drafts: BTreeMap::new(),
+            revision: 0,
         }
     }
 
@@ -73,13 +75,23 @@ impl ConfigEditor {
     pub fn replace(&mut self, value: Config) {
         self.value = value;
         self.drafts.clear();
+        self.changed();
     }
 
     pub fn matches(&self, value: &Config) -> bool {
         &self.value == value && self.drafts.values().all(|(_, error)| error.is_none())
     }
 
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    const fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn mutate(&mut self, key: FieldKey, mut edit: impl FnMut(ConfigField<'_>)) {
+        self.changed();
         self.value.visit_fields(&mut |meta, field| {
             if (meta.group, meta.key) == key {
                 edit(field);
@@ -158,6 +170,7 @@ impl ConfigEditor {
     }
 
     pub fn category(&mut self, category: HiddenTextCategory, remove: bool) {
+        self.changed();
         if remove {
             self.value.hidden_text.remove_categories.insert(category);
         } else {
@@ -166,6 +179,7 @@ impl ConfigEditor {
     }
 
     pub fn override_action(&mut self, id: &str, action: Option<HiddenTextAction>) {
+        self.changed();
         if let Some(action) = action {
             self.value
                 .hidden_text
@@ -181,6 +195,7 @@ impl ConfigEditor {
     }
 
     pub fn clear_overrides(&mut self) {
+        self.changed();
         self.value.hidden_text.overrides.clear();
     }
 

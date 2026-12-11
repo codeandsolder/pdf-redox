@@ -96,6 +96,8 @@ pub struct State {
     pub config_query: String,
     pub open_path: String,
     pub save_path: String,
+    pub settings_path: String,
+    pub report_path: String,
     pub page_input: String,
     pub show_config: bool,
     pub show_inspector: bool,
@@ -159,6 +161,8 @@ impl State {
             config_query: String::new(),
             open_path: String::new(),
             save_path: String::new(),
+            settings_path: String::new(),
+            report_path: String::new(),
             page_input: String::new(),
             show_config: true,
             show_inspector: true,
@@ -250,6 +254,54 @@ impl State {
             "Saving optimized document…".clone_into(&mut self.status);
             self.busy = self.send(Request::Save(PathBuf::from(&self.save_path)));
         }
+    }
+
+    pub fn load_settings(&mut self) {
+        if self.busy || self.settings_path.trim().is_empty() {
+            return;
+        }
+        let path = PathBuf::from(&self.settings_path);
+        self.status = format!("Loading settings from {}…", path.display());
+        self.busy = self.send(Request::LoadSettings(path, self.config.revision()));
+    }
+
+    pub const fn has_result_config(&self) -> bool {
+        self.result_config.is_some()
+    }
+
+    pub fn save_settings(&mut self, result: bool) {
+        if self.busy || self.settings_path.trim().is_empty() {
+            return;
+        }
+        let config = if result {
+            self.result_config
+                .as_deref()
+                .cloned()
+                .ok_or_else(|| "No generated result settings".to_owned())
+        } else {
+            self.config.config()
+        };
+        match config {
+            Ok(config) => {
+                let path = PathBuf::from(&self.settings_path);
+                self.status = format!("Saving settings to {}…", path.display());
+                self.busy = self.send(Request::SaveSettings(path, Box::new(config)));
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    pub fn save_report(&mut self) {
+        if self.busy || self.report_path.trim().is_empty() {
+            return;
+        }
+        let Some(report) = &self.report else {
+            return;
+        };
+        let path = PathBuf::from(&self.report_path);
+        let lines = report.json.clone();
+        self.status = format!("Saving complete report to {}…", path.display());
+        self.busy = self.send(Request::SaveReport(path, lines));
     }
 
     pub fn count(&self) -> usize {
@@ -922,11 +974,16 @@ impl State {
             self.hidden_scanned = false;
             self.config.clear_overrides();
             self.page = 0;
-            self.save_path = info.path.as_ref().map_or_else(String::new, |path| {
-                path.with_extension("optimized.pdf")
-                    .to_string_lossy()
-                    .into_owned()
-            });
+            let suggested_path = |extension: &str| {
+                info.path.as_ref().map_or_else(String::new, |path| {
+                    path.with_extension(extension)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            };
+            self.save_path = suggested_path("optimized.pdf");
+            self.settings_path = suggested_path("settings.json");
+            self.report_path = suggested_path("report.json");
             self.camera = Camera::default();
         }
         if let Some(path) = &info.path {
@@ -1044,6 +1101,17 @@ impl State {
                 self.busy = false;
                 self.status = format!("Wrote {}", path.display());
             }
+            Reply::SettingsLoaded(path, revision, config) => {
+                self.busy = false;
+                if revision == self.config.revision() {
+                    self.config.replace(*config);
+                    self.status = format!("Loaded settings from {}", path.display());
+                } else {
+                    self.status =
+                        "Settings changed while loading; load again to replace the current draft"
+                            .to_owned();
+                }
+            }
             Reply::Failed(error) => {
                 self.busy = false;
                 self.status = error;
@@ -1140,6 +1208,99 @@ mod tests {
         assert!(!state.can_restore_result_config());
         state.receive(Reply::Opened(Side::Before, document("new.pdf", 1)));
         assert_eq!(state.result_config_status(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn importing_settings_respects_edits_made_while_loading()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.settings_path = "preset.json".to_owned();
+        state.load_settings();
+        let Request::LoadSettings(path, revision) = rx.try_recv()? else {
+            return Err("expected settings load".into());
+        };
+        assert_eq!(path, std::path::Path::new("preset.json"));
+        state.config.number(
+            ("Raster layout", "max_reconstructed_pixels"),
+            "-1".to_owned(),
+        );
+        state.receive(Reply::SettingsLoaded(
+            path.clone(),
+            revision,
+            Box::new(Config::print()),
+        ));
+        assert!(
+            state.config.config().is_err(),
+            "new draft must survive old import"
+        );
+        assert!(!state.busy);
+        state.load_settings();
+        let Request::LoadSettings(_, revision) = rx.try_recv()? else {
+            return Err("expected second settings load".into());
+        };
+        state.receive(Reply::SettingsLoaded(
+            path,
+            revision,
+            Box::new(Config::print()),
+        ));
+        assert_eq!(state.config.config()?, Config::print());
+        assert!(!state.busy);
+        Ok(())
+    }
+
+    #[test]
+    fn exports_snapshot_the_requested_configuration_and_unfiltered_report()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.settings_path = "settings.json".to_owned();
+        state.report_path = "report.json".to_owned();
+        let original = Config::print();
+        state.result_config = Some(Box::new(original.clone()));
+        state.config.replace(Config::default());
+        state.save_settings(true);
+        let Request::SaveSettings(path, saved) = rx.try_recv()? else {
+            return Err("expected result settings export".into());
+        };
+        assert_eq!(path, std::path::Path::new("settings.json"));
+        assert_eq!(*saved, original);
+        state.receive(Reply::Saved(path));
+        state.save_settings(false);
+        let Request::SaveSettings(path, saved) = rx.try_recv()? else {
+            return Err("expected draft settings export".into());
+        };
+        assert_eq!(*saved, Config::default());
+        state.receive(Reply::Saved(path));
+        state.config.number(
+            ("Raster layout", "max_reconstructed_pixels"),
+            "-1".to_owned(),
+        );
+        state.save_settings(false);
+        assert!(rx.try_recv().is_err());
+        assert!(!state.busy);
+
+        let fixture = crate::worker::tests::fixture()?;
+        let (_, report) = pdf_redox::optimize_pdf(&fixture, &original)?;
+        let view = ReportView::new(&report)?;
+        let expected = view.json.clone();
+        state.report = Some(view);
+        state.set_tab(Tab::Report);
+        state.filter("impossible report field xyz".to_owned());
+        assert!(state.report_rows.is_empty());
+        state.save_report();
+        let Request::SaveReport(path, lines) = rx.try_recv()? else {
+            return Err("expected report export".into());
+        };
+        assert_eq!(path, std::path::Path::new("report.json"));
+        assert_eq!(lines, expected);
+        let serialized: serde_json::Value = serde_json::from_str(&lines.join("\n"))?;
+        assert_eq!(serialized, serde_json::to_value(&report)?);
         Ok(())
     }
 
