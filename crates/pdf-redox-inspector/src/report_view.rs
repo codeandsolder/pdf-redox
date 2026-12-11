@@ -1,6 +1,7 @@
 //! Searchable, schema-driven projection of the complete optimizer report.
 use pdf_redox::OptimizationReport;
 use serde_json::Value;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportMode {
@@ -31,7 +32,7 @@ pub struct ReportView {
     pub saved_percent: f64,
     pub metrics: Vec<Metric>,
     pub timings: Vec<Timing>,
-    pub json: Vec<String>,
+    pub json: Arc<[String]>,
 }
 
 fn inactive(value: &Value) -> bool {
@@ -112,7 +113,8 @@ impl ReportView {
         let json = serde_json::to_string_pretty(&value)?
             .lines()
             .map(str::to_owned)
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         Ok(Self {
             input_bytes: report.before.report().input_bytes,
             output_bytes: report.after_bytes,

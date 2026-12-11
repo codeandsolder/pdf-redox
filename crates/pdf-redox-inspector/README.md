@@ -18,6 +18,16 @@ with the current settings, with earlier settings, or opened externally.
 Editing settings while optimization runs does not change the configuration
 recorded for its result. **Restore after settings** restores the exact
 configuration that generated the result, including hidden-text overrides.
+The configuration panel can load and save JSON settings independently of
+PDF output paths. **Save draft** exports the current validated settings;
+**Save result settings** exports the exact configuration of the after PDF.
+Files without per-occurrence hidden-text overrides are portable presets.
+Files with occurrence overrides include the SHA-256 of the original PDF
+and can only be loaded with that exact original open. Invalid files or
+imports superseded by edits leave the current draft untouched.
+The Report tab can save the complete structured JSON independently of search
+and display mode. All three export types publish complete new files without
+overwriting an existing path; enter a new destination when saving again.
 
 ## Inspecting a page
 
@@ -37,13 +47,25 @@ configuration that generated the result, including hidden-text overrides.
   the corresponding page extents, not a whole-document equivalence proof.
   Tile gutters are excluded from the counts. Both sides use identical
   raster-group dimensions in comparison mode, even for differently sized
-  pages; the cache checks the group layout before reusing a tile. Choose
+  pages; the cache checks the group layout before reusing a tile.
+  A separate bounded 48-tile comparison cache reuses the exact heatmap and
+  per-tile statistics while both immutable raster identities and page extents
+  match. Panning only recomputes new or changed tiles; statistics are still
+  accumulated over the current loaded tiles, not the cached history. Choose
   **Before** or **After** to control which paint tree is inspected by clicks.
   If either page is missing, the comparison explicitly reports it.
-- Drag to pan and scroll to zoom around the cursor. By default, clicks select
+- Drag to pan and scroll to zoom around the cursor. **Fit paint** centers
+  the selected paint's bounds in both registered panes without changing the
+  selection; **Fit** restores the whole-page view. By default, clicks select
   paints whose omission changes the composited pixel. Repeated clicks cycle
   through contributing paints. Disable **Visible contribution** for structural
-  geometry picking (including occluded or invisible paint).
+  geometry picking (including occluded or invisible paint). Visible picking
+  requires a displayed raster tile; structural picking can operate while
+  the raster is pending. Superseded object and paint requests are cancelled
+  before execution, and an in-flight paint probe stops between candidates.
+- Rendering failures are reported independently for each document and the
+  registered comparison, without overwriting the last optimizer/open/save
+  status. **Retry rendering** reissues the current viewport.
 - Object colors, geometry-only rendering, bounds and invisible text can be
   enabled independently.
 - Paint selection reveals the corresponding row and expands its ancestors.
@@ -53,12 +75,27 @@ configuration that generated the result, including hidden-text overrides.
   branching after Back discards the forward path. Selecting a filtered row
   preserves the filter. COS inspection is independent of page navigation,
   and replacing a document clears only the applicable object history.
+  **Incoming refs** finds all source indirect objects directly referencing the
+  selected object, including nested direct dictionaries and arrays and stream
+  dictionaries. It indexes the immutable source COS graph lazily without
+  decoding payloads or following cycles. Returning to fields or navigating
+  away cancels the scan, retaining completed work for subsequent queries.
+  Unreadable objects are reported separately, so partial results are not
+  presented as exhaustive. Clicking a referrer follows the normal COS history.
 - The Report tab shows exact input/output sizes and signed size change, a
   searchable schema-driven metric explorer, ranked stage timings, and full
   JSON. Metrics retain unambiguous JSON Pointer paths, including nested
   maps and arrays; zero, false, null and empty values can be revealed.
   Timing bars are relative to the slowest measured stage, not a sum of
-  possibly overlapping stage times. Search also filters hidden-text findings.
+  possibly overlapping stage times.
+- Hidden-text review shows both the configured optimizer action and its
+  separate heuristic recommendation, semantic category confidence, and
+  available glyph-bounds provenance. Filter configured keeps/removes or
+  explicit overrides; text search further narrows the rows. Bulk actions
+  apply only to the currently shown findings and can reset them to the
+  category policy. Counts update when the configuration changes in either
+  sidebar or through settings import. Configured actions are requested
+  edits, not a guarantee of edit admissibility or other optimization effects.
 - Browse all interpreted decoded streams from the Source tab, with stream
   identity, byte length, and navigation between streams. Find next/previous
   searches exact decoded bytes (case-sensitive literal UTF-8 text or
@@ -102,4 +139,6 @@ Specify one or more PDF paths, optionally suffixed with a one-based page number.
 The benchmark emits JSON lines with open and inspection times, viewport rendering
 at 1, 4 and 16 pixels per PDF point, cached retrieval, panning, full-raster versus
 single-pixel picking and raster comparisons against individually rendered tiles.
+Reports also include cold, warm and panned identical-raster comparison timing
+(with uncached panning as a reference).
 Timings exclude native presentation and UI layout.

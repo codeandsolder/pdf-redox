@@ -1,7 +1,10 @@
+mod backlinks;
 mod camera;
 mod config_editor;
 mod content_view;
+mod hidden_review;
 mod report_view;
+mod session_io;
 mod state;
 mod tiles;
 mod ui;

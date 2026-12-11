@@ -2,12 +2,13 @@ use crate::{
     camera::Camera,
     config_editor::{Field, FieldKey, FieldValue, Preset},
     content_view::SearchDirection,
+    hidden_review::HiddenFilter,
     report_view::ReportMode,
-    state::{ComparisonMode, State, Tab, object_name},
+    state::{BacklinkView, ComparisonMode, State, Tab, object_name},
     worker::{RenderedPage, Side},
 };
-use pdf_redox::config_schema::HIDDEN_CATEGORIES;
 use pdf_redox::inspection::PaintKind;
+use pdf_redox::{HiddenTextAction, config_schema::HIDDEN_CATEGORIES};
 use std::path::PathBuf;
 use yarugc_app::{
     AnyWidgetView, Color, WidgetView,
@@ -312,6 +313,8 @@ fn toolbar(s: &State) -> impl WidgetView<State> + use<> {
                 s.camera = Camera::default();
                 s.schedule();
             }),
+            text_button("Fit paint", State::focus_selection)
+                .disabled(s.selected_bounds().is_none()),
         )),
         flex_row((
             label("View"),
@@ -487,7 +490,27 @@ fn config_panel(s: &State) -> impl WidgetView<State> + use<> {
     })
     .collect::<Vec<_>>();
     let second_presets = presets.split_off(2);
-    let mut fields: Vec<View> = Vec::new();
+    let mut fields: Vec<View> = vec![
+        label("Settings JSON").boxed(),
+        text_input(s.settings_path.clone(), |s: &mut State, path| {
+            s.settings_path = path;
+        })
+        .boxed(),
+        flex_row((
+            text_button("Load", State::load_settings)
+                .disabled(s.busy || s.settings_path.trim().is_empty())
+                .flex(1.0),
+            text_button("Save draft", |s: &mut State| s.save_settings(false))
+                .disabled(s.busy || s.settings_path.trim().is_empty())
+                .flex(1.0),
+        ))
+        .boxed(),
+        text_button("Save result settings", |s: &mut State| {
+            s.save_settings(true);
+        })
+        .disabled(s.busy || s.settings_path.trim().is_empty() || !s.has_result_config())
+        .boxed(),
+    ];
     let mut group = "";
     let mut all_fields = s.config.fields();
     all_fields.sort_by_key(|field| field.meta.group);
@@ -591,6 +614,48 @@ fn detail_row(s: &mut State, index: usize) -> View {
     }
 }
 
+fn backlink_row(s: &mut State, index: usize) -> View {
+    let BacklinkView::Ready(result) = &s.backlinks else {
+        return label("").boxed();
+    };
+    let Some(&id) = result.owners.get(index) else {
+        return label("").boxed();
+    };
+    text_button(object_name(id), move |s: &mut State| s.select_object(id)).boxed()
+}
+
+fn object_detail_body(s: &State, entries: usize) -> View {
+    match &s.backlinks {
+        BacklinkView::Closed => virtual_scroll(entries, detail_row)
+            .extent_revision(s.revision)
+            .boxed(),
+        BacklinkView::Loading => prose("Indexing incoming references in source objects…").boxed(),
+        BacklinkView::Failed(error) => flex_col((
+            prose(format!("Reference inspection failed: {error}")),
+            text_button("Retry", State::show_backlinks),
+        ))
+        .boxed(),
+        BacklinkView::Ready(result) => flex_col((
+            prose(format!(
+                "{} referring objects · {} examined objects",
+                result.owners.len(),
+                result.scanned
+            )),
+            (result.unreadable != 0).then(|| {
+                prose(format!(
+                    "{} unreadable objects · reference results may be incomplete",
+                    result.unreadable
+                ))
+            }),
+            (result.owners.is_empty()).then(|| prose("No incoming references found.")),
+            virtual_scroll(result.owners.len(), backlink_row)
+                .extent_revision(s.revision)
+                .flex(1.0),
+        ))
+        .boxed(),
+    }
+}
+
 fn detail(s: &State) -> View {
     if s.tab == Tab::Objects {
         if let Some(d) = &s.details {
@@ -602,9 +667,16 @@ fn detail(s: &State) -> View {
                     d.encoded_bytes
                         .map_or_else(String::new, |n| format!(" · {n} encoded bytes"))
                 )),
-                virtual_scroll(d.entries.len(), detail_row)
-                    .extent_revision(s.revision)
-                    .flex(1.0),
+                flex_row((
+                    text_button("Fields", State::close_backlinks)
+                        .disabled(matches!(s.backlinks, BacklinkView::Closed))
+                        .flex(1.0),
+                    text_button("Incoming refs", State::show_backlinks)
+                        .disabled(!matches!(s.backlinks, BacklinkView::Closed))
+                        .flex(1.0),
+                ))
+                .gap(3.px()),
+                object_detail_body(s, d.entries.len()).flex(1.0),
             ))
             .boxed();
         }
@@ -687,8 +759,7 @@ fn detail(s: &State) -> View {
 }
 
 fn hidden_row(s: &mut State, index: usize) -> View {
-    use pdf_redox::HiddenTextAction;
-    let Some(&index) = s.hidden_rows.get(index) else {
+    let Some(&index) = s.hidden_review.rows.get(index) else {
         return label("").boxed();
     };
     let Some(finding) = s.hidden.get(index) else {
@@ -696,6 +767,7 @@ fn hidden_row(s: &mut State, index: usize) -> View {
     };
     let id = finding.id.clone();
     let decision = s.config.override_for(&id);
+    let action = s.config.hidden_policy().action_for(finding);
     let keep = id.clone();
     let remove = id.clone();
     let label_text = if finding.text.is_empty() {
@@ -710,9 +782,25 @@ fn hidden_row(s: &mut State, index: usize) -> View {
         ),
         prose(label_text),
         prose(format!(
-            "{:?} · recommendation: {:?}",
-            finding.mechanism, finding.suggested_action
+            "{:?} · category confidence {:.0}%",
+            finding.mechanism,
+            finding.confidence * 100.0
         )),
+        prose(format!(
+            "Configured: {action:?} ({}) · recommended: {:?}",
+            if decision.is_some() {
+                "override"
+            } else {
+                "category policy"
+            },
+            finding.suggested_action
+        )),
+        finding.bounds.map(|bounds| {
+            prose(format!(
+                "PDF-space bounds: {:.2}, {:.2} – {:.2}, {:.2} pt · {:?}",
+                bounds.x0, bounds.y0, bounds.x1, bounds.y1, finding.bounds_kind
+            ))
+        }),
         flex_row((
             text_button("Default", move |s: &mut State| {
                 s.config.override_action(&id, None);
@@ -729,6 +817,74 @@ fn hidden_row(s: &mut State, index: usize) -> View {
             })
             .disabled(decision == Some(HiddenTextAction::Remove)),
         )),
+    ))
+    .gap(3.px())
+    .boxed()
+}
+
+fn hidden_panel(s: &State) -> View {
+    if !s.hidden_scanned {
+        return flex_col((
+            prose(if s.docs[Side::Before.index()].is_none() {
+                "Open an original PDF to analyze hidden text."
+            } else {
+                "Analyze the original PDF to review hidden-text findings."
+            }),
+            text_button("Analyze original", State::review_hidden)
+                .disabled(s.busy || s.docs[Side::Before.index()].is_none()),
+        ))
+        .boxed();
+    }
+    if s.hidden.is_empty() {
+        return prose("The analysis returned no hidden-text findings.").boxed();
+    }
+    let review = &s.hidden_review;
+    let generation = review.generation;
+    let counts = review.counts;
+    let shown = review.rows.len();
+    let filter_button = |name, filter| {
+        text_button(name, move |s: &mut State| s.set_hidden_filter(filter))
+            .disabled(review.filter == filter)
+            .flex(1.0)
+    };
+    flex_col((
+        prose(format!(
+            "Configured: {} keep · {} remove",
+            counts.keep, counts.remove
+        )),
+        prose(format!(
+            "{} overrides · {} differ from recommendation",
+            counts.overridden, counts.differs_from_recommendation
+        )),
+        flex_row((
+            filter_button("All", HiddenFilter::All),
+            filter_button("Keep", HiddenFilter::Configured(HiddenTextAction::Keep)),
+            filter_button("Remove", HiddenFilter::Configured(HiddenTextAction::Remove)),
+            filter_button("Overrides", HiddenFilter::Overridden),
+        ))
+        .gap(3.px()),
+        label(format!("Apply to {shown} shown findings")),
+        flex_row((
+            text_button("Keep shown", move |s: &mut State| {
+                s.override_shown_hidden(Some(HiddenTextAction::Keep), generation);
+            })
+            .disabled(shown == 0)
+            .flex(1.0),
+            text_button("Remove shown", move |s: &mut State| {
+                s.override_shown_hidden(Some(HiddenTextAction::Remove), generation);
+            })
+            .disabled(shown == 0)
+            .flex(1.0),
+        ))
+        .gap(3.px()),
+        text_button("Reset shown to category policy", move |s: &mut State| {
+            s.override_shown_hidden(None, generation);
+        })
+        .disabled(shown == 0),
+        (shown == 0).then(|| prose("No findings match the selected filter.")),
+        virtual_scroll(shown, hidden_row)
+            .extent_revision(s.revision)
+            .flex(1.0),
     ))
     .gap(3.px())
     .boxed()
@@ -869,6 +1025,11 @@ fn report_panel(s: &State) -> View {
             report.input_bytes, report.output_bytes
         )),
         label(report.size_change()),
+        text_input(s.report_path.clone(), |s: &mut State, path| {
+            s.report_path = path;
+        }),
+        text_button("Save complete report JSON", State::save_report)
+            .disabled(s.busy || s.report_path.trim().is_empty()),
         flex_row((
             text_button("Metrics", |s: &mut State| {
                 s.set_report_mode(ReportMode::Metrics);
@@ -918,9 +1079,7 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
             .extent_revision(s.revision)
             .boxed(),
         Tab::Content => content_panel(s),
-        Tab::Hidden => virtual_scroll(s.hidden_rows.len(), hidden_row)
-            .extent_revision(s.revision)
-            .boxed(),
+        Tab::Hidden => hidden_panel(s),
         Tab::Report => report_panel(s),
     };
     let catalog = s.docs[s.active.index()].as_ref().map(|d| d.catalog);
@@ -941,7 +1100,7 @@ fn inspect_panel(s: &State) -> impl WidgetView<State> + use<> {
         let matches = match s.tab {
             Tab::Paint => s.rows.len(),
             Tab::Objects => s.object_rows.len(),
-            Tab::Hidden => s.hidden_rows.len(),
+            Tab::Hidden => s.hidden_review.rows.len(),
             Tab::Report => s.report_rows.len(),
             Tab::Content => 0,
         };
@@ -1044,6 +1203,8 @@ fn difference_footer(s: &State) -> impl WidgetView<State> + use<> {
             "Loaded tiles: {overlap} · {} before-only · {} after-only",
             stats.before_only, stats.after_only
         )
+    } else if s.render_errors().is_some() {
+        "Comparison unavailable · see render diagnostics".to_owned()
     } else {
         "Comparison raster unavailable".to_owned()
     };
@@ -1104,8 +1265,24 @@ fn canvas_panel(s: &State) -> impl WidgetView<State> + use<> {
     } else {
         label(pane_title(s.active)).boxed()
     };
+    let mut diagnostics: Vec<View> = Vec::new();
+    if let Some(errors) = s.render_errors() {
+        for side in [Side::Before, Side::After] {
+            if let Some(error) = &errors.pages[side.index()] {
+                diagnostics.push(prose(format!("{side:?} render failed: {error}")).boxed());
+            }
+        }
+        if let Some(error) = &errors.comparison {
+            diagnostics.push(prose(format!("Comparison failed: {error}")).boxed());
+        }
+    }
     flex_col((
-        heading,
+        flex_row((
+            heading.flex(1.0),
+            s.render_errors()
+                .map(|_| text_button("Retry rendering", State::retry_render)),
+        )),
+        (!diagnostics.is_empty()).then(|| flex_col(diagnostics).gap(2.px())),
         canvas(|s: &mut State, ctx, scene, size| {
             let device_scale = ctx.scale_factor();
             draw(
@@ -1146,6 +1323,7 @@ fn workspace_footer(s: &State) -> View {
 }
 
 pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
+    s.sync_hidden_review();
     let summary = [Side::Before, Side::After]
         .into_iter()
         .map(|side| {

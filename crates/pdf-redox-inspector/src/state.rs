@@ -1,15 +1,19 @@
 use crate::tiles;
 use crate::{
+    backlinks::Backlinks,
     camera::{Camera, Pane},
     config_editor::ConfigEditor,
     content_view::{ContentView, SearchDirection},
+    hidden_review::{HiddenFilter, HiddenReview},
     report_view::{ReportMode, ReportView},
     worker::{
-        DocumentInfo, PickRequest, RenderKey, RenderedPage, Reply, Request, Side,
-        difference::RenderedDifference,
+        DocumentInfo, InteractionTicket, PickRequest, RenderErrors, RenderKey, RenderedPage, Reply,
+        Request, Side, difference::RenderedDifference,
     },
 };
-use pdf_redox::{Config, HiddenTextFinding, ObjectId, cos_inspection::CosInspection};
+use pdf_redox::{
+    Config, HiddenTextAction, HiddenTextFinding, ObjectId, cos_inspection::CosInspection,
+};
 use std::{collections::BTreeSet, path::PathBuf};
 use tokio::{
     runtime::Handle,
@@ -88,7 +92,7 @@ pub struct State {
     pub bounds: bool,
     pub invisible: bool,
     pub visible_pick: bool,
-    pick_ticket: u64,
+    pick_ticket: InteractionTicket,
     pub hidden: Vec<HiddenTextFinding>,
     pub hidden_scanned: bool,
     pending_hidden: Option<usize>,
@@ -96,6 +100,8 @@ pub struct State {
     pub config_query: String,
     pub open_path: String,
     pub save_path: String,
+    pub settings_path: String,
+    pub report_path: String,
     pub page_input: String,
     pub show_config: bool,
     pub show_inspector: bool,
@@ -103,18 +109,22 @@ pub struct State {
     pub busy: bool,
     rendering: Option<RenderKey>,
     rendered: Option<RenderKey>,
+    render_errors: RenderErrors,
     pub tab: Tab,
     pub selection: Option<usize>,
     pub object: Option<ObjectId>,
     object_history: [ObjectHistory; 2],
-    object_ticket: u64,
+    object_ticket: InteractionTicket,
     pub object_error: Option<String>,
     pub details: Option<CosInspection>,
+    pub backlinks: BacklinkView,
+    backlink_ticket: InteractionTicket,
     pub content: Option<ContentView>,
     pub collapsed: BTreeSet<usize>,
     pub rows: Vec<(usize, usize)>,
     pub object_rows: Vec<ObjectId>,
-    pub hidden_rows: Vec<usize>,
+    pub hidden_review: HiddenReview,
+    hidden_review_revision: u64,
     pub report_rows: Vec<usize>,
     pub query: String,
     pub jump: Option<usize>,
@@ -151,7 +161,7 @@ impl State {
             bounds: false,
             invisible: false,
             visible_pick: true,
-            pick_ticket: 0,
+            pick_ticket: InteractionTicket::default(),
             hidden: Vec::new(),
             hidden_scanned: false,
             pending_hidden: None,
@@ -159,6 +169,8 @@ impl State {
             config_query: String::new(),
             open_path: String::new(),
             save_path: String::new(),
+            settings_path: String::new(),
+            report_path: String::new(),
             page_input: String::new(),
             show_config: true,
             show_inspector: true,
@@ -166,18 +178,22 @@ impl State {
             busy: false,
             rendering: None,
             rendered: None,
+            render_errors: RenderErrors::default(),
             tab: Tab::Paint,
             selection: None,
             object: None,
             object_history: std::array::from_fn(|_| ObjectHistory::default()),
-            object_ticket: 0,
+            object_ticket: InteractionTicket::default(),
             object_error: None,
             details: None,
+            backlinks: BacklinkView::Closed,
+            backlink_ticket: InteractionTicket::default(),
             content: None,
             collapsed: BTreeSet::new(),
             rows: Vec::new(),
             object_rows: Vec::new(),
-            hidden_rows: Vec::new(),
+            hidden_review: HiddenReview::default(),
+            hidden_review_revision: 0,
             report_rows: Vec::new(),
             query: String::new(),
             jump: None,
@@ -205,6 +221,7 @@ impl State {
         if self.busy {
             return;
         }
+        self.cancel_backlink_scan();
         self.status = format!("Opening {}…", path.display());
         self.busy = self.send(Request::Open(side, path));
     }
@@ -215,6 +232,7 @@ impl State {
         }
         match self.config.config() {
             Ok(config) => {
+                self.cancel_backlink_scan();
                 "Optimizing…".clone_into(&mut self.status);
                 self.busy = self.send(Request::Optimize(Box::new(config)));
             }
@@ -250,6 +268,54 @@ impl State {
             "Saving optimized document…".clone_into(&mut self.status);
             self.busy = self.send(Request::Save(PathBuf::from(&self.save_path)));
         }
+    }
+
+    pub fn load_settings(&mut self) {
+        if self.busy || self.settings_path.trim().is_empty() {
+            return;
+        }
+        let path = PathBuf::from(&self.settings_path);
+        self.status = format!("Loading settings from {}…", path.display());
+        self.busy = self.send(Request::LoadSettings(path, self.config.revision()));
+    }
+
+    pub const fn has_result_config(&self) -> bool {
+        self.result_config.is_some()
+    }
+
+    pub fn save_settings(&mut self, result: bool) {
+        if self.busy || self.settings_path.trim().is_empty() {
+            return;
+        }
+        let config = if result {
+            self.result_config
+                .as_deref()
+                .cloned()
+                .ok_or_else(|| "No generated result settings".to_owned())
+        } else {
+            self.config.config()
+        };
+        match config {
+            Ok(config) => {
+                let path = PathBuf::from(&self.settings_path);
+                self.status = format!("Saving settings to {}…", path.display());
+                self.busy = self.send(Request::SaveSettings(path, Box::new(config)));
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    pub fn save_report(&mut self) {
+        if self.busy || self.report_path.trim().is_empty() {
+            return;
+        }
+        let Some(report) = &self.report else {
+            return;
+        };
+        let path = PathBuf::from(&self.report_path);
+        let lines = report.json.clone();
+        self.status = format!("Saving complete report to {}…", path.display());
+        self.busy = self.send(Request::SaveReport(path, lines));
     }
 
     pub fn count(&self) -> usize {
@@ -290,6 +356,18 @@ impl State {
 
     pub const fn render_pending(&self) -> bool {
         self.rendering.is_some()
+    }
+
+    pub fn render_errors(&self) -> Option<&RenderErrors> {
+        (!self.busy && !self.render_pending() && !self.render_errors.is_empty())
+            .then_some(&self.render_errors)
+    }
+
+    pub fn retry_render(&mut self) {
+        if self.render_errors().is_some() {
+            self.rendered = None;
+            self.schedule();
+        }
     }
 
     pub fn display_status(&self) -> String {
@@ -394,8 +472,8 @@ impl State {
 
     /// Any newer explicit selection supersedes asynchronous paint and
     /// hidden-source reveals, regardless of which inspector tab is active.
-    const fn supersede_selection(&mut self) {
-        self.pick_ticket = self.pick_ticket.wrapping_add(1);
+    fn supersede_selection(&mut self) {
+        self.pick_ticket.supersede();
         self.pending_hidden = None;
     }
 
@@ -407,8 +485,39 @@ impl State {
         self.jump = None;
     }
 
+    pub fn close_backlinks(&mut self) {
+        if !matches!(self.backlinks, BacklinkView::Closed) {
+            self.backlink_ticket.supersede();
+            self.backlinks = BacklinkView::Closed;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn cancel_backlink_scan(&mut self) {
+        if matches!(self.backlinks, BacklinkView::Loading) {
+            self.close_backlinks();
+        }
+    }
+
+    pub fn show_backlinks(&mut self) {
+        let Some(id) = self.object.filter(|_| self.tab == Tab::Objects) else {
+            return;
+        };
+        self.backlink_ticket.supersede();
+        self.backlinks = BacklinkView::Loading;
+        if !self.send(Request::Backlinks(
+            self.backlink_ticket.clone(),
+            self.active,
+            id,
+        )) {
+            self.backlinks = BacklinkView::Failed(self.status.clone());
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn clear_object_selection(&mut self) {
-        self.object_ticket = self.object_ticket.wrapping_add(1);
+        self.close_backlinks();
+        self.object_ticket.supersede();
         self.object = None;
         self.details = None;
         self.object_error = None;
@@ -422,7 +531,7 @@ impl State {
     pub fn refresh(&mut self) {
         self.rows.clear();
         self.object_rows.clear();
-        self.hidden_rows.clear();
+        self.hidden_review.rows.clear();
         self.report_rows.clear();
         let query = self.query.to_lowercase();
         let query = query.trim();
@@ -458,23 +567,9 @@ impl State {
                 }));
         }
         if self.tab == Tab::Hidden {
-            self.hidden_rows
-                .extend(self.hidden.iter().enumerate().filter_map(|(i, finding)| {
-                    (query.is_empty()
-                        || format!(
-                            "page {} {:?} {:?} {:?} {} {} {}",
-                            finding.page_number,
-                            finding.category,
-                            finding.mechanism,
-                            finding.suggested_action,
-                            finding.text,
-                            finding.raw_hex,
-                            finding.id
-                        )
-                        .to_lowercase()
-                        .contains(query))
-                    .then_some(i)
-                }));
+            self.hidden_review
+                .refresh(&self.hidden, self.config.hidden_policy(), query);
+            self.hidden_review_revision = self.config.revision();
         }
         if self.tab == Tab::Report
             && let Some(report) = &self.report
@@ -511,6 +606,7 @@ impl State {
 
     pub fn select_paint(&mut self, id: usize, reveal: bool) {
         self.supersede_selection();
+        self.cancel_backlink_scan();
         let Some(page) = &self.pages[self.active.index()] else {
             return;
         };
@@ -578,12 +674,13 @@ impl State {
     }
 
     fn display_object(&mut self, id: ObjectId, reveal: bool) {
+        self.close_backlinks();
         self.supersede_selection();
         self.tab = Tab::Objects;
         self.object = Some(id);
         self.details = None;
         self.object_error = None;
-        self.object_ticket = self.object_ticket.wrapping_add(1);
+        self.object_ticket.supersede();
         if reveal {
             self.query.clear();
         }
@@ -596,13 +693,16 @@ impl State {
         if reveal {
             self.jump_revision = self.jump_revision.wrapping_add(1);
         }
-        if !self.send(Request::Object(self.object_ticket, self.active, id)) {
+        if !self.send(Request::Object(self.object_ticket.clone(), self.active, id)) {
             self.object_error = Some(self.status.clone());
         }
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
         self.supersede_selection();
+        if tab != Tab::Objects {
+            self.cancel_backlink_scan();
+        }
         self.tab = tab;
         self.query.clear();
         self.jump = None;
@@ -713,6 +813,44 @@ impl State {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Configuration changes originate in either sidebar, including imports
+    /// and preset restoration. Refresh policy-derived rows before drawing.
+    pub fn sync_hidden_review(&mut self) {
+        if self.tab == Tab::Hidden && self.hidden_review_revision != self.config.revision() {
+            self.refresh();
+        }
+    }
+
+    pub fn set_hidden_filter(&mut self, filter: HiddenFilter) {
+        self.hidden_review.filter = filter;
+        self.refresh();
+    }
+
+    pub fn override_shown_hidden(&mut self, action: Option<HiddenTextAction>, generation: u64) {
+        if self.tab != Tab::Hidden {
+            return;
+        }
+        // A delayed button event must never apply a previously displayed
+        // count to a newly filtered set or a replacement document.
+        if self.hidden_review.generation != generation
+            || self.hidden_review_revision != self.config.revision()
+        {
+            self.sync_hidden_review();
+            "Hidden-text selection changed; review the current rows and apply again"
+                .clone_into(&mut self.status);
+            return;
+        }
+        let findings = &self.hidden;
+        self.config.override_actions(
+            self.hidden_review
+                .rows
+                .iter()
+                .filter_map(|&index| findings.get(index).map(|finding| finding.id.as_str())),
+            action,
+        );
+        self.refresh();
+    }
+
     pub fn review_hidden(&mut self) {
         self.set_tab(Tab::Hidden);
         if !self.hidden_scanned && !self.busy && self.docs[0].is_some() {
@@ -796,6 +934,7 @@ impl State {
         match event {
             CanvasInput::Click(point) => {
                 self.supersede_selection();
+                self.cancel_backlink_scan();
                 let side = if self.mode == ComparisonMode::Split {
                     if point.x < self.canvas_size.width / 2.0 {
                         Side::Before
@@ -813,25 +952,29 @@ impl State {
                     return;
                 };
                 let point = viewport.transform.inverse() * point;
+                if !page.inspection.extent.contains(point) {
+                    self.selection = None;
+                    return;
+                }
                 let difference = self.mode == ComparisonMode::Difference;
                 let invisible = !difference && self.invisible;
                 if self.visible_pick && !invisible && (difference || !self.geometry_only) {
-                    let tile = page
+                    // A loaded inspection is not evidence that a raster was
+                    // displayed. Do not select a paint through a blank tile
+                    // while a new viewport or comparison is being rendered.
+                    if difference && self.difference.is_none() {
+                        return;
+                    }
+                    let Some((tile, _)) = page
                         .tiles
                         .iter()
                         .find(|(key, _)| key.rect().contains(point))
-                        .map_or_else(
-                            || {
-                                tiles::TileKey::at(
-                                    self.page,
-                                    viewport.scale * self.device_scale,
-                                    point,
-                                )
-                            },
-                            |(key, _)| *key,
-                        );
+                    else {
+                        return;
+                    };
+                    let tile = *tile;
                     self.send(Request::Pick(PickRequest {
-                        ticket: self.pick_ticket,
+                        ticket: self.pick_ticket.clone(),
                         side,
                         tile,
                         sampling_extent: page.sampling_extent,
@@ -879,6 +1022,25 @@ impl State {
         }
     }
 
+    pub fn selected_bounds(&self) -> Option<Rect> {
+        self.pages[self.active.index()]
+            .as_ref()?
+            .inspection
+            .nodes
+            .get(self.selection?)?
+            .bounds
+            .filter(Rect::is_finite)
+    }
+
+    pub fn focus_selection(&mut self) {
+        if let (Some(bounds), Some(pane)) = (self.selected_bounds(), self.pane(self.active)) {
+            let extent = self.extent();
+            if self.camera.focus(bounds, pane, extent) {
+                self.schedule();
+            }
+        }
+    }
+
     pub fn zoom(&mut self, factor: f64) {
         if let Some(pane) = self.pane(self.active) {
             self.camera.zoom_at(factor, pane.rect.center(), pane);
@@ -890,6 +1052,7 @@ impl State {
         self.pages = [None, None];
         self.difference = None;
         self.rendered = None;
+        self.render_errors = RenderErrors::default();
         self.clear_page_selection();
         self.refresh();
     }
@@ -922,11 +1085,16 @@ impl State {
             self.hidden_scanned = false;
             self.config.clear_overrides();
             self.page = 0;
-            self.save_path = info.path.as_ref().map_or_else(String::new, |path| {
-                path.with_extension("optimized.pdf")
-                    .to_string_lossy()
-                    .into_owned()
-            });
+            let suggested_path = |extension: &str| {
+                info.path.as_ref().map_or_else(String::new, |path| {
+                    path.with_extension(extension)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            };
+            self.save_path = suggested_path("optimized.pdf");
+            self.settings_path = suggested_path("settings.json");
+            self.report_path = suggested_path("report.json");
             self.camera = Camera::default();
         }
         if let Some(path) = &info.path {
@@ -944,6 +1112,40 @@ impl State {
             && let Some(path) = self.initial_after.take()
         {
             self.open(Side::After, path);
+        }
+    }
+
+    fn receive_render(&mut self, key: RenderKey, result: crate::worker::RenderResult) {
+        self.rendering = None;
+        let crate::worker::RenderResult {
+            pages,
+            difference,
+            errors,
+        } = result;
+        if key.page == self.page {
+            let active = self.active.index();
+            let changed = match (&self.pages[active], &pages[active]) {
+                (Some(old), Some(new)) => !std::sync::Arc::ptr_eq(&old.inspection, &new.inspection),
+                (None, None) => false,
+                _ => true,
+            };
+            self.pages = pages;
+            self.difference = if self.mode == ComparisonMode::Difference {
+                difference
+            } else {
+                None
+            };
+            self.rendered = Some(key);
+            self.render_errors = errors;
+            if changed {
+                self.refresh();
+            }
+            // Resolve an explicit hidden-source reveal before any
+            // automatic source-tab initialization can supersede it.
+            self.apply_hidden_reveal();
+            if self.pending_hidden.is_none() && self.tab == Tab::Content && self.content.is_none() {
+                self.browse_content(0);
+            }
         }
     }
 
@@ -969,56 +1171,26 @@ impl State {
                 };
                 self.invalidate();
             }
-            Reply::Rendered(key, result) => {
-                self.rendering = None;
-                let crate::worker::RenderResult {
-                    pages,
-                    difference,
-                    errors,
-                } = *result;
-                if key.page == self.page {
-                    let active = self.active.index();
-                    let changed = match (&self.pages[active], &pages[active]) {
-                        (Some(old), Some(new)) => {
-                            !std::sync::Arc::ptr_eq(&old.inspection, &new.inspection)
-                        }
-                        (None, None) => false,
-                        _ => true,
-                    };
-                    self.pages = pages;
-                    self.difference = if self.mode == ComparisonMode::Difference {
-                        difference
-                    } else {
-                        None
-                    };
-                    self.rendered = Some(key);
-                    if !errors.is_empty() {
-                        self.status = errors.join(" · ");
-                    }
-                    if changed {
-                        self.refresh();
-                    }
-                    // Resolve an explicit hidden-source reveal before any
-                    // automatic source-tab initialization can supersede it.
-                    self.apply_hidden_reveal();
-                    if self.pending_hidden.is_none()
-                        && self.tab == Tab::Content
-                        && self.content.is_none()
-                    {
-                        self.browse_content(0);
-                    }
-                }
-            }
+            Reply::Rendered(key, result) => self.receive_render(key, *result),
             Reply::Object(ticket, side, id, result) => {
-                if ticket == self.object_ticket && side == self.active && Some(id) == self.object {
+                if ticket.is_current() && side == self.active && Some(id) == self.object {
                     match result {
                         Ok(details) => self.details = Some(details),
                         Err(error) => self.object_error = Some(error),
                     }
                 }
             }
+            Reply::Backlinks(ticket, side, id, result) => {
+                if ticket.is_current() && side == self.active && Some(id) == self.object {
+                    self.backlinks = match result {
+                        Ok(backlinks) => BacklinkView::Ready(backlinks),
+                        Err(error) => BacklinkView::Failed(error),
+                    };
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
             Reply::Picked(ticket, side, page, result) => {
-                if ticket == self.pick_ticket && side == self.active && page == self.page {
+                if ticket.is_current() && side == self.active && page == self.page {
                     match result {
                         Ok(Some(id)) => self.select_paint(id, true),
                         Ok(None) => {
@@ -1044,6 +1216,16 @@ impl State {
                 self.busy = false;
                 self.status = format!("Wrote {}", path.display());
             }
+            Reply::SettingsLoaded(path, revision, config) => {
+                self.busy = false;
+                if revision == self.config.revision() {
+                    self.config.replace(*config);
+                    self.status = format!("Loaded settings from {}", path.display());
+                } else {
+                    "Settings changed while loading; load again to replace the current draft"
+                        .clone_into(&mut self.status);
+                }
+            }
             Reply::Failed(error) => {
                 self.busy = false;
                 self.status = error;
@@ -1051,6 +1233,13 @@ impl State {
         }
         self.schedule();
     }
+}
+
+pub enum BacklinkView {
+    Closed,
+    Loading,
+    Ready(Backlinks),
+    Failed(String),
 }
 
 pub fn object_name(id: ObjectId) -> String {
@@ -1140,6 +1329,200 @@ mod tests {
         assert!(!state.can_restore_result_config());
         state.receive(Reply::Opened(Side::Before, document("new.pdf", 1)));
         assert_eq!(state.result_config_status(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_review_filters_configured_actions_and_bulk_edits_only_displayed_findings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::hidden_review::HiddenCounts;
+        use pdf_redox::{HiddenTextCategory, HiddenTextMechanism};
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let finding = |page, index, category, text: &str, suggested_action| HiddenTextFinding {
+            id: format!("p{page}-o{index}"),
+            page_number: page,
+            operator_index: index,
+            mechanism: HiddenTextMechanism::RenderingModeInvisible,
+            category,
+            suggested_action,
+            text: text.to_owned(),
+            raw_hex: String::new(),
+            bounds: None,
+            bounds_kind: None,
+            confidence: 0.9,
+            artifact: false,
+        };
+        state.hidden = vec![
+            finding(
+                1,
+                0,
+                HiddenTextCategory::LikelyRedactionLeak,
+                "secret alpha",
+                HiddenTextAction::Remove,
+            ),
+            finding(
+                1,
+                1,
+                HiddenTextCategory::LikelyRedactionLeak,
+                "secret beta",
+                HiddenTextAction::Remove,
+            ),
+            finding(
+                2,
+                0,
+                HiddenTextCategory::OcrOverlay,
+                "searchable text",
+                HiddenTextAction::Keep,
+            ),
+        ];
+        state.set_tab(Tab::Hidden);
+        assert_eq!(
+            state.hidden_review.counts,
+            HiddenCounts {
+                keep: 3,
+                remove: 0,
+                overridden: 0,
+                differs_from_recommendation: 2,
+            }
+        );
+        state
+            .config
+            .category(HiddenTextCategory::LikelyRedactionLeak, true);
+        state.sync_hidden_review();
+        state.set_hidden_filter(HiddenFilter::Configured(HiddenTextAction::Remove));
+        assert_eq!(state.hidden_review.rows, [0, 1]);
+        let both_shown = state.hidden_review.generation;
+        state.filter("alpha".to_owned());
+        assert_eq!(state.hidden_review.rows, [0]);
+        state.override_shown_hidden(Some(HiddenTextAction::Keep), both_shown);
+        assert!(state.config.override_for("p1-o0").is_none());
+        assert!(state.config.override_for("p1-o1").is_none());
+        state.override_shown_hidden(Some(HiddenTextAction::Keep), state.hidden_review.generation);
+        assert_eq!(state.hidden_review.rows, [] as [usize; 0]);
+        assert_eq!(
+            state.config.override_for("p1-o0"),
+            Some(HiddenTextAction::Keep)
+        );
+        assert_eq!(state.config.override_for("p1-o1"), None);
+        assert_eq!(state.config.override_for("p2-o0"), None);
+        state.filter(String::new());
+        state.set_hidden_filter(HiddenFilter::Overridden);
+        assert_eq!(state.hidden_review.rows, [0]);
+        assert_eq!(
+            state.hidden_review.counts,
+            HiddenCounts {
+                keep: 2,
+                remove: 1,
+                overridden: 1,
+                differs_from_recommendation: 1,
+            }
+        );
+        state.override_shown_hidden(None, state.hidden_review.generation);
+        assert_eq!(state.hidden_review.rows, [] as [usize; 0]);
+        state.set_hidden_filter(HiddenFilter::Configured(HiddenTextAction::Keep));
+        assert_eq!(state.hidden_review.rows, [2]);
+        Ok(())
+    }
+
+    #[test]
+    fn importing_settings_respects_edits_made_while_loading()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.settings_path = "preset.json".to_owned();
+        state.load_settings();
+        let Request::LoadSettings(path, revision) = rx.try_recv()? else {
+            return Err("expected settings load".into());
+        };
+        assert_eq!(path, std::path::Path::new("preset.json"));
+        state.config.number(
+            ("Raster layout", "max_reconstructed_pixels"),
+            "-1".to_owned(),
+        );
+        state.receive(Reply::SettingsLoaded(
+            path.clone(),
+            revision,
+            Box::new(Config::print()),
+        ));
+        assert!(
+            state.config.config().is_err(),
+            "new draft must survive old import"
+        );
+        assert!(!state.busy);
+        state.load_settings();
+        let Request::LoadSettings(_, revision) = rx.try_recv()? else {
+            return Err("expected second settings load".into());
+        };
+        state.receive(Reply::SettingsLoaded(
+            path,
+            revision,
+            Box::new(Config::print()),
+        ));
+        assert_eq!(state.config.config()?, Config::print());
+        assert!(!state.busy);
+        Ok(())
+    }
+
+    #[test]
+    fn exports_snapshot_the_requested_configuration_and_unfiltered_report()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.settings_path = "settings.json".to_owned();
+        state.report_path = "report.json".to_owned();
+        let original = Config::print();
+        state.result_config = Some(Box::new(original.clone()));
+        state.config.replace(Config::default());
+        state.save_settings(true);
+        let Request::SaveSettings(path, saved) = rx.try_recv()? else {
+            return Err("expected result settings export".into());
+        };
+        assert_eq!(path, std::path::Path::new("settings.json"));
+        assert_eq!(*saved, original);
+        state.receive(Reply::Saved(path));
+        state.save_settings(false);
+        let Request::SaveSettings(path, saved) = rx.try_recv()? else {
+            return Err("expected draft settings export".into());
+        };
+        assert_eq!(*saved, Config::default());
+        state.receive(Reply::Saved(path));
+        state.config.number(
+            ("Raster layout", "max_reconstructed_pixels"),
+            "-1".to_owned(),
+        );
+        state.save_settings(false);
+        assert!(rx.try_recv().is_err());
+        assert!(!state.busy);
+
+        let fixture = crate::worker::tests::fixture()?;
+        let (_, mut report) = pdf_redox::optimize_pdf(&fixture, &original)?;
+        // These representative measured timings lose a ULP in the default
+        // JSON parser; the exported report must preserve the original values.
+        report
+            .stage_timings_ms
+            .insert("round-trip precision".to_owned(), 0.110_780_999_999_999_99);
+        let view = ReportView::new(&report)?;
+        let expected = view.json.clone();
+        state.report = Some(view);
+        state.set_tab(Tab::Report);
+        state.filter("impossible report field xyz".to_owned());
+        assert_eq!(state.report_rows, [] as [usize; 0]);
+        state.save_report();
+        let Request::SaveReport(path, lines) = rx.try_recv()? else {
+            return Err("expected report export".into());
+        };
+        assert_eq!(path, std::path::Path::new("report.json"));
+        assert_eq!(lines, expected);
+        let serialized: serde_json::Value = serde_json::from_str(&lines.join("\n"))?;
+        assert_eq!(serialized, serde_json::to_value(&report)?);
         Ok(())
     }
 
@@ -1235,37 +1618,61 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn revisiting_a_page_during_another_render_reissues_the_lost_view()
-    -> Result<(), Box<dyn std::error::Error>> {
+    struct RenderFixture {
+        _runtime: tokio::runtime::Runtime,
+        state: State,
+        rx: tokio::sync::mpsc::UnboundedReceiver<Request>,
+    }
+
+    fn render_fixture() -> Result<RenderFixture, Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
         let (_, replies) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::new(runtime.handle().clone(), requests, replies);
         state.docs[0] = Some(document("original.pdf", 2));
         state.canvas_size = Size::new(1200.0, 800.0);
+        state.status = "Opened Before".to_owned();
         state.schedule();
-        let Request::Render(first) = rx.try_recv()? else {
-            return Err("expected first render".into());
-        };
-        let empty_result = || {
-            Box::new(crate::worker::RenderResult {
-                pages: [None, None],
-                difference: None,
-                errors: Vec::new(),
-            })
-        };
-        state.receive(Reply::Rendered(first.clone(), empty_result()));
+        Ok(RenderFixture {
+            _runtime: runtime,
+            state,
+            rx,
+        })
+    }
+
+    fn next_render(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
+    ) -> Result<RenderKey, Box<dyn std::error::Error>> {
+        match rx.try_recv()? {
+            Request::Render(key) => Ok(key),
+            _ => Err("expected render request".into()),
+        }
+    }
+
+    fn empty_render_result() -> Box<crate::worker::RenderResult> {
+        Box::new(crate::worker::RenderResult {
+            pages: [None, None],
+            difference: None,
+            errors: RenderErrors::default(),
+        })
+    }
+
+    #[test]
+    fn revisiting_a_page_during_another_render_reissues_the_lost_view()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let first = next_render(&mut rx)?;
+        state.receive(Reply::Rendered(first.clone(), empty_render_result()));
         state.go(1);
-        let Request::Render(second) = rx.try_recv()? else {
-            return Err("expected second render".into());
-        };
+        let second = next_render(&mut rx)?;
         assert_eq!(second.page, 1);
         state.go(0);
-        state.receive(Reply::Rendered(second, empty_result()));
-        let Request::Render(revisited) = rx.try_recv()? else {
-            return Err("expected replacement render".into());
-        };
+        state.receive(Reply::Rendered(second, empty_render_result()));
+        let revisited = next_render(&mut rx)?;
         assert_eq!(revisited, first);
         Ok(())
     }
@@ -1273,34 +1680,92 @@ mod tests {
     #[test]
     fn pending_render_status_tracks_current_page_and_restores_last_action()
     -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let first = next_render(&mut rx)?;
+        assert_eq!(state.display_status(), "Rendering page 1…");
+        state.go(1);
+        assert_eq!(state.display_status(), "Rendering page 2…");
+        state.receive(Reply::Rendered(first, empty_render_result()));
+        let second = next_render(&mut rx)?;
+        assert_eq!(second.page, 1);
+        state.receive(Reply::Rendered(second, empty_render_result()));
+        assert_eq!(state.display_status(), "Opened Before");
+        Ok(())
+    }
+
+    #[test]
+    fn render_diagnostics_are_page_scoped_and_retryable() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let first = next_render(&mut rx)?;
+        let failed = || {
+            Box::new(crate::worker::RenderResult {
+                pages: [None, None],
+                difference: None,
+                errors: RenderErrors {
+                    pages: [Some("invalid page dimensions".to_owned()), None],
+                    comparison: None,
+                },
+            })
+        };
+        state.receive(Reply::Rendered(first.clone(), failed()));
+        assert_eq!(
+            state
+                .render_errors()
+                .and_then(|errors| errors.pages[0].as_deref()),
+            Some("invalid page dimensions")
+        );
+        assert_eq!(state.display_status(), "Opened Before");
+        state.retry_render();
+        let retry = next_render(&mut rx)?;
+        assert_eq!(retry, first);
+        assert!(state.render_errors().is_none());
+        state.go(1);
+        state.receive(Reply::Rendered(retry, failed()));
+        let second = next_render(&mut rx)?;
+        assert_eq!(second.page, 1);
+        state.receive(Reply::Rendered(second, empty_render_result()));
+        assert!(state.render_errors().is_none());
+        assert_eq!(state.display_status(), "Opened Before");
+        Ok(())
+    }
+
+    #[test]
+    fn visible_picking_requires_a_displayed_raster_but_geometry_picking_does_not()
+    -> Result<(), Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (_, replies) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::new(runtime.handle().clone(), requests, replies);
-        state.docs[0] = Some(document("original.pdf", 2));
+        let mut rendered = crate::worker::tests::rendered_fixture()?;
+        let mut info = document("fixture.pdf", 1);
+        info.pages[0] = rendered.inspection.extent.size();
+        state.docs[0] = Some(info);
         state.canvas_size = Size::new(1200.0, 800.0);
-        state.status = "Opened Before".to_owned();
-        state.schedule();
-        let Request::Render(first) = rx.try_recv()? else {
-            return Err("expected first render".into());
-        };
-        assert_eq!(state.display_status(), "Rendering page 1…");
-        state.go(1);
-        assert_eq!(state.display_status(), "Rendering page 2…");
-        let empty_result = || {
-            Box::new(crate::worker::RenderResult {
-                pages: [None, None],
-                difference: None,
-                errors: Vec::new(),
-            })
-        };
-        state.receive(Reply::Rendered(first, empty_result()));
-        let Request::Render(second) = rx.try_recv()? else {
-            return Err("expected second render".into());
-        };
-        assert_eq!(second.page, 1);
-        state.receive(Reply::Rendered(second, empty_result()));
-        assert_eq!(state.display_status(), "Opened Before");
+        let point = state.pane(Side::Before).ok_or("missing pane")?.transform
+            * yarugc_app::kurbo::Point::new(25.0, 25.0);
+        let tiles = std::mem::take(&mut rendered.tiles);
+        state.pages[0] = Some(rendered);
+        state.input(CanvasInput::Click(point));
+        assert!(rx.try_recv().is_err());
+        assert!(state.selection.is_none());
+        state.geometry_only = true;
+        state.input(CanvasInput::Click(point));
+        assert!(state.selection.is_some());
+        assert!(rx.try_recv().is_err());
+        state.geometry_only = false;
+        let page = state.pages[0].as_mut().ok_or("missing page")?;
+        page.tiles = tiles;
+        state.input(CanvasInput::Click(point));
+        assert!(matches!(rx.try_recv()?, Request::Pick(_)));
         Ok(())
     }
 
@@ -1311,16 +1776,12 @@ mod tests {
         let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (_, replies) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::new(runtime.handle().clone(), requests, replies);
-        let source = pdf_redox::SourcePdf::from_bytes(crate::worker::tests::fixture()?)?;
-        let inspection = std::sync::Arc::new(source.inspect_page(0)?);
+        let rendered = crate::worker::tests::rendered_fixture()?;
+        let inspection = rendered.inspection.clone();
         let mut info = document("fixture.pdf", 1);
         info.pages[0] = inspection.extent.size();
         state.docs[0] = Some(info);
-        state.pages[0] = Some(RenderedPage {
-            inspection: inspection.clone(),
-            sampling_extent: inspection.extent,
-            tiles: Vec::new(),
-        });
+        state.pages[0] = Some(rendered);
         state.canvas_size = Size::new(1200.0, 800.0);
         state.browse_content(0);
         let point = state.pane(Side::Before).ok_or("missing pane")?.transform
@@ -1436,7 +1897,7 @@ mod tests {
                     None,
                 ],
                 difference: None,
-                errors: Vec::new(),
+                errors: RenderErrors::default(),
             }),
         ));
         assert!(state.tab == Tab::Report);
@@ -1447,12 +1908,71 @@ mod tests {
 
     fn next_object_request(
         requests: &mut UnboundedReceiver<Request>,
-    ) -> Result<(u64, Side, ObjectId), tokio::sync::mpsc::error::TryRecvError> {
+    ) -> Result<(InteractionTicket, Side, ObjectId), tokio::sync::mpsc::error::TryRecvError> {
         loop {
             if let Request::Object(ticket, side, id) = requests.try_recv()? {
                 return Ok((ticket, side, id));
             }
         }
+    }
+
+    #[test]
+    fn backlink_queries_are_cancelled_on_tab_or_object_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let id = ObjectId::new(1, 0);
+        let other = ObjectId::new(2, 0);
+        state.select_object(id);
+        let _ = next_object_request(&mut rx)?;
+        state.show_backlinks();
+        let Request::Backlinks(first, Side::Before, requested) = rx.try_recv()? else {
+            return Err("expected backlink query".into());
+        };
+        assert_eq!(requested, id);
+        state.set_tab(Tab::Paint);
+        assert!(!first.is_current());
+        assert!(matches!(state.backlinks, BacklinkView::Closed));
+
+        state.set_tab(Tab::Objects);
+        state.show_backlinks();
+        let Request::Backlinks(second, Side::Before, requested) = rx.try_recv()? else {
+            return Err("expected backlink query".into());
+        };
+        assert_eq!(requested, id);
+        state.select_object(other);
+        let _ = next_object_request(&mut rx)?;
+        assert!(!second.is_current());
+
+        state.show_backlinks();
+        let Request::Backlinks(third, Side::Before, requested) = rx.try_recv()? else {
+            return Err("expected backlink query".into());
+        };
+        assert_eq!(requested, other);
+        state.receive(Reply::Backlinks(
+            second,
+            Side::Before,
+            id,
+            Err("stale".to_owned()),
+        ));
+        assert!(matches!(state.backlinks, BacklinkView::Loading));
+        state.receive(Reply::Backlinks(
+            third,
+            Side::Before,
+            other,
+            Ok(Backlinks {
+                owners: vec![id],
+                unreadable: 0,
+                scanned: 2,
+            }),
+        ));
+        assert!(matches!(&state.backlinks, BacklinkView::Ready(result) if result.owners == [id]));
+        state.select_object(id);
+        assert!(matches!(state.backlinks, BacklinkView::Closed));
+        assert!(state.can_previous_object());
+        Ok(())
     }
 
     #[test]
