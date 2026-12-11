@@ -47,8 +47,10 @@ pub struct MicrostrokeRasterStats {
     pub ccitt_images: usize,
     /// Number of generated images encoded with Flate.
     pub flate_images: usize,
-    /// Estimated encoded bytes saved relative to the equivalent Flate representation.
-    pub estimated_flate_bytes_saved: usize,
+    /// Decoded content bytes on affected pages before representation normalization.
+    pub source_content_bytes: usize,
+    /// Decoded content bytes on those pages immediately after normalization.
+    pub rewritten_content_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -995,12 +997,11 @@ struct Candidate {
     data: Vec<u8>,
     codec: BilevelCodec,
     strokes: usize,
-    estimated_encoded_gain: usize,
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "candidate discovery, encoded-cost gating, and document rewrites form one ordered optimization pass"
+    reason = "candidate discovery, raster representation selection, and document rewrites form one ordered optimization pass"
 )]
 pub fn rasterize_pathological_microstrokes(
     document: &mut EditDocument,
@@ -1044,43 +1045,32 @@ pub fn rasterize_pathological_microstrokes(
             };
             let name = next_image_name(&mut name_index, &mut occupied);
             let mut chosen: Option<(BilevelImagePayload, Vec<u8>, usize)> = None;
-            let mut local_before = None;
             for sample_pitch in microstroke_sample_pitches(run.state, pitch, user_unit) {
-                // Oversized natural masks must not preclude a valid compact grid.
+                // An oversized natural mask need not preclude a valid compact grid.
                 let Some(raster) = rasterize_run_on_grid(&run, geometry, sample_pitch) else {
                     continue;
                 };
-                let original_cost = if let Some(cost) = local_before {
-                    cost
-                } else {
-                    let cost = crate::stream_codec::flate_encoded_len(
-                        &decoded[run.start..run.end],
-                        flate_level,
-                    )?;
-                    local_before = Some(cost);
-                    cost
-                };
                 let replacement = replacement_bytes(&name, &run, &raster);
+                // Encoding cost selects the best raster representation, never
+                // whether a recognized raster should remain a vector field.
                 let overhead = replacement.len().saturating_add(192);
-                let limit = chosen.as_ref().map_or(original_cost, |(_, _, cost)| *cost);
-                let Some(max_payload) = limit
-                    .checked_sub(overhead)
-                    .and_then(|budget| budget.checked_sub(1))
-                else {
-                    continue;
-                };
-                let Some(payload) = raster
-                    .mask
-                    .encode_image_mask_capped(flate_level, max_payload)?
-                else {
-                    continue;
+                let payload = if let Some((_, _, cost)) = &chosen {
+                    let Some(cap) = cost.checked_sub(overhead).and_then(|n| n.checked_sub(1))
+                    else {
+                        continue;
+                    };
+                    let Some(payload) = raster.mask.encode_image_mask_capped(flate_level, cap)?
+                    else {
+                        continue;
+                    };
+                    payload
+                } else {
+                    raster.mask.encode_image_mask(flate_level)?
                 };
                 let cost = payload.data.len().saturating_add(overhead);
                 chosen = Some((payload, replacement, cost));
             }
-            let (Some((chosen_payload, chosen_replacement, chosen_cost)), Some(local_before)) =
-                (chosen, local_before)
-            else {
+            let Some((chosen_payload, chosen_replacement, _)) = chosen else {
                 continue;
             };
             candidates.push(Candidate {
@@ -1092,59 +1082,24 @@ pub fn rasterize_pathological_microstrokes(
                 data: chosen_payload.data,
                 codec: chosen_payload.codec,
                 strokes: run.lines.len(),
-                estimated_encoded_gain: local_before.saturating_sub(chosen_cost),
             });
         }
         if candidates.is_empty() {
             continue;
         }
 
-        let before = crate::stream_codec::flate_encoded_len(&decoded, flate_level)?;
-        let Some((rewritten, after)) = (loop {
-            if candidates.is_empty() {
-                break None;
-            }
-            let replacements = candidates
-                .iter()
-                .map(|candidate| {
-                    (
-                        candidate.start,
-                        candidate.end,
-                        candidate.replacement.as_slice(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let Some(rewritten) =
-                crate::content_stream::apply_replacements(&decoded, &replacements)
-            else {
-                break None;
-            };
-            let image_cost = candidates
-                .iter()
-                .map(|candidate| candidate.data.len().saturating_add(192))
-                .sum::<usize>();
-            if let Some(budget) = before
-                .checked_sub(image_cost)
-                .and_then(|remaining| remaining.checked_sub(1))
-                && let Some(length) =
-                    crate::stream_codec::flate_capped_encoded_len(&rewritten, budget, flate_level)?
-            {
-                break Some((rewritten, length + image_cost));
-            }
-            // Whole-page Flate has contextual effects not reflected in each
-            // isolated run estimate. If the full rewrite grows the PDF, drop
-            // the least effective candidate and retry until it really shrinks.
-            let Some((worst, _)) = candidates
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, candidate)| candidate.estimated_encoded_gain)
-            else {
-                break None;
-            };
-            candidates.remove(worst);
-        }) else {
-            continue;
-        };
+        let replacements = candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.start,
+                    candidate.end,
+                    candidate.replacement.as_slice(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let rewritten = crate::content_stream::apply_replacements(&decoded, &replacements)
+            .ok_or_else(|| crate::Error::Invalid("overlapping microstroke replacements".into()))?;
 
         stats.pages_rewritten = stats.pages_rewritten.saturating_add(1);
         stats.runs_rasterized = stats.runs_rasterized.saturating_add(candidates.len());
@@ -1172,9 +1127,10 @@ pub fn rasterize_pathological_microstrokes(
                 .filter(|candidate| candidate.codec == BilevelCodec::Flate)
                 .count(),
         );
-        stats.estimated_flate_bytes_saved = stats
-            .estimated_flate_bytes_saved
-            .saturating_add(before.saturating_sub(after));
+        stats.source_content_bytes = stats.source_content_bytes.saturating_add(decoded.len());
+        stats.rewritten_content_bytes = stats
+            .rewritten_content_bytes
+            .saturating_add(rewritten.len());
 
         let mut installed = Vec::with_capacity(candidates.len());
         for candidate in candidates {
@@ -1199,6 +1155,70 @@ pub fn rasterize_pathological_microstrokes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_profile_reconstructs_even_when_encoded_size_grows() -> Result<()> {
+        use crate::test_support::ClassicPdfBuilder;
+        let content = format!(
+            ".24 w 1 J {}",
+            "q 1 0 0 1 10 20 cm 0 0 m .12 0 l S Q ".repeat(600)
+        );
+        let encoded =
+            crate::stream_codec::encode_flate(content.as_bytes(), crate::FlateLevel::SIZE)?;
+        // The old per-run 192-byte overhead gate alone excluded this input.
+        assert!(encoded.len() < 192);
+        let mut pdf = ClassicPdfBuilder::new();
+        pdf.object(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+        pdf.object(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")?;
+        pdf.object(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>")?;
+        pdf.stream(4, b"/Filter /FlateDecode", &encoded)?;
+        let input = pdf.finish(1)?;
+        for config in [
+            crate::Config::optimize_only(),
+            crate::Config::perceptual(),
+            crate::Config::print(),
+            crate::Config::optimize_only().for_processing(),
+        ] {
+            let (output, report) = crate::optimize_pdf(&input, &config)?;
+            assert_eq!(report.microstroke_runs_rasterized, 1);
+            assert_eq!(report.microstroke_strokes_rasterized, 600);
+            assert!(
+                report.microstroke_source_content_bytes
+                    > report.microstroke_rewritten_content_bytes
+            );
+            assert!(report.microstroke_image_payload_bytes > 0);
+            let document = EditDocument::from_bytes(output)?;
+            let images = document.reachable_streams_with_subtype(b"Image")?;
+            assert_eq!(images.len(), 1);
+            let pages = document.page_handles()?;
+            let content = crate::content::page_content(&document, pages[0])?;
+            let mut draws = 0;
+            let mut strokes = 0;
+            let incomplete = crate::content_stream::visit_instructions(&content, |instruction| {
+                match &instruction.operator[..] {
+                    b"Do" => draws += 1,
+                    b"S" | b"s" => strokes += 1,
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            assert!(!incomplete);
+            assert_eq!((draws, strokes), (1, 0));
+            let image = document
+                .current_value(images[0])?
+                .ok_or_else(|| crate::Error::Invalid("generated stencil missing".into()))?;
+            assert!(
+                image
+                    .resolved_entry(&document, b"ImageMask")?
+                    .is_some_and(|value| matches!(
+                        value.into_cow().as_ref(),
+                        OwnedObject::Boolean(true)
+                    ))
+            );
+            assert!(!image.stream_bytes(document.source())?.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn groups_only_adjacent_identical_microstroke_state() -> Result<()> {
