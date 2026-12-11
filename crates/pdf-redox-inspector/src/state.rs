@@ -1342,9 +1342,8 @@ impl State {
                     self.config.replace(*config);
                     self.status = format!("Loaded settings from {}", path.display());
                 } else {
-                    self.status =
-                        "Settings changed while loading; load again to replace the current draft"
-                            .to_owned();
+                    "Settings changed while loading; load again to replace the current draft"
+                        .clone_into(&mut self.status);
                 }
             }
             Reply::Failed(error) => {
@@ -1537,7 +1536,7 @@ mod tests {
         assert!(state.config.override_for("p1-o0").is_none());
         assert!(state.config.override_for("p1-o1").is_none());
         state.override_shown_hidden(Some(HiddenTextAction::Keep), state.hidden_review.generation);
-        assert!(state.hidden_review.rows.is_empty());
+        assert_eq!(state.hidden_review.rows, [] as [usize; 0]);
         assert_eq!(
             state.config.override_for("p1-o0"),
             Some(HiddenTextAction::Keep)
@@ -1557,7 +1556,7 @@ mod tests {
             }
         );
         state.override_shown_hidden(None, state.hidden_review.generation);
-        assert!(state.hidden_review.rows.is_empty());
+        assert_eq!(state.hidden_review.rows, [] as [usize; 0]);
         state.set_hidden_filter(HiddenFilter::Configured(HiddenTextAction::Keep));
         assert_eq!(state.hidden_review.rows, [2]);
         Ok(())
@@ -1638,13 +1637,18 @@ mod tests {
         assert!(!state.busy);
 
         let fixture = crate::worker::tests::fixture()?;
-        let (_, report) = pdf_redox::optimize_pdf(&fixture, &original)?;
+        let (_, mut report) = pdf_redox::optimize_pdf(&fixture, &original)?;
+        // These representative measured timings lose a ULP in the default
+        // JSON parser; the exported report must preserve the original values.
+        report
+            .stage_timings_ms
+            .insert("round-trip precision".to_owned(), 0.110_780_999_999_999_99);
         let view = ReportView::new(&report)?;
         let expected = view.json.clone();
         state.report = Some(view);
         state.set_tab(Tab::Report);
         state.filter("impossible report field xyz".to_owned());
-        assert!(state.report_rows.is_empty());
+        assert_eq!(state.report_rows, [] as [usize; 0]);
         state.save_report();
         let Request::SaveReport(path, lines) = rx.try_recv()? else {
             return Err("expected report export".into());

@@ -506,7 +506,7 @@ fn config_panel(s: &State) -> impl WidgetView<State> + use<> {
         ))
         .boxed(),
         text_button("Save result settings", |s: &mut State| {
-            s.save_settings(true)
+            s.save_settings(true);
         })
         .disabled(s.busy || s.settings_path.trim().is_empty() || !s.has_result_config())
         .boxed(),
@@ -977,19 +977,19 @@ fn hidden_panel(s: &State) -> View {
         label(format!("Apply to {shown} shown findings")),
         flex_row((
             text_button("Keep shown", move |s: &mut State| {
-                s.override_shown_hidden(Some(HiddenTextAction::Keep), generation)
+                s.override_shown_hidden(Some(HiddenTextAction::Keep), generation);
             })
             .disabled(shown == 0)
             .flex(1.0),
             text_button("Remove shown", move |s: &mut State| {
-                s.override_shown_hidden(Some(HiddenTextAction::Remove), generation)
+                s.override_shown_hidden(Some(HiddenTextAction::Remove), generation);
             })
             .disabled(shown == 0)
             .flex(1.0),
         ))
         .gap(3.px()),
         text_button("Reset shown to category policy", move |s: &mut State| {
-            s.override_shown_hidden(None, generation)
+            s.override_shown_hidden(None, generation);
         })
         .disabled(shown == 0),
         (shown == 0).then(|| prose("No findings match the selected filter.")),
@@ -1137,7 +1137,7 @@ fn report_panel(s: &State) -> View {
         )),
         label(report.size_change()),
         text_input(s.report_path.clone(), |s: &mut State, path| {
-            s.report_path = path
+            s.report_path = path;
         }),
         text_button("Save complete report JSON", State::save_report)
             .disabled(s.busy || s.report_path.trim().is_empty()),

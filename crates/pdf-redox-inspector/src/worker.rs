@@ -844,11 +844,10 @@ impl Worker {
             }
             Request::Backlinks(ticket, side, id) => {
                 let result = ticket.run(|| {
-                    if let Some(document) = self.documents[side.index()].as_mut() {
-                        document.backlinks(id, &ticket).map(Ok)
-                    } else {
-                        Some(Err("Document not loaded".to_owned()))
-                    }
+                    self.documents[side.index()].as_mut().map_or_else(
+                        || Some(Err("Document not loaded".to_owned())),
+                        |document| document.backlinks(id, &ticket).map(Ok),
+                    )
                 })?;
                 Reply::Backlinks(ticket, side, id, result)
             }
@@ -1047,7 +1046,7 @@ pub mod tests {
         let decoy = index
             .find(&source, ObjectId::new(6, 0), || true)
             .ok_or("cancelled unexpectedly")?;
-        assert!(decoy.owners.is_empty());
+        assert_eq!(decoy.owners, [] as [ObjectId; 0]);
         Ok(())
     }
 
