@@ -97,6 +97,7 @@ pub struct State {
     pub difference: Option<RenderedDifference>,
     pub camera: Camera,
     pub canvas_size: Size,
+    window_size: Size,
     pub device_scale: f64,
     pub colors: bool,
     pub geometry_only: bool,
@@ -174,6 +175,7 @@ impl State {
             difference: None,
             camera: Camera::default(),
             canvas_size: Size::ZERO,
+            window_size: Size::new(1500.0, 900.0),
             device_scale: 1.0,
             colors: false,
             geometry_only: false,
@@ -547,6 +549,18 @@ impl State {
         self.content = None;
         self.collapsed.clear();
         self.jump = None;
+    }
+
+    pub fn resize_window(&mut self, size: Size) {
+        self.window_size = size;
+    }
+
+    /// Keep a full-height inspector usable when the canvas and two sidebars
+    /// cannot comfortably coexist. Paint remains the return to the workspace.
+    pub fn compact_inspection(&self) -> bool {
+        self.show_inspector
+            && self.tab != Tab::Paint
+            && (self.window_size.width < 1120.0 || self.window_size.height < 680.0)
     }
 
     pub fn resize_inspector(&mut self, size: Size) {
