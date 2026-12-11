@@ -317,7 +317,7 @@ pub fn run_pair(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Resu
     println!(
         "{}",
         json!({
-            "before":before,"after":after,"page":number,"open_ms":open_ms,
+            "before":before.to_string_lossy(),"after":after.to_string_lossy(),"page":number,"open_ms":open_ms,
             "inspection_ms":inspection_ms,"samples":samples
         })
     );
