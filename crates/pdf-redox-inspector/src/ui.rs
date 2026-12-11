@@ -1246,6 +1246,10 @@ fn inspect_panel(s: &State) -> View {
         .padding(6.px())
         .boxed();
     }
+    inspect_tabs(s)
+}
+
+fn inspect_tabs(s: &State) -> View {
     let list: View = match s.tab {
         Tab::Paint => virtual_scroll(s.rows.len(), paint_row)
             .jump_to(s.jump)

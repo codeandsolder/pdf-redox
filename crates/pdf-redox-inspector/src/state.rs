@@ -551,7 +551,7 @@ impl State {
         self.jump = None;
     }
 
-    pub fn resize_window(&mut self, size: Size) {
+    pub const fn resize_window(&mut self, size: Size) {
         self.window_size = size;
     }
 
@@ -2292,6 +2292,35 @@ mod tests {
         assert!(state.tab == Tab::Content);
         assert_eq!(state.selection, selected);
         assert_eq!(selected_source_span(&state), row_span);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_inspection_reflows_without_losing_the_active_selection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.tab = Tab::Objects;
+        let id = ObjectId::new(4, 0);
+        let mut content = ContentView::binary(id, Arc::from((0_u8..64).collect::<Vec<_>>()));
+        content.select_span(23..27);
+        state.object_detail = ObjectDetail::Payload(StreamEncoding::Decoded, content);
+        state.resize_window(Size::new(900.0, 550.0));
+        assert!(state.compact_inspection());
+        state.resize_inspector(Size::new(900.0, 440.0));
+        state.resize_window(Size::new(1500.0, 900.0));
+        assert!(!state.compact_inspection());
+        state.resize_inspector(Size::new(290.0, 670.0));
+        let ObjectDetail::Payload(_, content) = &state.object_detail else {
+            return Err("payload selection was lost".into());
+        };
+        assert_eq!(content.selected, Some(23..27));
+        assert_eq!(content.jump(), Some(5));
+        state.set_tab(Tab::Paint);
+        state.resize_window(Size::new(900.0, 550.0));
+        assert!(!state.compact_inspection());
         Ok(())
     }
 
