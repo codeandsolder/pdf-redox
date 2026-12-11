@@ -628,7 +628,6 @@ fn object_detail_body(s: &State, entries: usize) -> View {
     match &s.backlinks {
         BacklinkView::Closed => virtual_scroll(entries, detail_row)
             .extent_revision(s.revision)
-            .flex(1.0)
             .boxed(),
         BacklinkView::Loading => prose("Indexing incoming references in source objects…").boxed(),
         BacklinkView::Failed(error) => flex_col((
@@ -653,7 +652,6 @@ fn object_detail_body(s: &State, entries: usize) -> View {
                 .extent_revision(s.revision)
                 .flex(1.0),
         ))
-        .flex(1.0)
         .boxed(),
     }
 }
@@ -678,7 +676,7 @@ fn detail(s: &State) -> View {
                         .flex(1.0),
                 ))
                 .gap(3.px()),
-                object_detail_body(s, d.entries.len()),
+                object_detail_body(s, d.entries.len()).flex(1.0),
             ))
             .boxed();
         }
