@@ -1246,6 +1246,10 @@ fn inspect_panel(s: &State) -> View {
         .padding(6.px())
         .boxed();
     }
+    inspect_tabs(s)
+}
+
+fn inspect_tabs(s: &State) -> View {
     let list: View = match s.tab {
         Tab::Paint => virtual_scroll(s.rows.len(), paint_row)
             .jump_to(s.jump)
@@ -1502,8 +1506,7 @@ fn workspace_footer(s: &State) -> View {
     }
 }
 
-pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
-    s.sync_hidden_review();
+fn full_workspace(s: &State) -> View {
     let summary = [Side::Before, Side::After]
         .into_iter()
         .map(|side| {
@@ -1540,7 +1543,7 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
     } else {
         center
     };
-    let view = flex_col((
+    flex_col((
         toolbar(s),
         workspace.flex(1.0),
         workspace_footer(s),
@@ -1549,9 +1552,38 @@ pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
         prose(s.display_status()),
     ))
     .gap(5.px())
-    .padding(6.px());
+    .padding(6.px())
+    .boxed()
+}
+
+fn compact_workspace(s: &State) -> View {
+    flex_col((
+        flex_row((
+            text_button("Workspace", |s: &mut State| s.set_tab(Tab::Paint)),
+            label("Inspect").flex(1.0),
+            text_button("Before", |s: &mut State| s.set_side(Side::Before))
+                .disabled(s.active == Side::Before || s.docs[0].is_none()),
+            text_button("After", |s: &mut State| s.set_side(Side::After))
+                .disabled(s.active == Side::After || s.docs[1].is_none()),
+        ))
+        .gap(4.px()),
+        resize_observer(State::resize_inspector, inspect_panel(s)).flex(1.0),
+        prose(s.display_status()),
+    ))
+    .gap(4.px())
+    .padding(6.px())
+    .boxed()
+}
+
+pub fn view(s: &mut State) -> impl WidgetView<State> + use<> {
+    s.sync_hidden_review();
+    let workspace = if s.compact_inspection() {
+        compact_workspace(s)
+    } else {
+        full_workspace(s)
+    };
     fork(
-        view,
+        resize_observer(State::resize_window, workspace),
         task(
             &s.runtime,
             |proxy, s: &mut State| {

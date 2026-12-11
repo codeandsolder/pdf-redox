@@ -151,6 +151,12 @@ resource links navigate to their COS objects.
 The native app uses the same parser revision and optimizer as the core library.
 It is an optional workspace member, not a dependency of the CLI or WASM UI.
 
+COS payloads and incoming references use the full inspector sidebar.
+Payload tools (Bytes, Find, Offset, Export) share the same exact selection,
+and monospace hex rows reflow to the available width. On compact windows,
+non-paint inspector tabs occupy the workspace; Workspace restores the
+canvas and sidebars without changing the open documents.
+
 ## Performance benchmark
 
 ```sh

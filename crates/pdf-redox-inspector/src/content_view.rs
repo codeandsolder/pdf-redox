@@ -12,7 +12,7 @@ pub enum HexColumns {
 }
 
 impl HexColumns {
-    pub fn for_width(width: f64) -> Self {
+    pub const fn for_width(width: f64) -> Self {
         if width >= 900.0 {
             Self::ThirtyTwo
         } else if width >= 512.0 {
@@ -160,7 +160,7 @@ impl<I> ContentView<I> {
         Ok(())
     }
 
-    pub fn set_columns(&mut self, columns: HexColumns) {
+    pub const fn set_columns(&mut self, columns: HexColumns) {
         self.columns = columns;
     }
 
