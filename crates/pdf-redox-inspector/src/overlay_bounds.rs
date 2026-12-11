@@ -1,65 +1,94 @@
 //! Painter-ordered viewport culling. Unlike point picking, a viewport can
-//! include most of a page and many enclosing scopes. Keep compact ordered
-//! bounds blocks so a dense result never requires spatial sorting.
+//! include most of a page and many enclosing scopes. Compact fixed-size
+//! blocks preserve encounter order without sorting or merging dense results.
 use pdf_redox::inspection::PageInspection;
 use yarugc_app::kurbo::Rect;
 
-const BLOCK_SIZE: usize = 32;
+const BLOCK_SIZE: usize = u32::BITS as usize;
 
-#[derive(Debug, Clone, Copy)]
-struct Entry {
-    id: usize,
-    bounds: Option<Rect>,
+#[derive(Debug, Default)]
+struct Block {
+    known: u32,
+    unknown: u32,
+    paints: u32,
+    all_envelope: Option<Rect>,
+    paint_envelope: Option<Rect>,
 }
 
-#[derive(Debug)]
-struct OrderedBounds {
-    entries: Vec<Entry>,
-    envelopes: Vec<Option<Rect>>,
-}
-
-impl OrderedBounds {
-    fn new(entries: Vec<Entry>) -> Self {
-        let envelopes = entries
-            .chunks(BLOCK_SIZE)
-            .map(|block| {
-                block
-                    .iter()
-                    .filter_map(|entry| entry.bounds.map(|bounds| bounds.abs()))
-                    .reduce(|a, b| a.union(b))
-            })
-            .collect();
-        Self { entries, envelopes }
+impl Block {
+    fn insert(&mut self, bit: u32, scope: bool, bounds: Option<Rect>) {
+        if !scope {
+            self.paints |= bit;
+        }
+        let Some(bounds) = bounds else {
+            self.unknown |= bit;
+            return;
+        };
+        // NaN endpoints fail the exact overlap predicate. Unknown bounds
+        // are different: they remain eligible even outside the viewport.
+        if [bounds.x0, bounds.x1, bounds.y0, bounds.y1]
+            .iter()
+            .any(|v| v.is_nan())
+        {
+            return;
+        }
+        self.known |= bit;
+        // The envelope includes both endpoints even for inverted rectangles,
+        // so wholesale admission is valid for their exact overlap predicate.
+        let bounds = bounds.abs();
+        self.all_envelope = Some(self.all_envelope.map_or(bounds, |old| old.union(bounds)));
+        if !scope {
+            self.paint_envelope = Some(self.paint_envelope.map_or(bounds, |old| old.union(bounds)));
+        }
     }
 
-    fn overlapping(&self, viewport: Rect) -> Vec<usize> {
-        let mut result = Vec::new();
-        for (block, envelope) in self.entries.chunks(BLOCK_SIZE).zip(&self.envelopes) {
-            if envelope.is_none_or(|bounds| viewport.contains_rect(bounds)) {
-                result.extend(block.iter().map(|entry| entry.id));
-            } else if envelope.is_some_and(|bounds| !bounds.overlaps(viewport)) {
-                result.extend(
-                    block
-                        .iter()
-                        .filter_map(|entry| entry.bounds.is_none().then_some(entry.id)),
-                );
-            } else {
-                result.extend(block.iter().filter_map(|entry| {
-                    entry
-                        .bounds
-                        .is_none_or(|bounds| bounds.overlaps(viewport))
-                        .then_some(entry.id)
-                }));
+    fn overlapping(
+        &self,
+        bounds: &[Rect],
+        viewport: Rect,
+        include_scopes: bool,
+        selected: u32,
+    ) -> u32 {
+        let eligible = if include_scopes {
+            u32::MAX
+        } else {
+            self.paints | selected
+        };
+        let mut known = self.known & eligible;
+        let unknown = self.unknown & eligible;
+        if known == 0 {
+            return unknown;
+        }
+        let envelope = if include_scopes || selected & !self.paints != 0 {
+            self.all_envelope
+        } else {
+            self.paint_envelope
+        };
+        if let Some(envelope) = envelope {
+            if viewport.contains_rect(envelope) {
+                return unknown | known;
+            }
+            if !envelope.overlaps(viewport) {
+                return unknown;
             }
         }
-        result
+        let mut matches = unknown;
+        while known != 0 {
+            let bit = known.trailing_zeros();
+            let mask = 1u32 << bit;
+            known &= !mask;
+            if bounds[bit as usize].overlaps(viewport) {
+                matches |= mask;
+            }
+        }
+        matches
     }
 }
 
 #[derive(Debug)]
 pub struct OverlayBounds {
-    paints: OrderedBounds,
-    scopes: OrderedBounds,
+    bounds: Vec<Rect>,
+    blocks: Vec<Block>,
 }
 
 impl OverlayBounds {
@@ -67,82 +96,71 @@ impl OverlayBounds {
         Self::from_bounds(
             page.nodes
                 .iter()
-                .enumerate()
-                .map(|(id, node)| (id, node.kind.is_scope(), node.bounds)),
+                .map(|node| (node.kind.is_scope(), node.bounds)),
         )
     }
 
-    fn from_bounds(bounds: impl IntoIterator<Item = (usize, bool, Option<Rect>)>) -> Self {
-        let mut paints = Vec::new();
-        let mut scopes = Vec::new();
-        for (id, scope, bounds) in bounds {
-            // NaN endpoints fail the exact overlap predicate. Unknown bounds
-            // are different: they must remain eligible, even off-page.
-            if bounds.is_some_and(|rect| {
-                [rect.x0, rect.x1, rect.y0, rect.y1]
-                    .iter()
-                    .any(|v| v.is_nan())
-            }) {
-                continue;
+    fn from_bounds(bounds: impl IntoIterator<Item = (bool, Option<Rect>)>) -> Self {
+        let mut rectangles = Vec::new();
+        let mut blocks = Vec::new();
+        let mut block = Block::default();
+        for (scope, bounds) in bounds {
+            let bit = 1u32 << (rectangles.len() % BLOCK_SIZE);
+            block.insert(bit, scope, bounds);
+            rectangles.push(bounds.unwrap_or(Rect::ZERO));
+            if rectangles.len().is_multiple_of(BLOCK_SIZE) {
+                blocks.push(std::mem::take(&mut block));
             }
-            if scope { &mut scopes } else { &mut paints }.push(Entry { id, bounds });
+        }
+        if !rectangles.len().is_multiple_of(BLOCK_SIZE) {
+            blocks.push(block);
         }
         Self {
-            paints: OrderedBounds::new(paints),
-            scopes: OrderedBounds::new(scopes),
+            bounds: rectangles,
+            blocks,
         }
     }
 
-    /// Bounds overlays include all scopes. Color/geometry overlays only
-    /// include paints plus explicitly selected scopes. Both preserve the
-    /// original painter order and the exact inclusive overlap predicate.
+    /// Bounds overlays include all scopes. Color/geometry overlays include
+    /// paints plus explicitly selected scopes. Unknown bounds are retained.
+    /// Selection IDs are sorted in encounter order, like the result.
     pub fn overlapping(
         &self,
         viewport: Rect,
         include_scopes: bool,
-        selected: &[usize],
+        mut selected: &[usize],
     ) -> Vec<usize> {
-        let paints = self.paints.overlapping(viewport);
-        let scopes = if include_scopes {
-            self.scopes.overlapping(viewport)
-        } else {
-            selected
-                .iter()
-                .filter_map(|&id| {
-                    let index = self
-                        .scopes
-                        .entries
-                        .binary_search_by_key(&id, |entry| entry.id)
-                        .ok()?;
-                    self.scopes.entries[index]
-                        .bounds
-                        .is_none_or(|bounds| bounds.overlaps(viewport))
-                        .then_some(id)
-                })
-                .collect()
-        };
-        merge_ordered(paints, scopes)
+        let mut result = Vec::new();
+        for (index, (block, bounds)) in self
+            .blocks
+            .iter()
+            .zip(self.bounds.chunks(BLOCK_SIZE))
+            .enumerate()
+        {
+            let first = index * BLOCK_SIZE;
+            let mut selected_mask = 0;
+            if !include_scopes && !selected.is_empty() {
+                let end = selected.partition_point(|&id| id < first + bounds.len());
+                for &id in &selected[..end] {
+                    selected_mask |= 1u32 << (id - first);
+                }
+                selected = &selected[end..];
+            }
+            let mut matches = block.overlapping(bounds, viewport, include_scopes, selected_mask);
+            // Dense coverage is common for full-page and unknown scope
+            // overlays. Copy an entire contiguous block without bit walking.
+            if matches == u32::MAX {
+                result.extend(first..first + BLOCK_SIZE);
+            } else {
+                while matches != 0 {
+                    let bit = matches.trailing_zeros();
+                    result.push(first + bit as usize);
+                    matches &= matches - 1;
+                }
+            }
+        }
+        result
     }
-}
-
-/// Both inputs contain distinct IDs and refer to disjoint node classes.
-fn merge_ordered(paints: Vec<usize>, scopes: Vec<usize>) -> Vec<usize> {
-    if scopes.is_empty() {
-        return paints;
-    }
-    if paints.is_empty() {
-        return scopes;
-    }
-    let mut result = Vec::with_capacity(paints.len() + scopes.len());
-    let mut paint = 0;
-    for scope in scopes {
-        let end = paint + paints[paint..].partition_point(|&id| id < scope);
-        result.extend_from_slice(&paints[paint..end]);
-        result.push(scope);
-        paint = end;
-    }
-    result.extend_from_slice(&paints[paint..]);
-    result
 }
 
 #[cfg(test)]
@@ -169,13 +187,7 @@ mod tests {
             ),
             (false, Some(Rect::new(f64::NAN, 0.0, 10.0, 10.0))),
         ]);
-        let index = OverlayBounds::from_bounds(
-            boxes
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(id, (scope, bounds))| (id, scope, bounds)),
-        );
+        let index = OverlayBounds::from_bounds(boxes.iter().copied());
         let selected = [0, 3, 5, 120, 255, 256, 258, 260];
         for x in (-5..120).step_by(5) {
             for y in (-5..150).step_by(5) {

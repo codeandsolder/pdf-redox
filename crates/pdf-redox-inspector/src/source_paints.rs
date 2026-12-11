@@ -164,6 +164,28 @@ fn index_objects(page: &PageInspection) -> BTreeMap<ObjectId, Vec<usize>> {
     objects
 }
 
+/// Independent exhaustive reference for the benchmark and real-document
+/// provenance tests. Matches the original selection-highlighting predicate.
+pub fn linear_object_nodes(page: &PageInspection, object: ObjectId) -> Vec<usize> {
+    page.nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(id, node)| {
+            (node.source == Some(object)
+                || node.resources.contains(&object)
+                || node
+                    .origins
+                    .iter()
+                    .any(|origin| origin.object == Some(object))
+                || node
+                    .invocation
+                    .iter()
+                    .any(|frame| frame.source.object.map(Into::into) == Some(object)))
+            .then_some(id)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,24 +256,7 @@ mod tests {
         }
         for number in 1..=8 {
             let object = ObjectId::new(number, 0);
-            let expected = page
-                .nodes
-                .iter()
-                .enumerate()
-                .filter_map(|(id, node)| {
-                    (node.source == Some(object)
-                        || node.resources.contains(&object)
-                        || node
-                            .origins
-                            .iter()
-                            .any(|origin| origin.object == Some(object))
-                        || node
-                            .invocation
-                            .iter()
-                            .any(|frame| frame.source.object.map(Into::into) == Some(object)))
-                    .then_some(id)
-                })
-                .collect::<Vec<_>>();
+            let expected = linear_object_nodes(&page, object);
             assert_eq!(page.object_nodes(object), expected);
         }
         // The inner Form has four distinct rendered vector occurrences.

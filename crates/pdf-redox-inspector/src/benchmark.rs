@@ -589,25 +589,7 @@ fn overlay_query_timings(page: &crate::source_paints::IndexedPage) -> Result<Val
     objects.dedup();
     let object_queries = compare_queries(
         &objects,
-        |&object| {
-            page.nodes
-                .iter()
-                .enumerate()
-                .filter_map(|(id, node)| {
-                    (node.source == Some(object)
-                        || node.resources.contains(&object)
-                        || node
-                            .origins
-                            .iter()
-                            .any(|origin| origin.object == Some(object))
-                        || node
-                            .invocation
-                            .iter()
-                            .any(|frame| frame.source.object.map(Into::into) == Some(object)))
-                    .then_some(id)
-                })
-                .collect::<Vec<_>>()
-        },
+        |&object| crate::source_paints::linear_object_nodes(page, object),
         |&object| page.object_nodes(object).to_vec(),
     )?;
     Ok(json!({"viewports":samples, "objects":object_queries}))
