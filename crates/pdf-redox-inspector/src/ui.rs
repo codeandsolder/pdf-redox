@@ -645,28 +645,36 @@ fn payload_row(s: &mut State, row: usize) -> View {
     )
 }
 
+fn byte_search_progress(s: &State) -> Option<View> {
+    s.byte_search_pending().then(|| {
+        flex_row((
+            prose("Searching bytes…").flex(1.0),
+            text_button("Cancel", State::cancel_byte_search),
+        ))
+        .gap(3.px())
+        .boxed()
+    })
+}
+
 fn payload_tools(s: &State, empty: bool) -> Option<View> {
     Some(match s.payload_tool {
         PayloadTool::Browse => return None,
         PayloadTool::Find => flex_col((
             prose("Literal text or hex: bytes"),
-            text_input(s.payload_query.clone(), |s: &mut State, query| {
-                s.payload_query = query;
-            })
-            .on_enter(|s, query| {
-                s.payload_query = query;
+            text_input(s.payload_query.clone(), State::set_payload_query).on_enter(|s, query| {
+                s.set_payload_query(query);
                 s.find_payload(SearchDirection::Forward);
             }),
             flex_row((
                 text_button("Previous", |s: &mut State| {
                     s.find_payload(SearchDirection::Backward);
                 })
-                .disabled(s.payload_query.is_empty() || empty)
+                .disabled(s.payload_query.is_empty() || empty || s.byte_search_pending())
                 .flex(1.0),
                 text_button("Next", |s: &mut State| {
                     s.find_payload(SearchDirection::Forward);
                 })
-                .disabled(s.payload_query.is_empty() || empty)
+                .disabled(s.payload_query.is_empty() || empty || s.byte_search_pending())
                 .flex(1.0),
             ))
             .gap(3.px()),
@@ -726,6 +734,7 @@ fn payload_panel(
         )),
         flex_row(tools).gap(3.px()),
         payload_tools(s, content.bytes.is_empty()),
+        byte_search_progress(s),
         prose(content.selection_summary()),
         (content.bytes.is_empty()).then(|| prose("Empty stream.")),
         virtual_scroll(content.len(), payload_row)
@@ -1063,6 +1072,32 @@ fn source_occurrence_controls(s: &State) -> View {
     .boxed()
 }
 
+fn source_search_controls(s: &State) -> View {
+    flex_col((
+        text_input(s.query.clone(), State::set_source_query).on_enter(|s, query| {
+            s.set_source_query(query);
+            s.find_content(SearchDirection::Forward);
+        }),
+        flex_row((
+            text_button("Find previous", |s: &mut State| {
+                s.find_content(SearchDirection::Backward);
+            })
+            .disabled(s.query.is_empty() || s.content.is_none() || s.byte_search_pending())
+            .flex(1.0),
+            text_button("Find next", |s: &mut State| {
+                s.find_content(SearchDirection::Forward);
+            })
+            .disabled(s.query.is_empty() || s.content.is_none() || s.byte_search_pending())
+            .flex(1.0),
+        ))
+        .gap(4.px()),
+        byte_search_progress(s),
+        prose("Literal text or hex: bytes (e.g. hex: 42 49)"),
+    ))
+    .gap(3.px())
+    .boxed()
+}
+
 fn content_panel(s: &State) -> View {
     let rows = s
         .content
@@ -1105,24 +1140,7 @@ fn content_panel(s: &State) -> View {
                 .disabled(stream + 1 >= streams.len()),
         )),
         prose(stream_info),
-        text_input(s.query.clone(), |s: &mut State, query| s.query = query).on_enter(|s, query| {
-            s.query = query;
-            s.find_content(SearchDirection::Forward);
-        }),
-        flex_row((
-            text_button("Find previous", |s: &mut State| {
-                s.find_content(SearchDirection::Backward);
-            })
-            .disabled(s.query.is_empty() || s.content.is_none())
-            .flex(1.0),
-            text_button("Find next", |s: &mut State| {
-                s.find_content(SearchDirection::Forward);
-            })
-            .disabled(s.query.is_empty() || s.content.is_none())
-            .flex(1.0),
-        ))
-        .gap(4.px()),
-        prose("Literal text or hex: bytes (e.g. hex: 42 49)"),
+        source_search_controls(s),
         checkbox("Hex bytes", hex, State::content_hex).disabled(
             !s.content
                 .as_ref()

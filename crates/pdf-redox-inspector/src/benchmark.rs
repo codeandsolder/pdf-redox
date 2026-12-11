@@ -169,17 +169,22 @@ fn sample(
     )
 }
 
+fn page_argument(argument: &str) -> Result<(&str, usize), String> {
+    let (path, number) = argument
+        .rsplit_once(':')
+        .and_then(|(path, index)| index.parse::<usize>().ok().map(|n| (path, n)))
+        .unwrap_or((argument, 1));
+    Ok((path, number.checked_sub(1).ok_or("Pages are one-based")?))
+}
+
 pub fn run(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
     let first = arguments
         .next()
         .ok_or("Supply at least one PDF path[:page]")?;
     for argument in std::iter::once(first).chain(arguments) {
         let argument = argument.to_string_lossy();
-        let (path, number) = argument
-            .rsplit_once(':')
-            .and_then(|(path, index)| index.parse::<usize>().ok().map(|n| (path, n)))
-            .unwrap_or((&argument, 1));
-        let index = number.checked_sub(1).ok_or("Pages are one-based")?;
+        let (path, index) = page_argument(&argument)?;
+        let number = index + 1;
         let (opened, open_ms) = timed(|| {
             let document = open(PathBuf::from(path))?;
             let info = DocumentInfo::new(&document);
@@ -322,4 +327,121 @@ pub fn run_pair(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Resu
         })
     );
     Ok(())
+}
+
+/// Reproducible source-to-paint benchmark, without rasterizing pages.
+/// The scalar reference is the original scan, extended to return every
+/// occurrence rather than stopping at the first one.
+pub fn run_source(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
+    let first = arguments
+        .next()
+        .ok_or("Supply at least one PDF path[:page]")?;
+    for argument in std::iter::once(first).chain(arguments) {
+        let argument = argument.to_string_lossy();
+        let (path, page) = page_argument(&argument)?;
+        let document = open(PathBuf::from(path))?;
+        let (inspection, inspection_ms) = timed(|| document.source.inspect_page(page));
+        let inspection = inspection.map_err(|error| error.to_string())?;
+        let (indexed, index_ms) = timed(|| crate::source_paints::IndexedPage::new(inspection));
+        let queries = sample_source_ranges(&indexed);
+        let timings = source_query_timings(&indexed, &queries)?;
+        println!(
+            "{}",
+            json!({
+                "path":path, "page":page+1, "paint_nodes":indexed.nodes.len(),
+                "streams":indexed.contents.len(), "queries":queries.len(),
+                "inspection_ms":inspection_ms, "index_ms":index_ms, "lookup":timings,
+            })
+        );
+    }
+    Ok(())
+}
+
+type SourceQuery = (usize, std::ops::Range<usize>);
+
+fn sample_source_ranges(page: &crate::source_paints::IndexedPage) -> Vec<SourceQuery> {
+    // Stratified by interpreter encounter order, with up to 256 distinct
+    // actual operator spans, including the enclosing invocation positions.
+    let stride = page.nodes.len().div_ceil(256).max(1);
+    let mut queries = page
+        .nodes
+        .iter()
+        .step_by(stride)
+        .flat_map(|node| {
+            node.positions.iter().filter_map(|position| {
+                position
+                    .operator
+                    .as_ref()
+                    .map(|operator| (position.stream, operator.span.clone()))
+            })
+        })
+        .collect::<Vec<_>>();
+    queries.sort_unstable_by_key(|(stream, span)| (*stream, span.start, span.end));
+    queries.dedup();
+    if queries.len() > 256 {
+        let step = queries.len().div_ceil(256);
+        queries = queries.into_iter().step_by(step).collect();
+    }
+    queries
+}
+
+fn linear_source_matches<'a>(
+    page: &'a crate::source_paints::IndexedPage,
+    (stream, span): &'a SourceQuery,
+) -> impl Iterator<Item = usize> + 'a {
+    page.nodes.iter().enumerate().filter_map(move |(id, node)| {
+        (!node.kind.is_scope()
+            && node.positions.iter().any(|position| {
+                position.stream == *stream
+                    && position
+                        .operator
+                        .as_ref()
+                        .is_some_and(|op| op.span.start.max(span.start) < op.span.end.min(span.end))
+            }))
+        .then_some(id)
+    })
+}
+
+fn source_query_timings(
+    page: &crate::source_paints::IndexedPage,
+    queries: &[SourceQuery],
+) -> Result<Value, String> {
+    let mut linear_all_ms = Vec::new();
+    let mut linear_first_ms = Vec::new();
+    let mut indexed_ms = Vec::new();
+    let mut occurrences = 0;
+    for query in queries {
+        let expected = linear_source_matches(page, query).collect::<Vec<_>>();
+        let actual = page.matching_paints(query.0, &query.1);
+        if expected != actual {
+            return Err(format!(
+                "Source index differs from linear reference at {query:?}"
+            ));
+        }
+        occurrences += actual.len();
+    }
+    for _ in 0..5 {
+        let ((), first_ms) = timed(|| {
+            for query in queries {
+                std::hint::black_box(linear_source_matches(page, query).next());
+            }
+        });
+        let ((), all_ms) = timed(|| {
+            for query in queries {
+                std::hint::black_box(linear_source_matches(page, query).collect::<Vec<_>>());
+            }
+        });
+        let ((), lookup_ms) = timed(|| {
+            for (stream, span) in queries {
+                std::hint::black_box(page.matching_paints(*stream, span));
+            }
+        });
+        linear_first_ms.push(first_ms);
+        linear_all_ms.push(all_ms);
+        indexed_ms.push(lookup_ms);
+    }
+    Ok(json!({
+        "linear_first_ms":linear_first_ms, "linear_all_ms":linear_all_ms,
+        "indexed_all_ms":indexed_ms, "occurrences":occurrences,
+    }))
 }

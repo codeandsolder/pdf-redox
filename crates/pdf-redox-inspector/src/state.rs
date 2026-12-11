@@ -3,12 +3,12 @@ use crate::{
     backlinks::Backlinks,
     camera::{Camera, Pane},
     config_editor::ConfigEditor,
-    content_view::{ContentView, HexColumns, SearchDirection},
+    content_view::{ByteSearch, ContentView, HexColumns, SearchDirection},
     hidden_review::{HiddenFilter, HiddenReview},
     report_view::{ReportMode, ReportView},
     worker::{
         DocumentInfo, InteractionTicket, PickRequest, RenderErrors, RenderKey, RenderedPage, Reply,
-        Request, Side, StreamEncoding, difference::RenderedDifference,
+        Request, SearchTarget, Side, StreamEncoding, difference::RenderedDifference,
     },
 };
 use pdf_redox::{
@@ -139,6 +139,8 @@ pub struct State {
     pub payload_jump_revision: u64,
     pub content: Option<ContentView>,
     source_occurrences: Vec<usize>,
+    search_ticket: InteractionTicket,
+    searching: Option<SearchTarget>,
     content_index_ticket: InteractionTicket,
     indexing_content: Option<Arc<[u8]>>,
     pub collapsed: BTreeSet<usize>,
@@ -218,6 +220,8 @@ impl State {
             payload_jump_revision: 0,
             content: None,
             source_occurrences: Vec::new(),
+            search_ticket: InteractionTicket::default(),
+            searching: None,
             content_index_ticket: InteractionTicket::default(),
             indexing_content: None,
             collapsed: BTreeSet::new(),
@@ -538,6 +542,7 @@ impl State {
     /// Any newer explicit selection supersedes asynchronous paint and
     /// hidden-source reveals, regardless of which inspector tab is active.
     fn supersede_selection(&mut self) {
+        self.cancel_byte_search();
         self.pick_ticket.supersede();
         if self.pending_hidden.take().is_some() {
             self.cancel_content_index();
@@ -587,6 +592,7 @@ impl State {
     }
 
     pub fn close_object_detail(&mut self) {
+        self.cancel_byte_search();
         if !matches!(self.object_detail, ObjectDetail::Fields) {
             self.detail_ticket.supersede();
             self.object_detail = ObjectDetail::Fields;
@@ -611,6 +617,7 @@ impl State {
         let Some(id) = self.object.filter(|_| self.tab == Tab::Objects) else {
             return;
         };
+        self.cancel_byte_search();
         self.detail_ticket.supersede();
         self.object_detail = ObjectDetail::LoadingBacklinks;
         if !self.send(Request::Backlinks(
@@ -634,6 +641,7 @@ impl State {
         {
             return;
         }
+        self.cancel_byte_search();
         self.detail_ticket.supersede();
         self.object_detail = ObjectDetail::LoadingPayload(encoding);
         self.payload_offset.clear();
@@ -660,29 +668,23 @@ impl State {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    pub fn find_payload(&mut self, direction: SearchDirection) {
-        let ObjectDetail::Payload(_, content) = &mut self.object_detail else {
-            return;
-        };
-        match content.search(&self.payload_query, direction) {
-            Ok(Some(span)) => {
-                self.status = format!(
-                    "Payload match at 0x{:08x} · {} bytes",
-                    span.start,
-                    span.len()
-                );
-                content.select_span(span);
-                self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
-                self.revision = self.revision.wrapping_add(1);
-            }
-            Ok(None) => {
-                "No matching bytes in this stream representation".clone_into(&mut self.status);
-            }
-            Err(error) => error.clone_into(&mut self.status),
+    pub fn set_payload_query(&mut self, query: String) {
+        if query != self.payload_query {
+            self.cancel_byte_search();
+            self.payload_query = query;
         }
     }
 
+    pub fn find_payload(&mut self, direction: SearchDirection) {
+        let ObjectDetail::Payload(_, content) = &self.object_detail else {
+            return;
+        };
+        let request = content.search_request(self.payload_query.clone(), direction);
+        self.start_byte_search(SearchTarget::Payload, request);
+    }
+
     pub fn jump_payload_offset(&mut self) {
+        self.cancel_byte_search();
         let ObjectDetail::Payload(_, content) = &mut self.object_detail else {
             return;
         };
@@ -709,6 +711,7 @@ impl State {
     }
 
     pub fn select_payload_row(&mut self, row: usize) {
+        self.cancel_byte_search();
         if let ObjectDetail::Payload(_, content) = &mut self.object_detail
             && let Some(span) = content.range(row)
         {
@@ -1075,22 +1078,103 @@ impl State {
         self.select_content_span(span, false);
     }
 
+    pub fn set_source_query(&mut self, query: String) {
+        if query != self.query {
+            self.cancel_byte_search();
+            self.query = query;
+        }
+    }
+
     pub fn find_content(&mut self, direction: SearchDirection) {
         let Some(content) = &self.content else {
             return;
         };
-        match content.search(&self.query, direction) {
+        let request = content.search_request(self.query.clone(), direction);
+        self.start_byte_search(SearchTarget::Source, request);
+    }
+
+    fn start_byte_search(&mut self, target: SearchTarget, request: ByteSearch) {
+        self.supersede_selection();
+        self.search_ticket.supersede();
+        if self.send(Request::Search(self.search_ticket.clone(), target, request)) {
+            self.searching = Some(target);
+        }
+    }
+
+    pub const fn byte_search_pending(&self) -> bool {
+        self.searching.is_some()
+    }
+
+    pub fn cancel_byte_search(&mut self) {
+        if self.searching.take().is_some() {
+            self.search_ticket.supersede();
+        }
+    }
+
+    fn receive_byte_search(
+        &mut self,
+        ticket: &InteractionTicket,
+        target: SearchTarget,
+        search: &ByteSearch,
+        result: Result<Option<std::ops::Range<usize>>, &'static str>,
+    ) {
+        if !ticket.is_current() || self.searching != Some(target) {
+            return;
+        }
+        self.searching = None;
+        let matches = match target {
+            SearchTarget::Source => {
+                self.tab == Tab::Content
+                    && self.query == search.query
+                    && self
+                        .content
+                        .as_ref()
+                        .is_some_and(|content| Arc::ptr_eq(&content.bytes, &search.bytes))
+            }
+            SearchTarget::Payload => {
+                self.tab == Tab::Objects
+                    && self.payload_query == search.query
+                    && matches!(&self.object_detail, ObjectDetail::Payload(_, content)
+                    if Arc::ptr_eq(&content.bytes, &search.bytes))
+            }
+        };
+        if !matches {
+            return;
+        }
+        match result {
             Ok(Some(span)) => {
+                let label = match target {
+                    SearchTarget::Source => "Source",
+                    SearchTarget::Payload => "Payload",
+                };
                 self.status = format!(
-                    "Source match at 0x{:08x} · {} bytes",
+                    "{label} match at 0x{:08x} · {} bytes",
                     span.start,
                     span.len()
                 );
-                self.select_content_span(span, true);
-                self.jump = self.content.as_ref().and_then(ContentView::jump);
-                self.jump_revision = self.jump_revision.wrapping_add(1);
+                match target {
+                    SearchTarget::Source => {
+                        self.select_content_span(span, true);
+                        self.jump = self.content.as_ref().and_then(ContentView::jump);
+                        self.jump_revision = self.jump_revision.wrapping_add(1);
+                    }
+                    SearchTarget::Payload => {
+                        if let ObjectDetail::Payload(_, content) = &mut self.object_detail {
+                            content.select_span(span);
+                            self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
+                            self.revision = self.revision.wrapping_add(1);
+                        }
+                    }
+                }
             }
-            Ok(None) => "No matching bytes in this decoded stream".clone_into(&mut self.status),
+            Ok(None) => match target {
+                SearchTarget::Source => {
+                    "No matching bytes in this decoded stream".clone_into(&mut self.status);
+                }
+                SearchTarget::Payload => {
+                    "No matching bytes in this stream representation".clone_into(&mut self.status);
+                }
+            },
             Err(error) => error.clone_into(&mut self.status),
         }
     }
@@ -1494,6 +1578,7 @@ impl State {
             self.render_errors = errors;
             if changed {
                 if self.content.is_some() {
+                    self.cancel_byte_search();
                     self.cancel_content_index();
                     self.content = None;
                     self.source_occurrences.clear();
@@ -1584,6 +1669,9 @@ impl State {
             }
             Reply::ContentIndexed(ticket, bytes, index) => {
                 self.receive_content_index(&ticket, &bytes, index);
+            }
+            Reply::SearchCompleted(ticket, target, search, result) => {
+                self.receive_byte_search(&ticket, target, &search, result);
             }
             Reply::Picked(ticket, side, page, result) => {
                 if ticket.is_current() && side == self.active && page == self.page {
@@ -2247,6 +2335,20 @@ mod tests {
         Ok(())
     }
 
+    fn complete_byte_search(
+        state: &mut State,
+        rx: &mut UnboundedReceiver<Request>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Request::Search(ticket, target, search) = rx.try_recv()? else {
+            return Err("expected byte search request".into());
+        };
+        let result = search
+            .execute(|| ticket.is_current())
+            .ok_or("search cancelled")?;
+        state.receive(Reply::SearchCompleted(ticket, target, search, result));
+        Ok(())
+    }
+
     fn selected_source_span(state: &State) -> Option<std::ops::Range<usize>> {
         state
             .content
@@ -2283,6 +2385,7 @@ mod tests {
         };
         state.query = "f".to_owned();
         state.find_content(SearchDirection::Forward);
+        complete_byte_search(&mut state, &mut rx)?;
         let selected = state.selection.ok_or("source match must select a paint")?;
         let span = selected_source_span(&state).ok_or("source match missing")?;
         assert_eq!(&inspection.contents[0].bytes()[span.clone()], b"f");
@@ -2338,6 +2441,65 @@ mod tests {
         assert!(state.tab == Tab::Content);
         assert_eq!(state.selection, selected);
         assert_eq!(selected_source_span(&state), row_span);
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_byte_searches_cannot_replace_newer_queries_or_selections()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.tab = Tab::Content;
+        state.content = Some(ContentView::binary(0, Arc::from(&b"abc def abc"[..])));
+        state.set_source_query("abc".to_owned());
+        state.find_content(SearchDirection::Forward);
+        let Request::Search(old, target, request) = rx.try_recv()? else {
+            return Err("expected original search".into());
+        };
+        let result = request.execute(|| true).ok_or("cancelled")?;
+        state.set_source_query("def".to_owned());
+        assert!(!old.is_current());
+        state.find_content(SearchDirection::Forward);
+        assert!(state.byte_search_pending());
+        state.receive(Reply::SearchCompleted(old, target, request, result));
+        assert!(state.byte_search_pending());
+        assert_eq!(selected_source_span(&state), None);
+        complete_byte_search(&mut state, &mut rx)?;
+        assert_eq!(selected_source_span(&state), Some(4..7));
+        assert!(!state.byte_search_pending());
+
+        state.tab = Tab::Objects;
+        let id = ObjectId::new(4, 0);
+        state.object_detail = ObjectDetail::Payload(
+            StreamEncoding::Decoded,
+            ContentView::binary(id, Arc::from(&b"needle other"[..])),
+        );
+        state.set_payload_query("needle".to_owned());
+        state.find_payload(SearchDirection::Forward);
+        let Request::Search(old, target, request) = rx.try_recv()? else {
+            return Err("expected payload search".into());
+        };
+        let result = request.execute(|| true).ok_or("cancelled")?;
+        state.payload_offset = "8".to_owned();
+        state.jump_payload_offset();
+        assert!(!old.is_current());
+        state.receive(Reply::SearchCompleted(old, target, request, result));
+        assert!(
+            matches!(&state.object_detail, ObjectDetail::Payload(_, content)
+            if content.selected == Some(8..9))
+        );
+        state.find_payload(SearchDirection::Backward);
+        let Request::Search(old, target, request) = rx.try_recv()? else {
+            return Err("expected second payload search".into());
+        };
+        let result = request.execute(|| true).ok_or("cancelled")?;
+        state.close_object_detail();
+        assert!(!old.is_current());
+        state.receive(Reply::SearchCompleted(old, target, request, result));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
+        assert!(!state.byte_search_pending());
         Ok(())
     }
 
@@ -2651,6 +2813,7 @@ mod tests {
         ));
         state.payload_query = "hex: 00 6e".to_owned();
         state.find_payload(SearchDirection::Forward);
+        complete_byte_search(&mut state, &mut rx)?;
         let ObjectDetail::Payload(StreamEncoding::Decoded, content) = &state.object_detail else {
             return Err("expected decoded result".into());
         };

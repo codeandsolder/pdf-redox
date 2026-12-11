@@ -1,5 +1,6 @@
 use crate::{
     backlinks::{Backlinks, ReferenceIndex},
+    content_view::ByteSearch,
     report_view::ReportView,
     session_io,
     source_paints::IndexedPage,
@@ -125,6 +126,12 @@ pub struct PickRequest {
     pub previous: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTarget {
+    Source,
+    Payload,
+}
+
 #[derive(Debug)]
 pub enum Request {
     Open(Side, PathBuf),
@@ -134,6 +141,7 @@ pub enum Request {
     Backlinks(InteractionTicket, Side, ObjectId),
     Payload(InteractionTicket, Side, ObjectId, StreamEncoding),
     IndexContent(InteractionTicket, InspectionContent),
+    Search(InteractionTicket, SearchTarget, ByteSearch),
     Pick(PickRequest),
     Hidden,
     Save(PathBuf),
@@ -164,6 +172,12 @@ pub enum Reply {
         Result<Arc<[u8]>, String>,
     ),
     ContentIndexed(InteractionTicket, Arc<[u8]>, Arc<InstructionIndex>),
+    SearchCompleted(
+        InteractionTicket,
+        SearchTarget,
+        ByteSearch,
+        Result<Option<std::ops::Range<usize>>, &'static str>,
+    ),
     Picked(
         InteractionTicket,
         Side,
@@ -858,22 +872,23 @@ impl Worker {
             .map(|doc| &doc.source)
     }
 
+    fn render_view(&mut self, key: RenderKey, ticket: &InteractionTicket) -> Reply {
+        match render_documents(
+            &mut self.documents,
+            &mut self.comparison_cache,
+            &key,
+            ticket,
+        ) {
+            Some(result) => Reply::Rendered(key, Box::new(result)),
+            None => Reply::RenderCancelled(key),
+        }
+    }
+
     fn dispatch(&mut self, request: Request) -> Option<Reply> {
         Some(match request {
             Request::Open(side, path) => self.open_document(side, path),
             Request::Optimize(config) => self.optimize_document(config),
-            Request::Render(key, ticket) => {
-                let result = render_documents(
-                    &mut self.documents,
-                    &mut self.comparison_cache,
-                    &key,
-                    &ticket,
-                );
-                match result {
-                    Some(result) => Reply::Rendered(key, Box::new(result)),
-                    None => Reply::RenderCancelled(key),
-                }
-            }
+            Request::Render(key, ticket) => self.render_view(key, &ticket),
             Request::Object(ticket, side, id) => {
                 let result = ticket.run(|| {
                     Some(
@@ -910,6 +925,10 @@ impl Worker {
             Request::IndexContent(ticket, content) => {
                 let index = ticket.run(|| content.instruction_index(|| ticket.is_current()))?;
                 Reply::ContentIndexed(ticket, content.bytes().clone(), index)
+            }
+            Request::Search(ticket, target, search) => {
+                let result = ticket.run(|| search.execute(|| ticket.is_current()))?;
+                Reply::SearchCompleted(ticket, target, search, result)
             }
             Request::Pick(request) => {
                 let result = request.ticket.run(|| {
@@ -1458,4 +1477,4 @@ pub mod difference;
 
 #[path = "benchmark.rs"]
 mod benchmark;
-pub use benchmark::{run as benchmark, run_pair as benchmark_pair};
+pub use benchmark::{run as benchmark, run_pair as benchmark_pair, run_source as benchmark_source};

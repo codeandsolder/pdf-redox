@@ -69,10 +69,112 @@ fn search_bytes(query: &str) -> Result<Vec<u8>, &'static str> {
         .collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchDirection {
     Forward,
     Backward,
+}
+
+/// Immutable search input; the worker need not consult mutable view state.
+#[derive(Debug)]
+pub struct ByteSearch {
+    pub bytes: Arc<[u8]>,
+    pub query: String,
+    selected_start: Option<usize>,
+    direction: SearchDirection,
+}
+
+impl ByteSearch {
+    /// None means cancellation; Some(Ok(None)) is a completed search with
+    /// no match. Search candidate starts in bounded chunks with enough
+    /// overlap for the entire needle, including at a chunk boundary.
+    pub fn execute(
+        &self,
+        mut current: impl FnMut() -> bool,
+    ) -> Option<Result<Option<Range<usize>>, &'static str>> {
+        if !current() {
+            return None;
+        }
+        let needle = match search_bytes(&self.query) {
+            Ok(needle) => needle,
+            Err(error) => return Some(Err(error)),
+        };
+        let Some(last) = self.bytes.len().checked_sub(needle.len()) else {
+            return Some(Ok(None));
+        };
+        let count = last + 1;
+        let offset = match self.direction {
+            SearchDirection::Forward => {
+                let start = self
+                    .selected_start
+                    .map_or(0, |start| start.saturating_add(1))
+                    .min(count);
+                let finder = memmem::Finder::new(&needle);
+                scan_starts(
+                    &self.bytes,
+                    needle.len(),
+                    [start..count, 0..start],
+                    self.direction,
+                    &mut current,
+                    |bytes| finder.find(bytes),
+                )
+            }
+            SearchDirection::Backward => {
+                let start = self.selected_start.unwrap_or(count).min(count);
+                let finder = memmem::FinderRev::new(&needle);
+                scan_starts(
+                    &self.bytes,
+                    needle.len(),
+                    [0..start, start..count],
+                    self.direction,
+                    &mut current,
+                    |bytes| finder.rfind(bytes),
+                )
+            }
+        }
+        .ok()?;
+        current().then(|| Ok(offset.map(|start| start..start + needle.len())))
+    }
+}
+
+const SEARCH_CHUNK: usize = 1024 * 1024;
+
+fn scan_starts(
+    bytes: &[u8],
+    needle_len: usize,
+    ranges: [Range<usize>; 2],
+    direction: SearchDirection,
+    mut current: impl FnMut() -> bool,
+    mut find: impl FnMut(&[u8]) -> Option<usize>,
+) -> Result<Option<usize>, ()> {
+    // Large needles do not cause repeated scans of nearly identical giant
+    // windows: the number of candidate starts grows with needle length.
+    let chunk = SEARCH_CHUNK.max(needle_len);
+    for mut range in ranges {
+        while !range.is_empty() {
+            if !current() {
+                return Err(());
+            }
+            let starts = match direction {
+                SearchDirection::Forward => {
+                    let end = range.start.saturating_add(chunk).min(range.end);
+                    let starts = range.start..end;
+                    range.start = end;
+                    starts
+                }
+                SearchDirection::Backward => {
+                    let start = range.end.saturating_sub(chunk).max(range.start);
+                    let starts = start..range.end;
+                    range.end = start;
+                    starts
+                }
+            };
+            if let Some(offset) = find(&bytes[starts.start..starts.end + needle_len - 1]) {
+                return Ok(Some(starts.start + offset));
+            }
+        }
+    }
+    Ok(None)
 }
 
 impl<I> ContentView<I> {
@@ -222,41 +324,24 @@ impl<I> ContentView<I> {
         )
     }
 
-    /// Find a match by its actual decoded byte offset, including overlapping
-    /// matches and wrapping at either end of the stream.
-    pub fn search(
+    pub fn search_request(&self, query: String, direction: SearchDirection) -> ByteSearch {
+        ByteSearch {
+            bytes: self.bytes.clone(),
+            query,
+            selected_start: self.selected.as_ref().map(|span| span.start),
+            direction,
+        }
+    }
+
+    #[cfg(test)]
+    fn search(
         &self,
         query: &str,
         direction: SearchDirection,
     ) -> Result<Option<Range<usize>>, &'static str> {
-        let needle = search_bytes(query)?;
-        let bytes = &self.bytes[..];
-        let offset = match direction {
-            SearchDirection::Forward => {
-                let start = self
-                    .selected
-                    .as_ref()
-                    .map_or(0, |span| span.start.saturating_add(1))
-                    .min(bytes.len());
-                let finder = memmem::Finder::new(&needle);
-                finder
-                    .find(&bytes[start..])
-                    .map(|offset| start + offset)
-                    .or_else(|| finder.find(bytes))
-            }
-            SearchDirection::Backward => {
-                let end = self
-                    .selected
-                    .as_ref()
-                    .map_or(bytes.len(), |span| {
-                        span.start.saturating_add(needle.len().saturating_sub(1))
-                    })
-                    .min(bytes.len());
-                let finder = memmem::FinderRev::new(&needle);
-                finder.rfind(&bytes[..end]).or_else(|| finder.rfind(bytes))
-            }
-        };
-        Ok(offset.map(|start| start..start + needle.len()))
+        self.search_request(query.to_owned(), direction)
+            .execute(|| true)
+            .ok_or("cancelled test search")?
     }
 
     /// An explicit hex query requests byte-level display even when the
@@ -384,6 +469,88 @@ mod tests {
             Some(3..6)
         );
         assert_eq!(content.search("AAA", SearchDirection::Forward)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_search_keeps_boundary_matches_and_wraps_in_both_directions()
+    -> Result<(), &'static str> {
+        let first = SEARCH_CHUNK - 2;
+        let second = 2 * SEARCH_CHUNK + 7;
+        let needle = b"abcde";
+        let mut bytes = vec![0; 3 * SEARCH_CHUNK];
+        bytes[first..first + needle.len()].copy_from_slice(needle);
+        bytes[second..second + needle.len()].copy_from_slice(needle);
+        let mut view = ContentView::binary(0, Arc::from(bytes));
+        let first_span = first..first + needle.len();
+        let second_span = second..second + needle.len();
+        for (direction, expected) in [
+            (SearchDirection::Forward, first_span.clone()),
+            (SearchDirection::Forward, second_span.clone()),
+            (SearchDirection::Forward, first_span.clone()),
+            (SearchDirection::Backward, second_span),
+            (SearchDirection::Backward, first_span),
+        ] {
+            let actual = view.search("abcde", direction)?;
+            assert_eq!(actual, Some(expected.clone()));
+            view.select_span(expected);
+        }
+        let mut checks = 0;
+        let search = view.search_request("not present".to_owned(), SearchDirection::Forward);
+        assert!(
+            search
+                .execute(|| {
+                    checks += 1;
+                    checks <= 2
+                })
+                .is_none()
+        );
+        assert_eq!(search.execute(|| true), Some(Ok(None)));
+        Ok(())
+    }
+
+    #[test]
+    fn chunked_search_matches_independent_overlapping_byte_oracle() -> Result<(), &'static str> {
+        let bytes = b"aaaaabaabaabaaaa";
+        let mut view = ContentView::binary(0, Arc::from(&bytes[..]));
+        for query in [
+            "a",
+            "aa",
+            "aaa",
+            "ab",
+            "aab",
+            "b",
+            "missing",
+            "aaaaaaaaaaaaaaaaaaaa",
+        ] {
+            let matches = bytes
+                .windows(query.len())
+                .enumerate()
+                .filter_map(|(start, candidate)| (candidate == query.as_bytes()).then_some(start))
+                .collect::<Vec<_>>();
+            for selected in 0..=bytes.len() {
+                view.select_span(selected..selected.saturating_add(1));
+                let forward = matches
+                    .iter()
+                    .copied()
+                    .find(|&offset| offset > selected)
+                    .or_else(|| matches.first().copied());
+                let backward = matches
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&offset| offset < selected)
+                    .or_else(|| matches.last().copied());
+                assert_eq!(
+                    view.search(query, SearchDirection::Forward)?,
+                    forward.map(|offset| offset..offset + query.len())
+                );
+                assert_eq!(
+                    view.search(query, SearchDirection::Backward)?,
+                    backward.map(|offset| offset..offset + query.len())
+                );
+            }
+        }
         Ok(())
     }
 

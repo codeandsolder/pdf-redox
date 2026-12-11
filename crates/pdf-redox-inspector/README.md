@@ -92,6 +92,11 @@ overwriting an existing path; enter a new destination when saving again.
   controls cycle every distinct matching occurrence in encounter order,
   retaining the exact source byte range; following source from a selected
   paint retains that occurrence rather than silently selecting the first.
+  Literal and hexadecimal byte searches in both the source and binary payload
+  panes run on the worker over immutable byte snapshots, with cooperative
+  cancellation between bounded overlapping search chunks. A new query,
+  selection or document cancels obsolete search results; matches crossing
+  chunk boundaries and wraparound preserve exact byte offsets.
   Switching away cancels unneeded index work and ignores obsolete replies.
   **Incoming refs** finds all source indirect objects directly referencing the
   selected object, including nested direct dictionaries and arrays and stream
@@ -184,3 +189,15 @@ The optional page number defaults to 1. This reports independent registered
 rendering, three cold/warm heatmap samples per scale, panning reuse, overlapping
 and page-exclusive pixel counts, and maximum RGB delta. Timings exclude native
 presentation and UI layout.
+
+To isolate source navigation without rasterizing pages:
+
+```sh
+cargo run --profile validation -p pdf-redox-inspector -- --benchmark-source document.pdf:22
+```
+
+This reports interpreter and reverse-index construction times separately,
+then times up to 256 sampled real source ranges against both the old
+first-match linear scan and the all-occurrence linear reference. Every
+indexed query must return exactly the same ordered occurrences as the
+all-occurrence reference before timings are emitted.
