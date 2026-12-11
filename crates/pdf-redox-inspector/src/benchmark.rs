@@ -1,7 +1,7 @@
 //! Reproducible renderer-side benchmark of the interactive workload.
 use super::{
-    Document, DocumentInfo, EDGE, GUTTER, InteractionTicket, PickRequest, Side, TileKey, open,
-    pick, pick_with, render, render_tile, tile_image,
+    Document, DocumentInfo, EDGE, GUTTER, InteractionTicket, PickRequest, RenderedPage, Side,
+    TileKey, open, pick, pick_with, render, render_tile, tile_image,
 };
 use crate::tiles;
 use serde_json::{Value, json};
@@ -197,5 +197,129 @@ pub fn run(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<()
             json!({"path":path,"page":number,"bytes":info.bytes,"objects":info.objects.len(),"paints":inspection.nodes.len(),"open_ms":open_ms,"inspection_ms":inspection_ms,"samples":samples})
         );
     }
+    Ok(())
+}
+
+/// Render independently decoded before/after pages on the registered grid,
+/// including partially overlapping edge tiles, exactly as the live inspector.
+fn paired_frame(
+    documents: &mut [Document; 2],
+    page: usize,
+    scale: f64,
+    viewport: Rect,
+    extents: [Rect; 2],
+) -> Result<[RenderedPage; 2], String> {
+    let [before_keys, after_keys] =
+        tiles::registered_visible(page, scale, viewport, extents.map(Some));
+    let union = extents[0].union(extents[1]);
+    let [before, after] = documents;
+    Ok([
+        render(before, page, &before_keys, Some(union), || true)?.ok_or("Missing before page")?,
+        render(after, page, &after_keys, Some(union), || true)?.ok_or("Missing after page")?,
+    ])
+}
+
+fn pair_sample(
+    documents: &mut [Document; 2],
+    page: usize,
+    scale: f64,
+    extents: [Rect; 2],
+) -> Result<Value, String> {
+    let viewport = Rect::from_center_size(
+        extents[0].union(extents[1]).center(),
+        (1536.0 / scale, 1024.0 / scale),
+    );
+    let (frame, render_ms) = timed(|| paired_frame(documents, page, scale, viewport, extents));
+    let [before, after] = frame?;
+    let (pan_frame, pan_ms) = timed(|| {
+        paired_frame(
+            documents,
+            page,
+            scale,
+            viewport + Vec2::new(512.0 / scale, 0.0),
+            extents,
+        )
+    });
+    let [pan_before, pan_after] = pan_frame?;
+    let mut cold_ms = Vec::new();
+    let mut warm_ms = Vec::new();
+    let mut pan_cold_ms = Vec::new();
+    let mut pan_warm_ms = Vec::new();
+    let mut stats = None;
+    for _ in 0..3 {
+        let mut cache = super::difference::DifferenceCache::default();
+        let (cold, ms) = timed(|| cache.build(&before, &after, || true));
+        cold_ms.push(ms);
+        let cold = cold?.ok_or("comparison cancelled")?;
+        let (warm, ms) = timed(|| cache.build(&before, &after, || true));
+        warm_ms.push(ms);
+        let warm = warm?.ok_or("comparison cancelled")?;
+        if cold.stats != warm.stats || stats.is_some_and(|expected| expected != cold.stats) {
+            return Err("Comparison statistics changed across cache states".to_owned());
+        }
+        stats = Some(cold.stats);
+        let (pan_cold, ms) = timed(|| {
+            super::difference::DifferenceCache::default().build(&pan_before, &pan_after, || true)
+        });
+        pan_cold_ms.push(ms);
+        let (pan_warm, ms) = timed(|| cache.build(&pan_before, &pan_after, || true));
+        pan_warm_ms.push(ms);
+        let pan_cold = pan_cold?.ok_or("comparison cancelled")?;
+        let pan_warm = pan_warm?.ok_or("comparison cancelled")?;
+        if pan_cold.stats != pan_warm.stats {
+            return Err("Panned comparison statistics changed across cache states".to_owned());
+        }
+        std::hint::black_box((cold, warm, pan_cold, pan_warm));
+    }
+    let stats = stats.ok_or("No comparison samples")?;
+    Ok(json!({
+        "density": scale,
+        "tiles": [before.tiles.len(), after.tiles.len()],
+        "render_ms": render_ms,
+        "pan_render_ms": pan_ms,
+        "difference_cold_ms": cold_ms,
+        "difference_cached_ms": warm_ms,
+        "difference_uncached_pan_ms": pan_cold_ms,
+        "difference_pan_ms": pan_warm_ms,
+        "compared_pixels": stats.compared,
+        "changed_pixels": stats.changed,
+        "before_only_pixels": stats.before_only,
+        "after_only_pixels": stats.after_only,
+        "max_channel_delta": stats.max_delta,
+    }))
+}
+
+pub fn run_pair(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
+    let before = PathBuf::from(arguments.next().ok_or("Supply a before and after PDF")?);
+    let after = PathBuf::from(arguments.next().ok_or("Supply an after PDF")?);
+    let number = arguments.next().map_or(Ok(1), |value| {
+        value
+            .to_str()
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or("Invalid page number")
+    })?;
+    if arguments.next().is_some() {
+        return Err("Usage: --benchmark-pair before.pdf after.pdf [page]".to_owned());
+    }
+    let page = number.checked_sub(1).ok_or("Pages are one-based")?;
+    let (documents, open_ms) =
+        timed(|| Ok::<_, String>([open(before.clone())?, open(after.clone())?]));
+    let mut documents = documents?;
+    let (extents, inspection_ms) = timed(|| {
+        let [before, after] = &mut documents;
+        Ok::<_, String>([before.inspect(page)?.extent, after.inspect(page)?.extent])
+    });
+    let extents = extents?;
+    let mut samples = Vec::new();
+    for scale in [1.0, 4.0, 16.0] {
+        samples.push(pair_sample(&mut documents, page, scale, extents)?);
+    }
+    println!(
+        "{}",
+        json!({
+            "before":before.to_string_lossy(),"after":after.to_string_lossy(),"page":number,"open_ms":open_ms,
+            "inspection_ms":inspection_ms,"samples":samples
+        })
+    );
     Ok(())
 }

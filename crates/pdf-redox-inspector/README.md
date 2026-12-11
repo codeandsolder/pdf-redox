@@ -169,4 +169,13 @@ at 1, 4 and 16 pixels per PDF point, cached retrieval, panning, full-raster vers
 single-pixel picking and raster comparisons against individually rendered tiles.
 Reports also include cold, warm and panned identical-raster comparison timing
 (with uncached panning as a reference).
-Timings exclude native presentation and UI layout.
+For actual before/after comparisons (including unequal page sizes), run:
+
+```sh
+cargo run --profile validation -p pdf-redox-inspector -- --benchmark-pair before.pdf after.pdf 22
+```
+
+The optional page number defaults to 1. This reports independent registered
+rendering, three cold/warm heatmap samples per scale, panning reuse, overlapping
+and page-exclusive pixel counts, and maximum RGB delta. Timings exclude native
+presentation and UI layout.

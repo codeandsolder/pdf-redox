@@ -21,6 +21,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.next();
         return worker::benchmark(args).map_err(Into::into);
     }
+    if args.peek().is_some_and(|arg| arg == "--benchmark-pair") {
+        args.next();
+        return worker::benchmark_pair(args).map_err(Into::into);
+    }
     let runtime = tokio::runtime::Runtime::new()?;
     let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
     let (tx, replies) = tokio::sync::mpsc::unbounded_channel();
