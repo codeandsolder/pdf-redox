@@ -422,21 +422,32 @@ enum Metrics {
     Cid(Box<CidMetrics>),
 }
 
+/// Type 3 glyphs are arbitrary graphics programs rather than outlines.
+/// ISO 32000-1, 9.3.6: only rendering mode 3 affects Type 3 text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum FontPaint {
+    #[default]
+    Unknown,
+    Outline,
+    Type3,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct FontInfo {
     encoding: Encoding,
     metrics: Metrics,
     unicode: Option<Box<FontCMap>>,
-    pub(super) ordinary_paint: bool,
+    pub(super) paint: FontPaint,
 }
 
 impl FontInfo {
     pub(super) fn read(document: &EditDocument, font: &OwnedDictionary) -> Result<Self> {
         let subtype = resolved_name(document, font.get(b"Subtype".as_slice()))?.unwrap_or_default();
-        let ordinary_paint = matches!(
-            subtype.as_slice(),
-            b"Type1" | b"MMType1" | b"TrueType" | b"Type0"
-        );
+        let paint = match subtype.as_slice() {
+            b"Type1" | b"MMType1" | b"TrueType" | b"Type0" => FontPaint::Outline,
+            b"Type3" => FontPaint::Type3,
+            _ => FontPaint::Unknown,
+        };
         let unicode = match font.get(b"ToUnicode".as_slice()) {
             Some(value) => FontCMap::read(document, CurrentValue::Owned(value))?.map(Box::new),
             None => None,
@@ -458,10 +469,11 @@ impl FontInfo {
                 Metrics::Unknown
             };
             (encoding, metrics)
-        } else if matches!(
-            subtype.as_slice(),
-            b"Type1" | b"MMType1" | b"TrueType" | b"Type3"
-        ) {
+        } else if paint == FontPaint::Type3 {
+            // Renderer advances include FontMatrix. A fallback based only on
+            // Widths would invent both position and ink geometry.
+            (Encoding::Simple, Metrics::Unknown)
+        } else if paint == FontPaint::Outline {
             let first = match font.get(b"FirstChar".as_slice()) {
                 Some(value) => integer(document, value)?.unwrap_or(0),
                 None => 0,
@@ -488,7 +500,7 @@ impl FontInfo {
             encoding,
             metrics,
             unicode,
-            ordinary_paint,
+            paint,
         })
     }
 
