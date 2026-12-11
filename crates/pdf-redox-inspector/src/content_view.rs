@@ -2,12 +2,45 @@ use memchr::memmem;
 use pdf_redox::inspection::InstructionIndex;
 use std::{fmt::Write as _, ops::Range, sync::Arc};
 
+/// Number of complete bytes that fit in a monospace hex row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HexColumns {
+    Four,
+    Eight,
+    Sixteen,
+    ThirtyTwo,
+}
+
+impl HexColumns {
+    pub fn for_width(width: f64) -> Self {
+        if width >= 900.0 {
+            Self::ThirtyTwo
+        } else if width >= 512.0 {
+            Self::Sixteen
+        } else if width >= 320.0 {
+            Self::Eight
+        } else {
+            Self::Four
+        }
+    }
+
+    const fn count(self) -> usize {
+        match self {
+            Self::Four => 4,
+            Self::Eight => 8,
+            Self::Sixteen => 16,
+            Self::ThirtyTwo => 32,
+        }
+    }
+}
+
 pub struct ContentView<I = usize> {
     pub stream: I,
     pub bytes: Arc<[u8]>,
     index: Option<Arc<InstructionIndex>>,
     pub selected: Option<Range<usize>>,
     prefer_hex: bool,
+    columns: HexColumns,
 }
 
 /// Parse literal UTF-8 bytes or a whitespace-separated hexadecimal sequence.
@@ -55,6 +88,7 @@ impl<I> ContentView<I> {
             index,
             selected: None,
             prefer_hex: false,
+            columns: HexColumns::Sixteen,
         };
         if let Some(span) = selected {
             content.select_span(span);
@@ -70,6 +104,7 @@ impl<I> ContentView<I> {
             index: None,
             selected: None,
             prefer_hex: true,
+            columns: HexColumns::Sixteen,
         }
     }
 
@@ -125,9 +160,13 @@ impl<I> ContentView<I> {
         Ok(())
     }
 
+    pub fn set_columns(&mut self, columns: HexColumns) {
+        self.columns = columns;
+    }
+
     pub fn len(&self) -> usize {
         if self.hex() {
-            self.bytes.len().div_ceil(16)
+            self.bytes.len().div_ceil(self.columns.count())
         } else {
             self.operators().len()
         }
@@ -135,9 +174,13 @@ impl<I> ContentView<I> {
 
     pub fn range(&self, row: usize) -> Option<Range<usize>> {
         if self.hex() {
-            let start = row.checked_mul(16)?;
-            (start < self.bytes.len())
-                .then(|| start..start.saturating_add(16).min(self.bytes.len()))
+            let start = row.checked_mul(self.columns.count())?;
+            (start < self.bytes.len()).then(|| {
+                start
+                    ..start
+                        .saturating_add(self.columns.count())
+                        .min(self.bytes.len())
+            })
         } else {
             self.operators().get(row).cloned()
         }
@@ -159,7 +202,7 @@ impl<I> ContentView<I> {
     pub fn jump(&self) -> Option<usize> {
         let selected = self.selected.as_ref()?;
         if self.hex() {
-            (selected.start < self.bytes.len()).then_some(selected.start / 16)
+            (selected.start < self.bytes.len()).then_some(selected.start / self.columns.count())
         } else {
             self.overlapping_operator(selected)
         }
@@ -397,6 +440,28 @@ mod tests {
             content.selection_summary(),
             "Selected 0x0000000e–0x00000013 (exclusive) · 5 B"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reflow_preserves_exact_selection_and_final_partial_row() -> Result<(), &'static str> {
+        let mut content = ContentView::binary(0, Arc::from((0_u8..35).collect::<Vec<_>>()));
+        content.select_span(14..19);
+        content.set_columns(HexColumns::Eight);
+        assert_eq!(content.len(), 5);
+        assert_eq!(content.jump(), Some(1));
+        assert_eq!(content.range(4), Some(32..35));
+        assert_eq!(
+            content.row(1).ok_or("row")?,
+            "▶ 00000008  08 09 0a 0b 0c 0d [0e 0f]"
+        );
+        content.set_columns(HexColumns::Four);
+        assert_eq!(content.jump(), Some(3));
+        assert_eq!(content.selected, Some(14..19));
+        assert_eq!(content.range(8), Some(32..35));
+        content.set_columns(HexColumns::ThirtyTwo);
+        assert_eq!(content.jump(), Some(0));
+        assert_eq!(content.range(1), Some(32..35));
         Ok(())
     }
 

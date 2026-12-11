@@ -3,7 +3,7 @@ use crate::{
     backlinks::Backlinks,
     camera::{Camera, Pane},
     config_editor::ConfigEditor,
-    content_view::{ContentView, SearchDirection},
+    content_view::{ContentView, HexColumns, SearchDirection},
     hidden_review::{HiddenFilter, HiddenReview},
     report_view::{ReportMode, ReportView},
     worker::{
@@ -40,6 +40,15 @@ pub enum ComparisonMode {
     Split,
     Single,
     Difference,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum PayloadTool {
+    #[default]
+    Browse,
+    Find,
+    Offset,
+    Export,
 }
 
 /// Document-scoped history of visited indirect objects. Repeated selection
@@ -121,6 +130,8 @@ pub struct State {
     pub details: Option<CosInspection>,
     pub object_detail: ObjectDetail,
     detail_ticket: InteractionTicket,
+    pub payload_tool: PayloadTool,
+    hex_columns: HexColumns,
     pub payload_query: String,
     pub payload_offset: String,
     pub payload_path: String,
@@ -196,6 +207,8 @@ impl State {
             details: None,
             object_detail: ObjectDetail::Fields,
             detail_ticket: InteractionTicket::default(),
+            payload_tool: PayloadTool::Browse,
+            hex_columns: HexColumns::Eight,
             payload_query: String::new(),
             payload_offset: String::new(),
             payload_path: String::new(),
@@ -536,10 +549,31 @@ impl State {
         self.jump = None;
     }
 
+    pub fn resize_inspector(&mut self, size: Size) {
+        let columns = HexColumns::for_width(size.width);
+        if columns == self.hex_columns {
+            return;
+        }
+        self.hex_columns = columns;
+        if let Some(content) = &mut self.content {
+            content.set_columns(columns);
+            if self.tab == Tab::Content {
+                self.jump = content.jump();
+                self.jump_revision = self.jump_revision.wrapping_add(1);
+            }
+        }
+        if let ObjectDetail::Payload(_, content) = &mut self.object_detail {
+            content.set_columns(columns);
+            self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn close_object_detail(&mut self) {
         if !matches!(self.object_detail, ObjectDetail::Fields) {
             self.detail_ticket.supersede();
             self.object_detail = ObjectDetail::Fields;
+            self.payload_tool = PayloadTool::Browse;
             self.payload_query.clear();
             self.payload_offset.clear();
             self.payload_path.clear();
@@ -975,6 +1009,9 @@ impl State {
             self.request_content_index(content);
         } else {
             self.cancel_content_index();
+        }
+        if let Some(content) = &mut self.content {
+            content.set_columns(self.hex_columns);
         }
         self.jump = self.content.as_ref().and_then(ContentView::jump);
         self.jump_revision = self.jump_revision.wrapping_add(1);
@@ -1427,7 +1464,11 @@ impl State {
     ) {
         if self.current_object_reply(ticket, side, id) {
             self.object_detail = match result {
-                Ok(bytes) => ObjectDetail::Payload(encoding, ContentView::binary(id, bytes)),
+                Ok(bytes) => {
+                    let mut content = ContentView::binary(id, bytes);
+                    content.set_columns(self.hex_columns);
+                    ObjectDetail::Payload(encoding, content)
+                }
                 Err(error) => ObjectDetail::PayloadFailed(encoding, error),
             };
             self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
