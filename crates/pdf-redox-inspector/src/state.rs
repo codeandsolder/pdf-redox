@@ -5,8 +5,8 @@ use crate::{
     content_view::{ContentView, SearchDirection},
     report_view::{ReportMode, ReportView},
     worker::{
-        DocumentInfo, PickRequest, RenderKey, RenderedPage, Reply, Request, Side,
-        difference::RenderedDifference,
+        DocumentInfo, InteractionTicket, PickRequest, RenderErrors, RenderKey, RenderedPage, Reply,
+        Request, Side, difference::RenderedDifference,
     },
 };
 use pdf_redox::{Config, HiddenTextFinding, ObjectId, cos_inspection::CosInspection};
@@ -88,7 +88,7 @@ pub struct State {
     pub bounds: bool,
     pub invisible: bool,
     pub visible_pick: bool,
-    pick_ticket: u64,
+    pick_ticket: InteractionTicket,
     pub hidden: Vec<HiddenTextFinding>,
     pub hidden_scanned: bool,
     pending_hidden: Option<usize>,
@@ -103,11 +103,12 @@ pub struct State {
     pub busy: bool,
     rendering: Option<RenderKey>,
     rendered: Option<RenderKey>,
+    render_errors: RenderErrors,
     pub tab: Tab,
     pub selection: Option<usize>,
     pub object: Option<ObjectId>,
     object_history: [ObjectHistory; 2],
-    object_ticket: u64,
+    object_ticket: InteractionTicket,
     pub object_error: Option<String>,
     pub details: Option<CosInspection>,
     pub content: Option<ContentView>,
@@ -151,7 +152,7 @@ impl State {
             bounds: false,
             invisible: false,
             visible_pick: true,
-            pick_ticket: 0,
+            pick_ticket: InteractionTicket::default(),
             hidden: Vec::new(),
             hidden_scanned: false,
             pending_hidden: None,
@@ -166,11 +167,12 @@ impl State {
             busy: false,
             rendering: None,
             rendered: None,
+            render_errors: RenderErrors::default(),
             tab: Tab::Paint,
             selection: None,
             object: None,
             object_history: std::array::from_fn(|_| ObjectHistory::default()),
-            object_ticket: 0,
+            object_ticket: InteractionTicket::default(),
             object_error: None,
             details: None,
             content: None,
@@ -292,6 +294,18 @@ impl State {
         self.rendering.is_some()
     }
 
+    pub fn render_errors(&self) -> Option<&RenderErrors> {
+        (!self.busy && !self.render_pending() && !self.render_errors.is_empty())
+            .then_some(&self.render_errors)
+    }
+
+    pub fn retry_render(&mut self) {
+        if self.render_errors().is_some() {
+            self.rendered = None;
+            self.schedule();
+        }
+    }
+
     pub fn display_status(&self) -> String {
         if self.busy || !self.render_pending() {
             return self.status.clone();
@@ -394,8 +408,8 @@ impl State {
 
     /// Any newer explicit selection supersedes asynchronous paint and
     /// hidden-source reveals, regardless of which inspector tab is active.
-    const fn supersede_selection(&mut self) {
-        self.pick_ticket = self.pick_ticket.wrapping_add(1);
+    fn supersede_selection(&mut self) {
+        self.pick_ticket.supersede();
         self.pending_hidden = None;
     }
 
@@ -408,7 +422,7 @@ impl State {
     }
 
     fn clear_object_selection(&mut self) {
-        self.object_ticket = self.object_ticket.wrapping_add(1);
+        self.object_ticket.supersede();
         self.object = None;
         self.details = None;
         self.object_error = None;
@@ -583,7 +597,7 @@ impl State {
         self.object = Some(id);
         self.details = None;
         self.object_error = None;
-        self.object_ticket = self.object_ticket.wrapping_add(1);
+        self.object_ticket.supersede();
         if reveal {
             self.query.clear();
         }
@@ -596,7 +610,7 @@ impl State {
         if reveal {
             self.jump_revision = self.jump_revision.wrapping_add(1);
         }
-        if !self.send(Request::Object(self.object_ticket, self.active, id)) {
+        if !self.send(Request::Object(self.object_ticket.clone(), self.active, id)) {
             self.object_error = Some(self.status.clone());
         }
     }
@@ -813,25 +827,29 @@ impl State {
                     return;
                 };
                 let point = viewport.transform.inverse() * point;
+                if !page.inspection.extent.contains(point) {
+                    self.selection = None;
+                    return;
+                }
                 let difference = self.mode == ComparisonMode::Difference;
                 let invisible = !difference && self.invisible;
                 if self.visible_pick && !invisible && (difference || !self.geometry_only) {
-                    let tile = page
+                    // A loaded inspection is not evidence that a raster was
+                    // displayed. Do not select a paint through a blank tile
+                    // while a new viewport or comparison is being rendered.
+                    if difference && self.difference.is_none() {
+                        return;
+                    }
+                    let Some((tile, _)) = page
                         .tiles
                         .iter()
                         .find(|(key, _)| key.rect().contains(point))
-                        .map_or_else(
-                            || {
-                                tiles::TileKey::at(
-                                    self.page,
-                                    viewport.scale * self.device_scale,
-                                    point,
-                                )
-                            },
-                            |(key, _)| *key,
-                        );
+                    else {
+                        return;
+                    };
+                    let tile = *tile;
                     self.send(Request::Pick(PickRequest {
-                        ticket: self.pick_ticket,
+                        ticket: self.pick_ticket.clone(),
                         side,
                         tile,
                         sampling_extent: page.sampling_extent,
@@ -879,6 +897,25 @@ impl State {
         }
     }
 
+    pub fn selected_bounds(&self) -> Option<Rect> {
+        self.pages[self.active.index()]
+            .as_ref()?
+            .inspection
+            .nodes
+            .get(self.selection?)?
+            .bounds
+            .filter(Rect::is_finite)
+    }
+
+    pub fn focus_selection(&mut self) {
+        if let (Some(bounds), Some(pane)) = (self.selected_bounds(), self.pane(self.active)) {
+            let extent = self.extent();
+            if self.camera.focus(bounds, pane, extent) {
+                self.schedule();
+            }
+        }
+    }
+
     pub fn zoom(&mut self, factor: f64) {
         if let Some(pane) = self.pane(self.active) {
             self.camera.zoom_at(factor, pane.rect.center(), pane);
@@ -890,6 +927,7 @@ impl State {
         self.pages = [None, None];
         self.difference = None;
         self.rendered = None;
+        self.render_errors = RenderErrors::default();
         self.clear_page_selection();
         self.refresh();
     }
@@ -992,9 +1030,7 @@ impl State {
                         None
                     };
                     self.rendered = Some(key);
-                    if !errors.is_empty() {
-                        self.status = errors.join(" · ");
-                    }
+                    self.render_errors = errors;
                     if changed {
                         self.refresh();
                     }
@@ -1010,7 +1046,7 @@ impl State {
                 }
             }
             Reply::Object(ticket, side, id, result) => {
-                if ticket == self.object_ticket && side == self.active && Some(id) == self.object {
+                if ticket.is_current() && side == self.active && Some(id) == self.object {
                     match result {
                         Ok(details) => self.details = Some(details),
                         Err(error) => self.object_error = Some(error),
@@ -1018,7 +1054,7 @@ impl State {
                 }
             }
             Reply::Picked(ticket, side, page, result) => {
-                if ticket == self.pick_ticket && side == self.active && page == self.page {
+                if ticket.is_current() && side == self.active && page == self.page {
                     match result {
                         Ok(Some(id)) => self.select_paint(id, true),
                         Ok(None) => {
@@ -1235,37 +1271,61 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn revisiting_a_page_during_another_render_reissues_the_lost_view()
-    -> Result<(), Box<dyn std::error::Error>> {
+    struct RenderFixture {
+        _runtime: tokio::runtime::Runtime,
+        state: State,
+        rx: tokio::sync::mpsc::UnboundedReceiver<Request>,
+    }
+
+    fn render_fixture() -> Result<RenderFixture, Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
         let (_, replies) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::new(runtime.handle().clone(), requests, replies);
         state.docs[0] = Some(document("original.pdf", 2));
         state.canvas_size = Size::new(1200.0, 800.0);
+        state.status = "Opened Before".to_owned();
         state.schedule();
-        let Request::Render(first) = rx.try_recv()? else {
-            return Err("expected first render".into());
-        };
-        let empty_result = || {
-            Box::new(crate::worker::RenderResult {
-                pages: [None, None],
-                difference: None,
-                errors: Vec::new(),
-            })
-        };
-        state.receive(Reply::Rendered(first.clone(), empty_result()));
+        Ok(RenderFixture {
+            _runtime: runtime,
+            state,
+            rx,
+        })
+    }
+
+    fn next_render(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
+    ) -> Result<RenderKey, Box<dyn std::error::Error>> {
+        match rx.try_recv()? {
+            Request::Render(key) => Ok(key),
+            _ => Err("expected render request".into()),
+        }
+    }
+
+    fn empty_render_result() -> Box<crate::worker::RenderResult> {
+        Box::new(crate::worker::RenderResult {
+            pages: [None, None],
+            difference: None,
+            errors: RenderErrors::default(),
+        })
+    }
+
+    #[test]
+    fn revisiting_a_page_during_another_render_reissues_the_lost_view()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let first = next_render(&mut rx)?;
+        state.receive(Reply::Rendered(first.clone(), empty_render_result()));
         state.go(1);
-        let Request::Render(second) = rx.try_recv()? else {
-            return Err("expected second render".into());
-        };
+        let second = next_render(&mut rx)?;
         assert_eq!(second.page, 1);
         state.go(0);
-        state.receive(Reply::Rendered(second, empty_result()));
-        let Request::Render(revisited) = rx.try_recv()? else {
-            return Err("expected replacement render".into());
-        };
+        state.receive(Reply::Rendered(second, empty_render_result()));
+        let revisited = next_render(&mut rx)?;
         assert_eq!(revisited, first);
         Ok(())
     }
@@ -1273,34 +1333,92 @@ mod tests {
     #[test]
     fn pending_render_status_tracks_current_page_and_restores_last_action()
     -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let first = next_render(&mut rx)?;
+        assert_eq!(state.display_status(), "Rendering page 1…");
+        state.go(1);
+        assert_eq!(state.display_status(), "Rendering page 2…");
+        state.receive(Reply::Rendered(first, empty_render_result()));
+        let second = next_render(&mut rx)?;
+        assert_eq!(second.page, 1);
+        state.receive(Reply::Rendered(second, empty_render_result()));
+        assert_eq!(state.display_status(), "Opened Before");
+        Ok(())
+    }
+
+    #[test]
+    fn render_diagnostics_are_page_scoped_and_retryable() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let first = next_render(&mut rx)?;
+        let failed = || {
+            Box::new(crate::worker::RenderResult {
+                pages: [None, None],
+                difference: None,
+                errors: RenderErrors {
+                    pages: [Some("invalid page dimensions".to_owned()), None],
+                    comparison: None,
+                },
+            })
+        };
+        state.receive(Reply::Rendered(first.clone(), failed()));
+        assert_eq!(
+            state
+                .render_errors()
+                .and_then(|errors| errors.pages[0].as_deref()),
+            Some("invalid page dimensions")
+        );
+        assert_eq!(state.display_status(), "Opened Before");
+        state.retry_render();
+        let retry = next_render(&mut rx)?;
+        assert_eq!(retry, first);
+        assert!(state.render_errors().is_none());
+        state.go(1);
+        state.receive(Reply::Rendered(retry, failed()));
+        let second = next_render(&mut rx)?;
+        assert_eq!(second.page, 1);
+        state.receive(Reply::Rendered(second, empty_render_result()));
+        assert!(state.render_errors().is_none());
+        assert_eq!(state.display_status(), "Opened Before");
+        Ok(())
+    }
+
+    #[test]
+    fn visible_picking_requires_a_displayed_raster_but_geometry_picking_does_not()
+    -> Result<(), Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (_, replies) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::new(runtime.handle().clone(), requests, replies);
-        state.docs[0] = Some(document("original.pdf", 2));
+        let mut rendered = crate::worker::tests::rendered_fixture()?;
+        let mut info = document("fixture.pdf", 1);
+        info.pages[0] = rendered.inspection.extent.size();
+        state.docs[0] = Some(info);
         state.canvas_size = Size::new(1200.0, 800.0);
-        state.status = "Opened Before".to_owned();
-        state.schedule();
-        let Request::Render(first) = rx.try_recv()? else {
-            return Err("expected first render".into());
-        };
-        assert_eq!(state.display_status(), "Rendering page 1…");
-        state.go(1);
-        assert_eq!(state.display_status(), "Rendering page 2…");
-        let empty_result = || {
-            Box::new(crate::worker::RenderResult {
-                pages: [None, None],
-                difference: None,
-                errors: Vec::new(),
-            })
-        };
-        state.receive(Reply::Rendered(first, empty_result()));
-        let Request::Render(second) = rx.try_recv()? else {
-            return Err("expected second render".into());
-        };
-        assert_eq!(second.page, 1);
-        state.receive(Reply::Rendered(second, empty_result()));
-        assert_eq!(state.display_status(), "Opened Before");
+        let point = state.pane(Side::Before).ok_or("missing pane")?.transform
+            * yarugc_app::kurbo::Point::new(25.0, 25.0);
+        let tiles = std::mem::take(&mut rendered.tiles);
+        state.pages[0] = Some(rendered);
+        state.input(CanvasInput::Click(point));
+        assert!(rx.try_recv().is_err());
+        assert!(state.selection.is_none());
+        state.geometry_only = true;
+        state.input(CanvasInput::Click(point));
+        assert!(state.selection.is_some());
+        assert!(rx.try_recv().is_err());
+        state.geometry_only = false;
+        let page = state.pages[0].as_mut().ok_or("missing page")?;
+        page.tiles = tiles;
+        state.input(CanvasInput::Click(point));
+        assert!(matches!(rx.try_recv()?, Request::Pick(_)));
         Ok(())
     }
 
@@ -1311,16 +1429,12 @@ mod tests {
         let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (_, replies) = tokio::sync::mpsc::unbounded_channel();
         let mut state = State::new(runtime.handle().clone(), requests, replies);
-        let source = pdf_redox::SourcePdf::from_bytes(crate::worker::tests::fixture()?)?;
-        let inspection = std::sync::Arc::new(source.inspect_page(0)?);
+        let rendered = crate::worker::tests::rendered_fixture()?;
+        let inspection = rendered.inspection.clone();
         let mut info = document("fixture.pdf", 1);
         info.pages[0] = inspection.extent.size();
         state.docs[0] = Some(info);
-        state.pages[0] = Some(RenderedPage {
-            inspection: inspection.clone(),
-            sampling_extent: inspection.extent,
-            tiles: Vec::new(),
-        });
+        state.pages[0] = Some(rendered);
         state.canvas_size = Size::new(1200.0, 800.0);
         state.browse_content(0);
         let point = state.pane(Side::Before).ok_or("missing pane")?.transform
@@ -1436,7 +1550,7 @@ mod tests {
                     None,
                 ],
                 difference: None,
-                errors: Vec::new(),
+                errors: RenderErrors::default(),
             }),
         ));
         assert!(state.tab == Tab::Report);
@@ -1447,7 +1561,7 @@ mod tests {
 
     fn next_object_request(
         requests: &mut UnboundedReceiver<Request>,
-    ) -> Result<(u64, Side, ObjectId), tokio::sync::mpsc::error::TryRecvError> {
+    ) -> Result<(InteractionTicket, Side, ObjectId), tokio::sync::mpsc::error::TryRecvError> {
         loop {
             if let Request::Object(ticket, side, id) = requests.try_recv()? {
                 return Ok((ticket, side, id));

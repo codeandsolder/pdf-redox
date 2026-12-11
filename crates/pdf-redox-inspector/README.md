@@ -40,10 +40,18 @@ configuration that generated the result, including hidden-text overrides.
   pages; the cache checks the group layout before reusing a tile. Choose
   **Before** or **After** to control which paint tree is inspected by clicks.
   If either page is missing, the comparison explicitly reports it.
-- Drag to pan and scroll to zoom around the cursor. By default, clicks select
+- Drag to pan and scroll to zoom around the cursor. **Fit paint** centers
+  the selected paint's bounds in both registered panes without changing the
+  selection; **Fit** restores the whole-page view. By default, clicks select
   paints whose omission changes the composited pixel. Repeated clicks cycle
   through contributing paints. Disable **Visible contribution** for structural
-  geometry picking (including occluded or invisible paint).
+  geometry picking (including occluded or invisible paint). Visible picking
+  requires a displayed raster tile; structural picking can operate while
+  the raster is pending. Superseded object and paint requests are cancelled
+  before execution, and an in-flight paint probe stops between candidates.
+- Rendering failures are reported independently for each document and the
+  registered comparison, without overwriting the last optimizer/open/save
+  status. **Retry rendering** reissues the current viewport.
 - Object colors, geometry-only rendering, bounds and invisible text can be
   enabled independently.
 - Paint selection reveals the corresponding row and expands its ancestors.

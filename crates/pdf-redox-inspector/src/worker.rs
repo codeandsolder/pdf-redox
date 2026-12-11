@@ -13,7 +13,10 @@ use std::{
     fs,
     io::Write as _,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use yarugc_app::kurbo::{Point, Rect};
@@ -78,9 +81,25 @@ pub struct RenderKey {
     pub tiles: [Vec<TileKey>; 2],
 }
 
+/// A supersedable interaction shared by the UI and worker. Cancellation
+/// only invalidates this operation; it never interrupts document mutation.
+#[derive(Debug, Clone, Default)]
+pub struct InteractionTicket(Arc<AtomicBool>);
+
+impl InteractionTicket {
+    pub fn supersede(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        *self = Self::default();
+    }
+
+    pub fn is_current(&self) -> bool {
+        !self.0.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Debug)]
 pub struct PickRequest {
-    pub ticket: u64,
+    pub ticket: InteractionTicket,
     pub side: Side,
     pub tile: TileKey,
     pub sampling_extent: Rect,
@@ -93,7 +112,7 @@ pub enum Request {
     Open(Side, PathBuf),
     Optimize(Box<Config>),
     Render(RenderKey),
-    Object(u64, Side, ObjectId),
+    Object(InteractionTicket, Side, ObjectId),
     Pick(PickRequest),
     Hidden,
     Save(PathBuf),
@@ -104,18 +123,40 @@ pub enum Reply {
     Opened(Side, DocumentInfo),
     Optimized(DocumentInfo, Box<Config>, Result<Box<ReportView>, String>),
     Rendered(RenderKey, Box<RenderResult>),
-    Object(u64, Side, ObjectId, Result<CosInspection, String>),
-    Picked(u64, Side, usize, Result<Option<usize>, String>),
+    Object(
+        InteractionTicket,
+        Side,
+        ObjectId,
+        Result<CosInspection, String>,
+    ),
+    Picked(
+        InteractionTicket,
+        Side,
+        usize,
+        Result<Option<usize>, String>,
+    ),
     Hidden(Result<Vec<HiddenTextFinding>, String>),
     Saved(PathBuf),
     Failed(String),
+}
+
+#[derive(Debug, Default)]
+pub struct RenderErrors {
+    pub pages: [Option<String>; 2],
+    pub comparison: Option<String>,
+}
+
+impl RenderErrors {
+    pub fn is_empty(&self) -> bool {
+        self.pages.iter().all(Option::is_none) && self.comparison.is_none()
+    }
 }
 
 #[derive(Debug)]
 pub struct RenderResult {
     pub pages: [Option<RenderedPage>; 2],
     pub difference: Option<difference::RenderedDifference>,
-    pub errors: Vec<String>,
+    pub errors: RenderErrors,
 }
 
 struct Document {
@@ -507,6 +548,9 @@ fn pick_with(
     request: &PickRequest,
     cutout: bool,
 ) -> Result<Option<usize>, String> {
+    if !request.ticket.is_current() {
+        return Ok(None);
+    }
     let inspection = document.inspect(request.tile.page)?;
     let page = &document.source.syntax().pages()[request.tile.page];
     if !inspection.extent.contains(request.point) {
@@ -516,6 +560,9 @@ fn pick_with(
     let Some(offset) = sample_offset(tile_point, EDGE + 2 * GUTTER) else {
         return Ok(None);
     };
+    if !request.ticket.is_current() {
+        return Ok(None);
+    }
     let cache = hayro::RenderCache::new();
     // A render queued after the displayed frame can replace the cache entry
     // with an edge group of a different extent. Pick the sampling layout
@@ -558,6 +605,9 @@ fn pick_with(
         .skip(start)
         .chain(candidates.iter().take(start))
     {
+        if !request.ticket.is_current() {
+            return Ok(None);
+        }
         let Some(address) = &node.address else {
             continue;
         };
@@ -640,15 +690,12 @@ fn render_documents(documents: &mut [Option<Document>; 2], key: &RenderKey) -> R
         None
     };
     let mut pages = [None, None];
-    let mut errors = Vec::new();
+    let mut errors = RenderErrors::default();
     for (i, document) in documents.iter_mut().enumerate() {
         if let Some(document) = document {
             match render(document, key.page, &key.tiles[i], extent) {
                 Ok(page) => pages[i] = page,
-                Err(error) => errors.push(format!(
-                    "{}: {error}",
-                    if i == 0 { "Before" } else { "After" }
-                )),
+                Err(error) => errors.pages[i] = Some(error),
             }
         }
     }
@@ -658,7 +705,7 @@ fn render_documents(documents: &mut [Option<Document>; 2], key: &RenderKey) -> R
         match difference::build(before, after) {
             Ok(difference) => Some(difference),
             Err(error) => {
-                errors.push(error);
+                errors.comparison = Some(error);
                 None
             }
         }
@@ -708,17 +755,29 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
                 Reply::Rendered(key, Box::new(result))
             }
             Request::Object(ticket, side, id) => {
+                if !ticket.is_current() {
+                    continue;
+                }
                 let result = documents[side.index()]
                     .as_ref()
                     .ok_or_else(|| "Document not loaded".to_owned())
                     .and_then(|doc| doc.source.inspect_object(id).map_err(|e| e.to_string()));
+                if !ticket.is_current() {
+                    continue;
+                }
                 Reply::Object(ticket, side, id, result)
             }
             Request::Pick(request) => {
+                if !request.ticket.is_current() {
+                    continue;
+                }
                 let result = documents[request.side.index()]
                     .as_mut()
                     .ok_or_else(|| "Document not loaded".to_owned())
                     .and_then(|document| pick(document, &request));
+                if !request.ticket.is_current() {
+                    continue;
+                }
                 Reply::Picked(request.ticket, request.side, request.tile.page, result)
             }
             Request::Hidden => {
@@ -824,6 +883,53 @@ pub mod tests {
         Ok(Document::new(SourcePdf::from_bytes(pdf(&objects)?)?, None))
     }
 
+    pub fn rendered_fixture() -> Result<RenderedPage, Box<dyn std::error::Error>> {
+        let mut document = Document::new(SourcePdf::from_bytes(fixture()?)?, None);
+        let key = TileKey::at(0, 1.0, Point::new(25.0, 25.0));
+        render(&mut document, 0, &[key], None)?.ok_or_else(|| "fixture page missing".into())
+    }
+
+    #[test]
+    fn superseded_interactions_emit_no_replies_and_keep_new_requests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut object_ticket = InteractionTicket::default();
+        let mut pick_ticket = InteractionTicket::default();
+        let id = ObjectId::new(1, 0);
+        let point = Point::new(10.0, 10.0);
+        requests.send(Request::Object(object_ticket.clone(), Side::Before, id))?;
+        requests.send(Request::Pick(PickRequest {
+            ticket: pick_ticket.clone(),
+            side: Side::Before,
+            tile: TileKey::at(0, 1.0, point),
+            sampling_extent: Rect::new(0.0, 0.0, 100.0, 100.0),
+            point,
+            previous: None,
+        }))?;
+        object_ticket.supersede();
+        pick_ticket.supersede();
+        requests.send(Request::Object(object_ticket, Side::After, id))?;
+        requests.send(Request::Pick(PickRequest {
+            ticket: pick_ticket,
+            side: Side::After,
+            tile: TileKey::at(1, 1.0, point),
+            sampling_extent: Rect::new(0.0, 0.0, 100.0, 100.0),
+            point,
+            previous: None,
+        }))?;
+        drop(requests);
+        run(rx, &tx);
+        assert!(
+            matches!(replies.try_recv()?, Reply::Object(ticket, Side::After, actual, Err(_)) if ticket.is_current() && actual == id)
+        );
+        assert!(
+            matches!(replies.try_recv()?, Reply::Picked(ticket, Side::After, 1, Err(_)) if ticket.is_current())
+        );
+        assert!(replies.try_recv().is_err());
+        Ok(())
+    }
+
     #[test]
     fn revisiting_pages_reuses_inspections_and_preserves_page_specific_picking()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -834,7 +940,7 @@ pub mod tests {
         let second = render(&mut document, 1, &[], None)?.ok_or("second page missing")?;
         assert_ne!(first.inspection.page_object, second.inspection.page_object);
         let request = PickRequest {
-            ticket: 0,
+            ticket: InteractionTicket::default(),
             side: Side::Before,
             tile,
             sampling_extent: first.sampling_extent,
@@ -914,7 +1020,7 @@ pub mod tests {
         let tile = TileKey::at(0, 1.0, point);
         let displayed = render(&mut document, 0, &[tile], None)?.ok_or("missing page")?;
         let request = PickRequest {
-            ticket: 0,
+            ticket: InteractionTicket::default(),
             side: Side::Before,
             tile,
             sampling_extent: displayed.sampling_extent,
@@ -947,7 +1053,7 @@ pub mod tests {
         for point in points {
             let tile = TileKey::at(0, scale, point);
             let request = PickRequest {
-                ticket: 0,
+                ticket: InteractionTicket::default(),
                 side: Side::Before,
                 tile,
                 sampling_extent: document.inspect(0)?.extent,
@@ -988,7 +1094,7 @@ pub mod tests {
             pick(
                 &mut document,
                 &PickRequest {
-                    ticket: 1,
+                    ticket: InteractionTicket::default(),
                     side: Side::Before,
                     tile,
                     sampling_extent: rendered.sampling_extent,
