@@ -47,7 +47,11 @@ overwriting an existing path; enter a new destination when saving again.
   the corresponding page extents, not a whole-document equivalence proof.
   Tile gutters are excluded from the counts. Both sides use identical
   raster-group dimensions in comparison mode, even for differently sized
-  pages; the cache checks the group layout before reusing a tile. Choose
+  pages; the cache checks the group layout before reusing a tile.
+  A separate bounded 48-tile comparison cache reuses the exact heatmap and
+  per-tile statistics while both immutable raster identities and page extents
+  match. Panning only recomputes new or changed tiles; statistics are still
+  accumulated over the current loaded tiles, not the cached history. Choose
   **Before** or **After** to control which paint tree is inspected by clicks.
   If either page is missing, the comparison explicitly reports it.
 - Drag to pan and scroll to zoom around the cursor. **Fit paint** centers
@@ -128,4 +132,6 @@ Specify one or more PDF paths, optionally suffixed with a one-based page number.
 The benchmark emits JSON lines with open and inspection times, viewport rendering
 at 1, 4 and 16 pixels per PDF point, cached retrieval, panning, full-raster versus
 single-pixel picking and raster comparisons against individually rendered tiles.
+Reports also include cold, warm and panned identical-raster comparison timing
+(with uncached panning as a reference).
 Timings exclude native presentation and UI layout.

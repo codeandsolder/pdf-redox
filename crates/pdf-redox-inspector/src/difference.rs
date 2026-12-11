@@ -7,7 +7,7 @@ use yarugc_app::{
     peniko::ImageBrush,
 };
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DifferenceStats {
     pub compared: usize,
     pub changed: usize,
@@ -33,6 +33,14 @@ enum Sample {
 }
 
 impl DifferenceStats {
+    fn accumulate(&mut self, tile: Self) {
+        self.compared += tile.compared;
+        self.changed += tile.changed;
+        self.before_only += tile.before_only;
+        self.after_only += tile.after_only;
+        self.max_delta = self.max_delta.max(tile.max_delta);
+    }
+
     fn record(&mut self, sample: Sample) {
         match sample {
             Sample::Outside => {}
@@ -143,40 +151,124 @@ fn compare_tile(
     Ok(tile_image(output.into_flattened()))
 }
 
-pub fn build(before: &RenderedPage, after: &RenderedPage) -> Result<RenderedDifference, String> {
-    let extents = [before.inspection.extent, after.inspection.extent];
-    let before_tiles: HashMap<_, _> = before
-        .tiles
-        .iter()
-        .map(|(key, image)| (*key, image))
-        .collect();
-    let after_tiles: HashMap<_, _> = after
-        .tiles
-        .iter()
-        .map(|(key, image)| (*key, image))
-        .collect();
-    let keys = before.tiles.iter().map(|(key, _)| *key).chain(
-        after
+// A 516×516 RGBA tile occupies about 1 MiB. Keep a bounded comparison
+// working set independently of the two source-raster caches.
+const CACHE_TILES: usize = 48;
+
+#[derive(Clone, Copy, PartialEq)]
+struct TileInputs {
+    extents: [Rect; 2],
+    images: [Option<u64>; 2],
+}
+
+struct CachedDifference {
+    inputs: TileInputs,
+    used: u64,
+    image: ImageBrush,
+    stats: DifferenceStats,
+}
+
+/// A comparison is reusable only for the same immutable raster identities
+/// and sample-coverage extents. LOD and page identity are in the tile key.
+#[derive(Default)]
+pub struct DifferenceCache {
+    tiles: HashMap<TileKey, CachedDifference>,
+    clock: u64,
+}
+
+impl DifferenceCache {
+    pub fn clear(&mut self) {
+        self.tiles.clear();
+        self.clock = 0;
+    }
+
+    fn tile(
+        &mut self,
+        key: TileKey,
+        extents: [Rect; 2],
+        images: [Option<&ImageBrush>; 2],
+    ) -> Result<(ImageBrush, DifferenceStats), String> {
+        let inputs = TileInputs {
+            extents,
+            images: images.map(|image| image.map(|brush| brush.image.data.id())),
+        };
+        self.clock = self.clock.wrapping_add(1);
+        if let Some(cached) = self.tiles.get_mut(&key)
+            && cached.inputs == inputs
+        {
+            cached.used = self.clock;
+            return Ok((cached.image.clone(), cached.stats));
+        }
+        let mut stats = DifferenceStats::default();
+        let image = compare_tile(key, extents, images, &mut stats)?;
+        self.tiles.insert(
+            key,
+            CachedDifference {
+                inputs,
+                used: self.clock,
+                image: image.clone(),
+                stats,
+            },
+        );
+        Ok((image, stats))
+    }
+
+    fn trim(&mut self) {
+        let excess = self.tiles.len().saturating_sub(CACHE_TILES);
+        if excess != 0 {
+            let mut ages = self
+                .tiles
+                .values()
+                .map(|tile| tile.used)
+                .collect::<Vec<_>>();
+            let (_, cutoff, _) = ages.select_nth_unstable(excess - 1);
+            let cutoff = *cutoff;
+            self.tiles.retain(|_, tile| tile.used > cutoff);
+        }
+    }
+
+    pub fn build(
+        &mut self,
+        before: &RenderedPage,
+        after: &RenderedPage,
+    ) -> Result<RenderedDifference, String> {
+        let extents = [before.inspection.extent, after.inspection.extent];
+        let before_tiles: HashMap<_, _> = before
             .tiles
             .iter()
-            .map(|(key, _)| *key)
-            .filter(|key| !before_tiles.contains_key(key)),
-    );
-    let mut stats = DifferenceStats::default();
-    let tiles = keys
-        .map(|key| {
-            let images = [
-                before_tiles.get(&key).copied(),
-                after_tiles.get(&key).copied(),
-            ];
-            compare_tile(key, extents, images, &mut stats).map(|image| (key, image))
+            .map(|(key, image)| (*key, image))
+            .collect();
+        let after_tiles: HashMap<_, _> = after
+            .tiles
+            .iter()
+            .map(|(key, image)| (*key, image))
+            .collect();
+        let keys = before.tiles.iter().map(|(key, _)| *key).chain(
+            after
+                .tiles
+                .iter()
+                .map(|(key, _)| *key)
+                .filter(|key| !before_tiles.contains_key(key)),
+        );
+        let mut stats = DifferenceStats::default();
+        let tiles = keys
+            .map(|key| {
+                let images = [
+                    before_tiles.get(&key).copied(),
+                    after_tiles.get(&key).copied(),
+                ];
+                let (image, tile_stats) = self.tile(key, extents, images)?;
+                stats.accumulate(tile_stats);
+                Ok((key, image))
+            })
+            .collect::<Result<Vec<_>, String>>();
+        self.trim();
+        Ok(RenderedDifference {
+            extent: extents[0].union(extents[1]),
+            tiles: tiles?,
+            stats,
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(RenderedDifference {
-        extent: extents[0].union(extents[1]),
-        tiles,
-        stats,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +277,87 @@ mod tests {
 
     fn image(color: [u8; 4]) -> ImageBrush {
         tile_image(color.repeat(DIMENSION * DIMENSION))
+    }
+
+    fn page(extent: Rect, tiles: Vec<(TileKey, ImageBrush)>) -> RenderedPage {
+        RenderedPage {
+            inspection: std::sync::Arc::new(pdf_redox::inspection::PageInspection {
+                extent,
+                page_object: None,
+                nodes: Vec::new(),
+                contents: Vec::new(),
+            }),
+            sampling_extent: extent,
+            tiles,
+        }
+    }
+
+    #[test]
+    fn comparison_reuses_overlap_but_invalidates_changed_rasters_and_extents() -> Result<(), String>
+    {
+        let left = TileKey::at(0, 1.0, Point::ORIGIN);
+        let right = TileKey::at(0, 1.0, Point::new(512.0, 0.0));
+        let extent = Rect::new(0.0, 0.0, 1024.0, 2.0);
+        let black = image([0, 0, 0, 255]);
+        let red = image([255, 0, 0, 255]);
+        let before = page(extent, vec![(left, black.clone()), (right, black.clone())]);
+        let after = page(extent, vec![(left, black.clone()), (right, red.clone())]);
+        let mut cache = DifferenceCache::default();
+        let first = cache.build(&before, &after)?;
+        assert_eq!(
+            first.stats,
+            DifferenceStats {
+                compared: 2048,
+                changed: 1024,
+                before_only: 0,
+                after_only: 0,
+                max_delta: 255,
+            }
+        );
+        let warm = cache.build(&before, &after)?;
+        assert_eq!(warm.stats, first.stats);
+        let ids = |result: &RenderedDifference| {
+            result
+                .tiles
+                .iter()
+                .map(|(_, image)| image.image.data.id())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&warm), ids(&first));
+        let before_pan = page(extent, vec![(right, black.clone())]);
+        let after_pan = page(extent, vec![(right, red)]);
+        let panned = cache.build(&before_pan, &after_pan)?;
+        assert_eq!(panned.stats.compared, 1024);
+        assert_eq!(panned.stats.changed, 1024);
+        assert_eq!(ids(&panned), [first.tiles[1].1.image.data.id()]);
+
+        let replaced = page(extent, vec![(right, black.clone())]);
+        let equal = cache.build(&before_pan, &replaced)?;
+        assert_eq!(equal.stats.changed, 0);
+        assert_eq!(equal.stats.max_delta, 0);
+        assert_ne!(ids(&equal), ids(&panned));
+        let shortened = page(Rect::new(0.0, 0.0, 700.0, 2.0), vec![(right, black)]);
+        let resized = cache.build(&before_pan, &shortened)?;
+        assert_eq!(
+            resized.stats,
+            DifferenceStats {
+                compared: 376,
+                changed: 0,
+                before_only: 648,
+                after_only: 0,
+                max_delta: 0,
+            }
+        );
+        assert_ne!(ids(&resized), ids(&equal));
+        cache.clear();
+        let rebuilt = cache.build(&before_pan, &shortened)?;
+        assert_eq!(rebuilt.stats, resized.stats);
+        assert_ne!(ids(&rebuilt), ids(&resized));
+        assert_eq!(
+            rebuilt.tiles[0].1.image.data.data(),
+            resized.tiles[0].1.image.data.data()
+        );
+        Ok(())
     }
 
     #[test]

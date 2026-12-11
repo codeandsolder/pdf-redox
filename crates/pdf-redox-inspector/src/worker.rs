@@ -678,7 +678,11 @@ fn common_sampling_extent(documents: &[Option<Document>; 2], page: usize) -> Opt
         .then(|| before.union(after))
 }
 
-fn render_documents(documents: &mut [Option<Document>; 2], key: &RenderKey) -> RenderResult {
+fn render_documents(
+    documents: &mut [Option<Document>; 2],
+    comparison_cache: &mut difference::DifferenceCache,
+    key: &RenderKey,
+) -> RenderResult {
     // Use identical group dimensions for both pages, including partial edge
     // groups on unequal page sizes. The cached region must match that layout.
     let extent = if key.difference {
@@ -699,7 +703,7 @@ fn render_documents(documents: &mut [Option<Document>; 2], key: &RenderKey) -> R
     let difference = if key.difference
         && let [Some(before), Some(after)] = &pages
     {
-        match difference::build(before, after) {
+        match comparison_cache.build(before, after) {
             Ok(difference) => Some(difference),
             Err(error) => {
                 errors.comparison = Some(error);
@@ -720,6 +724,7 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
     // All parsed PDFs and interpreter state stay on one worker thread. UI
     // messages contain only owned, thread-safe inspection/rendering results.
     let mut documents: [Option<Document>; 2] = [None, None];
+    let mut comparison_cache = difference::DifferenceCache::default();
     while let Some(request) = requests.blocking_recv() {
         let reply = match request {
             Request::Open(side, path) => match open(path) {
@@ -729,6 +734,7 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
                         documents[1] = None;
                     }
                     documents[side.index()] = Some(document);
+                    comparison_cache.clear();
                     Reply::Opened(side, info)
                 }
                 Err(error) => Reply::Failed(error),
@@ -737,6 +743,7 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
                 Ok((document, report)) => {
                     let info = DocumentInfo::new(&document);
                     documents[1] = Some(document);
+                    comparison_cache.clear();
                     Reply::Optimized(
                         info,
                         config,
@@ -748,7 +755,7 @@ pub fn run(mut requests: UnboundedReceiver<Request>, replies: &UnboundedSender<R
                 Err(error) => Reply::Failed(error),
             },
             Request::Render(key) => {
-                let result = render_documents(&mut documents, &key);
+                let result = render_documents(&mut documents, &mut comparison_cache, &key);
                 Reply::Rendered(key, Box::new(result))
             }
             Request::Object(ticket, side, id) => {
@@ -1000,12 +1007,13 @@ pub mod tests {
         // Warm the cache at the original page's narrower edge group.
         render(&mut before, 0, &before_keys, None)?;
         let mut documents = [Some(before), Some(after)];
+        let mut comparison_cache = difference::DifferenceCache::default();
         let key = RenderKey {
             page: 0,
             difference: true,
             tiles: [before_keys, after_keys],
         };
-        let result = render_documents(&mut documents, &key);
+        let result = render_documents(&mut documents, &mut comparison_cache, &key);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         let result = result.difference.ok_or("missing comparison")?;
         assert_eq!(result.stats.compared, 30_000);
@@ -1020,7 +1028,7 @@ pub mod tests {
             difference: true,
             tiles: [key.tiles[0].clone(), key.tiles[0].clone()],
         };
-        let result = render_documents(&mut documents, &key);
+        let result = render_documents(&mut documents, &mut comparison_cache, &key);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         let result = result.difference.ok_or("missing identical comparison")?;
         assert_eq!(result.stats.compared, 30_000);
