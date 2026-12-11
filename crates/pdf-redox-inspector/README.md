@@ -1,0 +1,105 @@
+# PDF Redox Inspector
+
+Run from the workspace with the pinned Rust toolchain:
+
+```sh
+cargo run -p pdf-redox-inspector -- original.pdf
+cargo run -p pdf-redox-inspector -- original.pdf optimized.pdf
+```
+
+With a single document, edit the optimizer configuration and select **Optimize**
+to generate the after document. Alternatively, open an existing pair of PDFs.
+The separate output field defaults to the original filename with an
+`.optimized.pdf` suffix. Enter a fresh destination path and select **Save after**
+to write the result; opening a comparison file does not change this destination.
+The inspector never overwrites an existing file.
+The status below the workspace identifies whether the after PDF was generated
+with the current settings, with earlier settings, or opened externally.
+Editing settings while optimization runs does not change the configuration
+recorded for its result. **Restore after settings** restores the exact
+configuration that generated the result, including hidden-text overrides.
+
+## Inspecting a page
+
+- Type a one-based page number and press Enter or select **Go** to jump directly to it.
+  Pane headings show loaded filenames and identify missing comparison pages.
+- Hide **Config** and/or **Inspector** to give the page canvas more room, without
+  discarding optimizer settings or the active inspection.
+- **Split**, **Single**, and **Difference** share PDF-point coordinates, pan and
+  zoom. Single mode switches between registered before and after rasters.
+- Difference mode compares the actual white-composited RGB raster samples at
+  the same tile level and page coordinates. Unchanged pixels retain faint
+  grayscale context; red highlights every changed RGB sample, including
+  single-code-value changes. Blue and orange mark page area present only
+  before or after, respectively. A purple outline marks the selected paint
+  on the active inspection side; forensic overlays do not affect statistics.
+- Difference statistics cover the currently loaded tile cores, clipped to
+  the corresponding page extents, not a whole-document equivalence proof.
+  Tile gutters are excluded from the counts. Both sides use identical
+  raster-group dimensions in comparison mode, even for differently sized
+  pages; the cache checks the group layout before reusing a tile. Choose
+  **Before** or **After** to control which paint tree is inspected by clicks.
+  If either page is missing, the comparison explicitly reports it.
+- Drag to pan and scroll to zoom around the cursor. By default, clicks select
+  paints whose omission changes the composited pixel. Repeated clicks cycle
+  through contributing paints. Disable **Visible contribution** for structural
+  geometry picking (including occluded or invisible paint).
+- Object colors, geometry-only rendering, bounds and invisible text can be
+  enabled independently.
+- Paint selection reveals the corresponding row and expands its ancestors.
+  The COS tab lists indirect objects, lets you follow references, and shows
+  dictionary and array entries without recursively traversing indirect cycles.
+  Back and Forward retain the reference trail independently for each document;
+  branching after Back discards the forward path. Selecting a filtered row
+  preserves the filter. COS inspection is independent of page navigation,
+  and replacing a document clears only the applicable object history.
+- The Report tab shows exact input/output sizes and signed size change, a
+  searchable schema-driven metric explorer, ranked stage timings, and full
+  JSON. Metrics retain unambiguous JSON Pointer paths, including nested
+  maps and arrays; zero, false, null and empty values can be revealed.
+  Timing bars are relative to the slowest measured stage, not a sum of
+  possibly overlapping stage times. Search also filters hidden-text findings.
+- Browse all interpreted decoded streams from the Source tab, with stream
+  identity, byte length, and navigation between streams. Find next/previous
+  searches exact decoded bytes (case-sensitive literal UTF-8 text or
+  `hex: 42 49`), including bytes outside operator previews. Matches wrap
+  at stream boundaries and preserve exact offsets; unparsed bytes are
+  revealed in hex view, which is also selected for explicit hexadecimal queries.
+  The selected half-open byte range and length remain
+  visible; brackets identify the precise selected bytes in each hex row, even
+  across row boundaries. Operator navigation uses the ordered span index.
+  Search results can reveal the associated paint.
+- Searchable configuration controls come from typed core `Config` declarations.
+  Booleans, enum choices, numeric fields, optional PPI and category sets are
+  edited directly. Hidden-text findings support per-occurrence keep/remove
+  decisions. Core validation runs before optimization.
+
+The viewport is rendered in 512-pixel tiles with gutters, at the physical
+pixel density requested by zoom and display scaling. Tiles are rendered in fixed, page-aligned groups of up to 2 × 2 tiles.
+Adjacent tiles in each group are prefetched and cached, independent of page
+dimensions and viewport history. The four most recently inspected page trees
+per document are retained independently of the tile cache, avoiding repeated
+interpretation when revisiting nearby pages. Visible-contribution picking renders just the
+queried pixel with the same group extent as the displayed tile.
+Display tile ownership rectangles align to the physical pixel grid, including
+the canvas origin and DPI scale. Image sampling transforms stay unchanged,
+avoiding antialiased gaps at adjacent tile boundaries.
+Inspection overlays remain vector geometry. Paint provenance tracks nested
+content invocations and decoded operator byte ranges, including split page
+Contents streams. Select a stream location to browse operators or raw hex;
+resource links navigate to their COS objects.
+
+The native app uses the same parser revision and optimizer as the core library.
+It is an optional workspace member, not a dependency of the CLI or WASM UI.
+
+## Performance benchmark
+
+```sh
+cargo run --profile validation -p pdf-redox-inspector -- --benchmark input.pdf:22
+```
+
+Specify one or more PDF paths, optionally suffixed with a one-based page number.
+The benchmark emits JSON lines with open and inspection times, viewport rendering
+at 1, 4 and 16 pixels per PDF point, cached retrieval, panning, full-raster versus
+single-pixel picking and raster comparisons against individually rendered tiles.
+Timings exclude native presentation and UI layout.

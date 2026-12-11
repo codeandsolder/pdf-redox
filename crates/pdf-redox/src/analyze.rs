@@ -2110,6 +2110,16 @@ fn analyze_document_impl(
     })
 }
 
+/// Inspect hidden text without running unrelated deep compression or graph analyses.
+///
+/// # Errors
+///
+/// Returns an error when the source document or required page content cannot be decoded.
+pub fn analyze_pdf_hidden_text(input: &[u8]) -> Result<Vec<crate::HiddenTextFinding>> {
+    let document = EditDocument::from_bytes(input.to_vec())?;
+    crate::hidden_text::analyze_hidden_text(&document)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

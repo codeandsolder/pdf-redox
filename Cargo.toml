@@ -4,6 +4,7 @@ members = [
   "crates/pdf-redox",
   "crates/pdf-redox-cli",
   "crates/pdf-redox-wasm",
+  "crates/pdf-redox-inspector",
   "fuzz",
 ]
 default-members = [
@@ -20,6 +21,7 @@ repository = "https://github.com/codeandsolder/pdf-redox"
 version = "0.1.0"
 
 [workspace.dependencies]
+hayro = { git = "https://github.com/codeandsolder/hayro", rev = "b8dbd67adfe0d1a777c57f0e88a120a1189304a3" }
 hayro-syntax = { git = "https://github.com/codeandsolder/hayro", rev = "b8dbd67adfe0d1a777c57f0e88a120a1189304a3", default-features = false, features = ["std", "images"] }
 hayro-interpret = { git = "https://github.com/codeandsolder/hayro", rev = "b8dbd67adfe0d1a777c57f0e88a120a1189304a3" }
 hayro-cmap = { git = "https://github.com/codeandsolder/hayro", rev = "b8dbd67adfe0d1a777c57f0e88a120a1189304a3" }
@@ -78,3 +80,15 @@ codegen-units = 16
 incremental = false
 lto = false
 strip = "none"
+
+# Keep the native inspector on the same renderer/dependency families as YARUGC.
+[patch.crates-io]
+glifo = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/imaging-glyph-atlas" }
+vello_gpu = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/imaging-glyph-atlas" }
+ui-events-winit = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/wayland-modernization" }
+winit = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/wayland-modernization" }
+wayland-backend = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/wayland-modernization" }
+smithay-clipboard = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/wayland-modernization" }
+gpu-allocator = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/hashbrown-017" }
+png = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/ksp-image-codecs" }
+zlib-rs = { git = "https://github.com/codeandsolder/zlib-rs-fast", rev = "0ecc6ba11666060947214ec9c0211f16b262e52a" }
