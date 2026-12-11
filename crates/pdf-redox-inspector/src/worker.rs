@@ -1476,4 +1476,4 @@ pub mod difference;
 
 #[path = "benchmark.rs"]
 mod benchmark;
-pub use benchmark::{run as benchmark, run_pair as benchmark_pair};
+pub use benchmark::{run as benchmark, run_pair as benchmark_pair, run_source as benchmark_source};

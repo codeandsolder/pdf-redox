@@ -189,3 +189,15 @@ The optional page number defaults to 1. This reports independent registered
 rendering, three cold/warm heatmap samples per scale, panning reuse, overlapping
 and page-exclusive pixel counts, and maximum RGB delta. Timings exclude native
 presentation and UI layout.
+
+To isolate source navigation without rasterizing pages:
+
+```sh
+cargo run --profile validation -p pdf-redox-inspector -- --benchmark-source document.pdf:22
+```
+
+This reports interpreter and reverse-index construction times separately,
+then times up to 256 sampled real source ranges against both the old
+first-match linear scan and the all-occurrence linear reference. Every
+indexed query must return exactly the same ordered occurrences as the
+all-occurrence reference before timings are emitted.
