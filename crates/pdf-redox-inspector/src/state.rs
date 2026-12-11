@@ -1525,6 +1525,7 @@ mod tests {
             text: "hidden".to_owned(),
             raw_hex: String::new(),
             bounds: None,
+            bounds_kind: None,
             confidence: 1.0,
             artifact: false,
         });

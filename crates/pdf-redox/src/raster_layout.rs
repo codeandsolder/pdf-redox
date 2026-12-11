@@ -17,7 +17,9 @@ use crate::{
         normalize_content_stream, operand_numbers, resource_type_for_operator,
     },
     cos_fingerprint::exact_projected_dictionary_fingerprint,
-    hidden_text::{HiddenTextSharedContext, PhysicalHiddenTextScanner, hidden_text_shared_context},
+    hidden_text::{
+        FontSources, HiddenTextSharedContext, PhysicalHiddenTextScanner, hidden_text_shared_context,
+    },
     inline_images::{
         ContentTarget as InlineContentTarget, FragmentedInlineExternalizationStats,
         FragmentedInlineStaging, cleanup_fragmented_inline_staging,
@@ -1394,8 +1396,14 @@ impl TargetScanContext<'_> {
             let user_unit = page_state.user_unit(self.document, page)?;
             let mut scanner = RasterVectorScanner::new(self.document, resources, user_unit)?;
             let hidden_ranges = if let Some(context) = self.hidden_context {
-                let mut hidden =
-                    PhysicalHiddenTextScanner::new(self.document, page, page_number, context)?;
+                let font_sources = FontSources::new(self.document, resources)?;
+                let mut hidden = PhysicalHiddenTextScanner::new(
+                    self.document,
+                    page,
+                    page_number,
+                    context,
+                    &font_sources,
+                )?;
                 if scanner.scan_with_hidden(content, &mut hidden)? {
                     return Ok(None);
                 }
@@ -1420,8 +1428,14 @@ impl TargetScanContext<'_> {
 
         let mut scanner = new_raster_scanner(self.document, resources)?;
         let hidden_ranges = if let Some(context) = self.hidden_context {
-            let mut hidden =
-                PhysicalHiddenTextScanner::new(self.document, page, page_number, context)?;
+            let font_sources = FontSources::new(self.document, resources)?;
+            let mut hidden = PhysicalHiddenTextScanner::new(
+                self.document,
+                page,
+                page_number,
+                context,
+                &font_sources,
+            )?;
             let incomplete = crate::content_stream::visit_instructions(content, |instruction| {
                 scanner.instruction(instruction);
                 hidden.instruction(instruction);
