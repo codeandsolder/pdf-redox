@@ -2,8 +2,8 @@ use memchr::memmem;
 use pdf_redox::hayro_syntax::content::UntypedIter;
 use std::{fmt::Write as _, ops::Range, sync::Arc};
 
-pub struct ContentView {
-    pub stream: usize,
+pub struct ContentView<I = usize> {
+    pub stream: I,
     pub bytes: Arc<[u8]>,
     operators: Vec<Range<usize>>,
     pub selected: Option<Range<usize>>,
@@ -42,8 +42,8 @@ pub enum SearchDirection {
     Backward,
 }
 
-impl ContentView {
-    pub fn new(stream: usize, bytes: Arc<[u8]>, selected: Option<Range<usize>>) -> Self {
+impl<I> ContentView<I> {
+    pub fn new(stream: I, bytes: Arc<[u8]>, selected: Option<Range<usize>>) -> Self {
         let mut iter = UntypedIter::new(&bytes);
         let mut operators = Vec::new();
         while let Some(op) = iter.next() {
@@ -61,6 +61,36 @@ impl ContentView {
             content.select_span(span);
         }
         content
+    }
+
+    /// Arbitrary binary payloads are not interpreted as PDF operators.
+    pub const fn binary(stream: I, bytes: Arc<[u8]>) -> Self {
+        Self {
+            stream,
+            bytes,
+            operators: Vec::new(),
+            selected: None,
+            hex: true,
+        }
+    }
+
+    /// Navigate to an exact byte offset; offsets are decimal or 0x-prefixed.
+    pub fn select_offset(&mut self, input: &str) -> Result<(), &'static str> {
+        let input = input.trim();
+        let offset = input
+            .strip_prefix("0x")
+            .or_else(|| input.strip_prefix("0X"))
+            .map_or_else(
+                || input.parse::<usize>(),
+                |hex| usize::from_str_radix(hex, 16),
+            )
+            .map_err(|_| "Enter a decimal or 0x-prefixed byte offset")?;
+        if offset >= self.bytes.len() {
+            return Err("Byte offset is outside the stream");
+        }
+        self.hex = true;
+        self.select_span(offset..offset + 1);
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -230,6 +260,29 @@ impl ContentView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_payload_preserves_exact_bytes_without_operator_interpretation()
+    -> Result<(), &'static str> {
+        let id = pdf_redox::ObjectId::new(4, 0);
+        let mut content = ContentView::binary(id, Arc::from(&b"q Q\x00\xff"[..]));
+        assert_eq!(content.stream, id);
+        assert_eq!(content.len(), 1);
+        let span = content
+            .search("hex: 00 ff", SearchDirection::Forward)?
+            .ok_or("missing match")?;
+        assert_eq!(span, 3..5);
+        content.select_span(span);
+        assert_eq!(content.row(0).ok_or("row")?, "▶ 00000000  71 20 51 [00 ff]");
+        content.select_offset("0X4")?;
+        assert_eq!(content.selected, Some(4..5));
+        assert!(content.select_offset("5").is_err());
+        assert!(content.select_offset("-1").is_err());
+        assert_eq!(content.selected, Some(4..5));
+        content.select_offset("0")?;
+        assert_eq!(content.selected, Some(0..1));
+        Ok(())
+    }
 
     #[test]
     fn search_finds_overlapping_bytes_and_wraps_in_both_directions() -> Result<(), &'static str> {
