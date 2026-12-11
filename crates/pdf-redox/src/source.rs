@@ -84,6 +84,12 @@ impl SourcePdf {
         self.bytes.as_slice()
     }
 
+    /// Lowercase SHA-256 of the exact immutable input bytes.
+    #[must_use = "the digest binds settings to the exact source document"]
+    pub fn sha256_hex(&self) -> String {
+        crate::digest::sha256_hex(self.bytes())
+    }
+
     /// Number of objects indexed by the source cross-reference graph.
     pub fn object_count(&self) -> usize {
         self.pdf.len()

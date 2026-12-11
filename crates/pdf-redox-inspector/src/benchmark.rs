@@ -126,6 +126,17 @@ fn sample(
         std::hint::black_box(warm?);
         cached.push(ms);
     }
+    let original = render(document, index, &keys, None)?.ok_or("No page")?;
+    let mut comparison_cache = super::difference::DifferenceCache::default();
+    let (cold, difference_cold_ms) = timed(|| comparison_cache.build(&original, &original));
+    let (warm, difference_cached_ms) = timed(|| comparison_cache.build(&original, &original));
+    let cold = cold?;
+    let warm = warm?;
+    if cold.stats != warm.stats {
+        return Err("Cached comparison changed sample statistics".to_owned());
+    }
+    std::hint::black_box((cold, warm));
+
     let pan = viewport + Vec2::new(512.0 / scale, 0.0);
     let pan_keys = tiles::visible(index, scale, pan, extent);
     let pan_new: Vec<_> = pan_keys
@@ -136,10 +147,21 @@ fn sample(
     let (reference, baseline_pan_ms) = timed(|| standalone(document, index, &pan_new));
     std::hint::black_box(reference);
     let (panned, pan_ms) = timed(|| render(document, index, &pan_keys, None));
-    std::hint::black_box(panned?);
+    let panned = panned?.ok_or("No panned page")?;
+    let (uncached, difference_uncached_pan_ms) =
+        timed(|| super::difference::DifferenceCache::default().build(&panned, &panned));
+    let (reused, difference_pan_ms) = timed(|| comparison_cache.build(&panned, &panned));
+    let uncached = uncached?;
+    let reused = reused?;
+    if uncached.stats != reused.stats {
+        return Err("Panned comparison changed sample statistics".to_owned());
+    }
+    std::hint::black_box((uncached, reused));
     Ok(
         json!({"density":scale,"tiles":keys.len(),"standalone_ms":baseline,"group_ms":grouped,"cached_ms":cached,
         "baseline_pan_ms":baseline_pan_ms,"pan_ms":pan_ms,"pan_new_tiles":pan_new.len(),
+        "difference_cold_ms":difference_cold_ms,"difference_cached_ms":difference_cached_ms,
+        "difference_uncached_pan_ms":difference_uncached_pan_ms,"difference_pan_ms":difference_pan_ms,
         "picks":pick_samples(document,index,extent,scale)?,"different_pixels":differences.pixels,
         "compared_pixels":differences.compared,"max_channel_delta":differences.max_channel}),
     )

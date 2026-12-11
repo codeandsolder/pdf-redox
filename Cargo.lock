@@ -2759,7 +2759,9 @@ dependencies = [
  "hayro",
  "memchr",
  "pdf-redox",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "yarugc_app",
 ]

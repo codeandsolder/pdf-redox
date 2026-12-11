@@ -1688,7 +1688,7 @@ pub fn apply_hidden_text_policy(
             continue;
         }
         let edits = selected_text_edits(&decoded, scan, |finding| {
-            policy.should_remove(&finding.public)
+            policy.action_for(&finding.public) == HiddenTextAction::Remove
         })?;
         if edits.is_empty() {
             continue;
@@ -3554,12 +3554,12 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
         policy
             .remove_categories
             .insert(HiddenTextCategory::LikelyRedactionLeak);
-        assert!(policy.should_remove(&finding));
+        assert_eq!(policy.action_for(&finding), HiddenTextAction::Remove);
 
         policy
             .overrides
             .insert(finding.id.clone(), HiddenTextAction::Keep);
-        assert!(!policy.should_remove(&finding));
+        assert_eq!(policy.action_for(&finding), HiddenTextAction::Keep);
 
         policy
             .remove_categories
@@ -3567,6 +3567,6 @@ BT /F1 20 Tf 0.93969 0.34202 -0.34202 0.93969 70 70 Tm (tile08) Tj ET";
         policy
             .overrides
             .insert(finding.id.clone(), HiddenTextAction::Remove);
-        assert!(policy.should_remove(&finding));
+        assert_eq!(policy.action_for(&finding), HiddenTextAction::Remove);
     }
 }

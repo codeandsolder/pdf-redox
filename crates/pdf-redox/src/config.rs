@@ -325,11 +325,15 @@ pub struct HiddenTextPolicy {
 }
 
 impl HiddenTextPolicy {
-    pub(crate) fn should_remove(&self, finding: &HiddenTextFinding) -> bool {
+    /// The configured action before other optimization passes and edit
+    /// admissibility checks. An occurrence override takes precedence over
+    /// the category policy, independently of the heuristic recommendation.
+    #[must_use = "the returned action is the configured occurrence decision"]
+    pub fn action_for(&self, finding: &HiddenTextFinding) -> HiddenTextAction {
         match self.overrides.get(&finding.id) {
-            Some(HiddenTextAction::Keep) => false,
-            Some(HiddenTextAction::Remove) => true,
-            None => self.remove_categories.contains(&finding.category),
+            Some(&action) => action,
+            None if self.remove_categories.contains(&finding.category) => HiddenTextAction::Remove,
+            None => HiddenTextAction::Keep,
         }
     }
 }

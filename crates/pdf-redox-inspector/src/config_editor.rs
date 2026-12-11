@@ -1,5 +1,5 @@
 use pdf_redox::{
-    Config, HiddenTextAction, HiddenTextCategory,
+    Config, HiddenTextAction, HiddenTextCategory, HiddenTextPolicy,
     config_schema::{ConfigField, FieldMeta},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,6 +56,7 @@ pub struct ConfigEditor {
     // Preserve incomplete numeric input while keeping the underlying Rust
     // value valid. Failed drafts block optimization rather than being ignored.
     drafts: BTreeMap<FieldKey, (String, Option<String>)>,
+    revision: u64,
 }
 
 impl ConfigEditor {
@@ -63,6 +64,7 @@ impl ConfigEditor {
         Self {
             value: Config::default(),
             drafts: BTreeMap::new(),
+            revision: 0,
         }
     }
 
@@ -73,13 +75,23 @@ impl ConfigEditor {
     pub fn replace(&mut self, value: Config) {
         self.value = value;
         self.drafts.clear();
+        self.changed();
     }
 
     pub fn matches(&self, value: &Config) -> bool {
         &self.value == value && self.drafts.values().all(|(_, error)| error.is_none())
     }
 
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    const fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn mutate(&mut self, key: FieldKey, mut edit: impl FnMut(ConfigField<'_>)) {
+        self.changed();
         self.value.visit_fields(&mut |meta, field| {
             if (meta.group, meta.key) == key {
                 edit(field);
@@ -158,6 +170,7 @@ impl ConfigEditor {
     }
 
     pub fn category(&mut self, category: HiddenTextCategory, remove: bool) {
+        self.changed();
         if remove {
             self.value.hidden_text.remove_categories.insert(category);
         } else {
@@ -165,14 +178,31 @@ impl ConfigEditor {
         }
     }
 
+    pub const fn hidden_policy(&self) -> &HiddenTextPolicy {
+        &self.value.hidden_text
+    }
+
     pub fn override_action(&mut self, id: &str, action: Option<HiddenTextAction>) {
-        if let Some(action) = action {
-            self.value
-                .hidden_text
-                .overrides
-                .insert(id.to_owned(), action);
-        } else {
-            self.value.hidden_text.overrides.remove(id);
+        self.override_actions([id], action);
+    }
+
+    pub fn override_actions<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a str>,
+        action: Option<HiddenTextAction>,
+    ) {
+        let overrides = &mut self.value.hidden_text.overrides;
+        let mut changed = false;
+        for id in ids {
+            let previous = if let Some(action) = action {
+                overrides.insert(id.to_owned(), action)
+            } else {
+                overrides.remove(id)
+            };
+            changed |= previous != action;
+        }
+        if changed {
+            self.changed();
         }
     }
 
@@ -181,6 +211,7 @@ impl ConfigEditor {
     }
 
     pub fn clear_overrides(&mut self) {
+        self.changed();
         self.value.hidden_text.overrides.clear();
     }
 
