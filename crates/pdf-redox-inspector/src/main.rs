@@ -3,8 +3,11 @@ mod camera;
 mod config_editor;
 mod content_view;
 mod hidden_review;
+mod overlay_bounds;
 mod report_view;
 mod session_io;
+mod source_paints;
+mod spatial_paints;
 mod state;
 mod tiles;
 mod ui;
@@ -20,6 +23,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.peek().is_some_and(|arg| arg == "--benchmark") {
         args.next();
         return worker::benchmark(args).map_err(Into::into);
+    }
+    if args.peek().is_some_and(|arg| arg == "--benchmark-pair") {
+        args.next();
+        return worker::benchmark_pair(args).map_err(Into::into);
+    }
+    if args.peek().is_some_and(|arg| arg == "--benchmark-source") {
+        args.next();
+        return worker::benchmark_source(args).map_err(Into::into);
     }
     let runtime = tokio::runtime::Runtime::new()?;
     let (requests, rx) = tokio::sync::mpsc::unbounded_channel();

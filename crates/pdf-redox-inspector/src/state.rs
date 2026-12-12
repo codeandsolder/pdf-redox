@@ -3,18 +3,20 @@ use crate::{
     backlinks::Backlinks,
     camera::{Camera, Pane},
     config_editor::ConfigEditor,
-    content_view::{ContentView, SearchDirection},
+    content_view::{ByteMatch, ByteSearch, ContentView, HexColumns, SearchDirection},
     hidden_review::{HiddenFilter, HiddenReview},
     report_view::{ReportMode, ReportView},
     worker::{
         DocumentInfo, InteractionTicket, PickRequest, RenderErrors, RenderKey, RenderedPage, Reply,
-        Request, Side, difference::RenderedDifference,
+        Request, SearchTarget, Side, StreamEncoding, difference::RenderedDifference,
     },
 };
 use pdf_redox::{
-    Config, HiddenTextAction, HiddenTextFinding, ObjectId, cos_inspection::CosInspection,
+    Config, HiddenTextAction, HiddenTextFinding, ObjectId,
+    cos_inspection::CosInspection,
+    inspection::{InspectionContent, InstructionIndex},
 };
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use tokio::{
     runtime::Handle,
     sync::mpsc::{UnboundedReceiver, UnboundedSender},
@@ -38,6 +40,15 @@ pub enum ComparisonMode {
     Split,
     Single,
     Difference,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum PayloadTool {
+    #[default]
+    Browse,
+    Find,
+    Offset,
+    Export,
 }
 
 /// Document-scoped history of visited indirect objects. Repeated selection
@@ -86,6 +97,7 @@ pub struct State {
     pub difference: Option<RenderedDifference>,
     pub camera: Camera,
     pub canvas_size: Size,
+    window_size: Size,
     pub device_scale: f64,
     pub colors: bool,
     pub geometry_only: bool,
@@ -107,7 +119,7 @@ pub struct State {
     pub show_inspector: bool,
     pub status: String,
     pub busy: bool,
-    rendering: Option<RenderKey>,
+    rendering: Option<(RenderKey, InteractionTicket)>,
     rendered: Option<RenderKey>,
     render_errors: RenderErrors,
     pub tab: Tab,
@@ -117,9 +129,21 @@ pub struct State {
     object_ticket: InteractionTicket,
     pub object_error: Option<String>,
     pub details: Option<CosInspection>,
-    pub backlinks: BacklinkView,
-    backlink_ticket: InteractionTicket,
+    pub object_detail: ObjectDetail,
+    detail_ticket: InteractionTicket,
+    pub payload_tool: PayloadTool,
+    hex_columns: HexColumns,
+    pub payload_query: String,
+    pub payload_offset: String,
+    pub payload_path: String,
+    pub payload_jump_revision: u64,
     pub content: Option<ContentView>,
+    source_occurrences: Vec<usize>,
+    pub source_all_streams: bool,
+    search_ticket: InteractionTicket,
+    searching: Option<SearchTarget>,
+    content_index_ticket: InteractionTicket,
+    indexing_content: Option<Arc<[u8]>>,
     pub collapsed: BTreeSet<usize>,
     pub rows: Vec<(usize, usize)>,
     pub object_rows: Vec<ObjectId>,
@@ -155,6 +179,7 @@ impl State {
             difference: None,
             camera: Camera::default(),
             canvas_size: Size::ZERO,
+            window_size: Size::new(1500.0, 900.0),
             device_scale: 1.0,
             colors: false,
             geometry_only: false,
@@ -186,9 +211,21 @@ impl State {
             object_ticket: InteractionTicket::default(),
             object_error: None,
             details: None,
-            backlinks: BacklinkView::Closed,
-            backlink_ticket: InteractionTicket::default(),
+            object_detail: ObjectDetail::Fields,
+            detail_ticket: InteractionTicket::default(),
+            payload_tool: PayloadTool::Browse,
+            hex_columns: HexColumns::Eight,
+            payload_query: String::new(),
+            payload_offset: String::new(),
+            payload_path: String::new(),
+            payload_jump_revision: 0,
             content: None,
+            source_occurrences: Vec::new(),
+            source_all_streams: false,
+            search_ticket: InteractionTicket::default(),
+            searching: None,
+            content_index_ticket: InteractionTicket::default(),
+            indexing_content: None,
             collapsed: BTreeSet::new(),
             rows: Vec::new(),
             object_rows: Vec::new(),
@@ -221,7 +258,10 @@ impl State {
         if self.busy {
             return;
         }
-        self.cancel_backlink_scan();
+        self.cancel_detail_request();
+        self.supersede_selection();
+        self.cancel_content_index();
+        self.cancel_render();
         self.status = format!("Opening {}…", path.display());
         self.busy = self.send(Request::Open(side, path));
     }
@@ -232,7 +272,10 @@ impl State {
         }
         match self.config.config() {
             Ok(config) => {
-                self.cancel_backlink_scan();
+                self.cancel_detail_request();
+                self.supersede_selection();
+                self.cancel_content_index();
+                self.cancel_render();
                 "Optimizing…".clone_into(&mut self.status);
                 self.busy = self.send(Request::Optimize(Box::new(config)));
             }
@@ -347,6 +390,7 @@ impl State {
 
     pub fn set_mode(&mut self, mode: ComparisonMode) {
         if self.mode != mode {
+            self.cancel_render();
             self.mode = mode;
             self.difference = None;
             self.rendered = None;
@@ -393,7 +437,18 @@ impl State {
         Some(Rect::from_origin_size((0.0, 0.0), *dimensions))
     }
 
+    pub fn set_geometry_only(&mut self, enabled: bool) {
+        if enabled != self.geometry_only {
+            self.geometry_only = enabled;
+            self.supersede_selection();
+            self.schedule();
+        }
+    }
+
     fn tile_requests(&self) -> [Vec<tiles::TileKey>; 2] {
+        if self.geometry_only && self.mode != ComparisonMode::Difference {
+            return [Vec::new(), Vec::new()];
+        }
         let sides = [Side::Before, Side::After];
         if self.mode == ComparisonMode::Difference {
             let Some(pane) = self.pane(self.active) else {
@@ -422,8 +477,14 @@ impl State {
         })
     }
 
+    fn cancel_render(&self) {
+        if let Some((_, ticket)) = &self.rendering {
+            ticket.cancel();
+        }
+    }
+
     pub fn schedule(&mut self) {
-        if self.busy || self.rendering.is_some() || self.count() == 0 {
+        if self.busy || self.count() == 0 {
             return;
         }
         let key = RenderKey {
@@ -431,8 +492,29 @@ impl State {
             difference: self.mode == ComparisonMode::Difference,
             tiles: self.tile_requests(),
         };
-        if self.rendered.as_ref() != Some(&key) && self.send(Request::Render(key.clone())) {
-            self.rendering = Some(key);
+        if let Some((pending, ticket)) = &self.rendering {
+            // Keep overlapping work useful while panning. A different page,
+            // sampling mode or disjoint viewport no longer needs those tiles.
+            if pending != &key
+                && (pending.page != key.page
+                    || pending.difference != key.difference
+                    || !pending
+                        .tiles
+                        .iter()
+                        .zip(&key.tiles)
+                        .any(|(old, new)| old.iter().any(|tile| new.contains(tile))))
+            {
+                ticket.cancel();
+            }
+            // One outstanding request. Its terminal reply coalesces all
+            // intermediate camera updates into the latest viewport.
+            return;
+        }
+        if self.rendered.as_ref() != Some(&key) {
+            let ticket = InteractionTicket::default();
+            if self.send(Request::Render(key.clone(), ticket.clone())) {
+                self.rendering = Some((key, ticket));
+            }
         }
     }
 
@@ -473,29 +555,117 @@ impl State {
     /// Any newer explicit selection supersedes asynchronous paint and
     /// hidden-source reveals, regardless of which inspector tab is active.
     fn supersede_selection(&mut self) {
+        self.cancel_byte_search();
         self.pick_ticket.supersede();
-        self.pending_hidden = None;
+        if self.pending_hidden.take().is_some() {
+            self.cancel_content_index();
+        }
     }
 
     fn clear_page_selection(&mut self) {
         self.supersede_selection();
+        self.cancel_content_index();
         self.selection = None;
         self.content = None;
+        self.source_occurrences.clear();
         self.collapsed.clear();
         self.jump = None;
     }
 
-    pub fn close_backlinks(&mut self) {
-        if !matches!(self.backlinks, BacklinkView::Closed) {
-            self.backlink_ticket.supersede();
-            self.backlinks = BacklinkView::Closed;
+    pub const fn resize_window(&mut self, size: Size) {
+        self.window_size = size;
+    }
+
+    /// Keep a full-height inspector usable when the canvas and two sidebars
+    /// cannot comfortably coexist. Paint remains the return to the workspace.
+    pub fn compact_inspection(&self) -> bool {
+        self.show_inspector
+            && self.tab != Tab::Paint
+            && (self.window_size.width < 1120.0 || self.window_size.height < 680.0)
+    }
+
+    pub fn resize_inspector(&mut self, size: Size) {
+        let columns = HexColumns::for_width(size.width);
+        if columns == self.hex_columns {
+            return;
+        }
+        self.hex_columns = columns;
+        if let Some(content) = &mut self.content {
+            content.set_columns(columns);
+            if self.tab == Tab::Content {
+                self.jump = content.jump();
+                self.jump_revision = self.jump_revision.wrapping_add(1);
+            }
+        }
+        if let ObjectDetail::Payload(_, content) = &mut self.object_detail {
+            content.set_columns(columns);
+            self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn close_object_detail(&mut self) {
+        self.cancel_byte_search();
+        if !matches!(self.object_detail, ObjectDetail::Fields) {
+            self.detail_ticket.supersede();
+            self.object_detail = ObjectDetail::Fields;
+            self.payload_tool = PayloadTool::Browse;
+            self.payload_query.clear();
+            self.payload_offset.clear();
+            self.payload_path.clear();
             self.revision = self.revision.wrapping_add(1);
         }
     }
 
-    fn cancel_backlink_scan(&mut self) {
-        if matches!(self.backlinks, BacklinkView::Loading) {
-            self.close_backlinks();
+    fn cancel_detail_request(&mut self) {
+        if matches!(
+            self.object_detail,
+            ObjectDetail::LoadingBacklinks | ObjectDetail::LoadingPayload(_)
+        ) {
+            self.close_object_detail();
+        }
+    }
+
+    pub fn object_paint_uses(&self) -> &[usize] {
+        self.object
+            .and_then(|object| {
+                self.pages[self.active.index()]
+                    .as_ref()
+                    .map(|page| page.inspection.object_nodes(object))
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn show_object_paint_uses(&mut self) {
+        if self.tab != Tab::Objects || self.object.is_none() {
+            return;
+        }
+        self.close_object_detail();
+        self.object_detail = ObjectDetail::PaintUses;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// The row may have been produced for an earlier page or object. Check
+    /// the exact snapshot and membership before navigating.
+    pub fn reveal_object_paint_use(
+        &mut self,
+        side: Side,
+        inspection: &crate::source_paints::IndexedPage,
+        object: ObjectId,
+        id: usize,
+    ) {
+        if self.tab == Tab::Objects
+            && matches!(self.object_detail, ObjectDetail::PaintUses)
+            && self.active == side
+            && self.object == Some(object)
+            && self.pages[side.index()]
+                .as_ref()
+                .is_some_and(|page| std::ptr::eq(page.inspection.as_ref(), inspection))
+            && self.object_paint_uses().binary_search(&id).is_ok()
+        {
+            self.close_object_detail();
+            self.select_paint(id, true);
+            self.focus_selection();
         }
     }
 
@@ -503,20 +673,111 @@ impl State {
         let Some(id) = self.object.filter(|_| self.tab == Tab::Objects) else {
             return;
         };
-        self.backlink_ticket.supersede();
-        self.backlinks = BacklinkView::Loading;
+        self.cancel_byte_search();
+        self.detail_ticket.supersede();
+        self.object_detail = ObjectDetail::LoadingBacklinks;
         if !self.send(Request::Backlinks(
-            self.backlink_ticket.clone(),
+            self.detail_ticket.clone(),
             self.active,
             id,
         )) {
-            self.backlinks = BacklinkView::Failed(self.status.clone());
+            self.object_detail = ObjectDetail::BacklinksFailed(self.status.clone());
         }
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub fn show_payload(&mut self, encoding: StreamEncoding) {
+        let Some(id) = self.object.filter(|_| self.tab == Tab::Objects) else {
+            return;
+        };
+        if !self
+            .details
+            .as_ref()
+            .is_some_and(|detail| detail.id == id && detail.encoded_bytes.is_some())
+        {
+            return;
+        }
+        self.cancel_byte_search();
+        self.detail_ticket.supersede();
+        self.object_detail = ObjectDetail::LoadingPayload(encoding);
+        self.payload_offset.clear();
+        let kind = match encoding {
+            StreamEncoding::Encoded => "encoded",
+            StreamEncoding::Decoded => "decoded",
+        };
+        let suffix = format!("object-{}-{}.{kind}.bin", id.number(), id.generation());
+        self.payload_path = self.docs[self.active.index()]
+            .as_ref()
+            .and_then(|document| document.path.as_ref())
+            .map_or_else(
+                || suffix.clone(),
+                |path| path.with_extension(&suffix).to_string_lossy().into_owned(),
+            );
+        if !self.send(Request::Payload(
+            self.detail_ticket.clone(),
+            self.active,
+            id,
+            encoding,
+        )) {
+            self.object_detail = ObjectDetail::PayloadFailed(encoding, self.status.clone());
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn set_payload_query(&mut self, query: String) {
+        if query != self.payload_query {
+            self.cancel_byte_search();
+            self.payload_query = query;
+        }
+    }
+
+    pub fn find_payload(&mut self, direction: SearchDirection) {
+        let ObjectDetail::Payload(_, content) = &self.object_detail else {
+            return;
+        };
+        let request = content.search_request(0, self.payload_query.clone(), direction);
+        self.start_byte_search(SearchTarget::Payload, request);
+    }
+
+    pub fn jump_payload_offset(&mut self) {
+        self.cancel_byte_search();
+        let ObjectDetail::Payload(_, content) = &mut self.object_detail else {
+            return;
+        };
+        match content.select_offset(&self.payload_offset) {
+            Ok(()) => {
+                self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Err(error) => error.clone_into(&mut self.status),
+        }
+    }
+
+    pub fn save_payload(&mut self) {
+        if self.busy || self.payload_path.trim().is_empty() {
+            return;
+        }
+        let ObjectDetail::Payload(_, content) = &self.object_detail else {
+            return;
+        };
+        let path = PathBuf::from(&self.payload_path);
+        let bytes = content.bytes.clone();
+        self.status = format!("Saving stream payload to {}…", path.display());
+        self.busy = self.send(Request::SavePayload(path, bytes));
+    }
+
+    pub fn select_payload_row(&mut self, row: usize) {
+        self.cancel_byte_search();
+        if let ObjectDetail::Payload(_, content) = &mut self.object_detail
+            && let Some(span) = content.range(row)
+        {
+            content.select_span(span);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     fn clear_object_selection(&mut self) {
-        self.close_backlinks();
+        self.close_object_detail();
         self.object_ticket.supersede();
         self.object = None;
         self.details = None;
@@ -606,7 +867,8 @@ impl State {
 
     pub fn select_paint(&mut self, id: usize, reveal: bool) {
         self.supersede_selection();
-        self.cancel_backlink_scan();
+        self.cancel_content_index();
+        self.cancel_detail_request();
         let Some(page) = &self.pages[self.active.index()] else {
             return;
         };
@@ -619,13 +881,16 @@ impl State {
         self.tab = Tab::Paint;
         // A selected COS object is independent of page paint selection.
         if reveal {
+            let mut rows_changed = changed_tab || !self.query.is_empty() || self.rows.is_empty();
             while let Some(p) = parent {
-                self.collapsed.remove(&p);
+                rows_changed |= self.collapsed.remove(&p);
                 parent = page.inspection.nodes[p].parent;
             }
             self.query.clear();
-            self.refresh();
-            self.jump = self.rows.iter().position(|(row, _)| *row == id);
+            if rows_changed {
+                self.refresh();
+            }
+            self.jump = self.rows.binary_search_by_key(&id, |(row, _)| *row).ok();
             self.jump_revision = self.jump_revision.wrapping_add(1);
         } else if changed_tab {
             self.query.clear();
@@ -674,8 +939,9 @@ impl State {
     }
 
     fn display_object(&mut self, id: ObjectId, reveal: bool) {
-        self.close_backlinks();
+        self.close_object_detail();
         self.supersede_selection();
+        self.cancel_content_index();
         self.tab = Tab::Objects;
         self.object = Some(id);
         self.details = None;
@@ -701,7 +967,10 @@ impl State {
     pub fn set_tab(&mut self, tab: Tab) {
         self.supersede_selection();
         if tab != Tab::Objects {
-            self.cancel_backlink_scan();
+            self.cancel_detail_request();
+        }
+        if tab != Tab::Content {
+            self.cancel_content_index();
         }
         self.tab = tab;
         self.query.clear();
@@ -709,6 +978,94 @@ impl State {
         self.refresh();
         if tab == Tab::Objects && self.object.is_none() {
             self.restore_object();
+        } else if tab == Tab::Content && self.content.is_some() {
+            self.update_source_occurrences(self.selection);
+        }
+    }
+
+    fn cancel_content_index(&mut self) {
+        if self.indexing_content.take().is_some() {
+            self.content_index_ticket.supersede();
+        }
+    }
+
+    pub const fn content_index_pending(&self) -> bool {
+        self.indexing_content.is_some()
+    }
+
+    fn request_content_index(&mut self, content: InspectionContent) -> bool {
+        if self
+            .indexing_content
+            .as_ref()
+            .is_some_and(|bytes| Arc::ptr_eq(bytes, content.bytes()))
+        {
+            return true;
+        }
+        self.cancel_content_index();
+        let bytes = content.bytes().clone();
+        if self.send(Request::IndexContent(
+            self.content_index_ticket.clone(),
+            content,
+        )) {
+            self.indexing_content = Some(bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn retry_content_index(&mut self) {
+        let Some(view) = &self.content else {
+            return;
+        };
+        let Some(content) = self.pages[self.active.index()]
+            .as_ref()
+            .and_then(|page| page.inspection.contents.get(view.stream))
+            .filter(|content| Arc::ptr_eq(&view.bytes, content.bytes()))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(index) = content.cached_instruction_index() {
+            self.attach_content_index(index);
+        } else {
+            self.request_content_index(content);
+        }
+    }
+
+    fn attach_content_index(&mut self, index: Arc<InstructionIndex>) {
+        if let Some(view) = &mut self.content {
+            view.attach_index(index);
+            self.jump = view.jump();
+            self.jump_revision = self.jump_revision.wrapping_add(1);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn receive_content_index(
+        &mut self,
+        ticket: &InteractionTicket,
+        bytes: &Arc<[u8]>,
+        index: Arc<InstructionIndex>,
+    ) {
+        if !ticket.is_current()
+            || !self
+                .indexing_content
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, bytes))
+        {
+            return;
+        }
+        self.indexing_content = None;
+        if self.pending_hidden.is_some() {
+            self.apply_hidden_reveal();
+        } else if self.tab == Tab::Content
+            && self
+                .content
+                .as_ref()
+                .is_some_and(|view| Arc::ptr_eq(&view.bytes, bytes))
+        {
+            self.attach_content_index(index);
         }
     }
 
@@ -716,11 +1073,29 @@ impl State {
         let Some(content) = self.pages[self.active.index()]
             .as_ref()
             .and_then(|page| page.inspection.contents.get(stream))
+            .cloned()
         else {
             return;
         };
-        self.content = Some(ContentView::new(stream, content.bytes.clone(), span));
+        let previous = self.selection;
         self.set_tab(Tab::Content);
+        let index = content.cached_instruction_index();
+        let missing = index.is_none();
+        self.content = Some(ContentView::new(
+            stream,
+            content.bytes().clone(),
+            index,
+            span,
+        ));
+        if missing {
+            self.request_content_index(content);
+        } else {
+            self.cancel_content_index();
+        }
+        if let Some(content) = &mut self.content {
+            content.set_columns(self.hex_columns);
+        }
+        self.update_source_occurrences(previous);
         self.jump = self.content.as_ref().and_then(ContentView::jump);
         self.jump_revision = self.jump_revision.wrapping_add(1);
     }
@@ -732,7 +1107,7 @@ impl State {
         {
             return;
         }
-        let hex = self.content.as_ref().is_some_and(|content| content.hex);
+        let hex = self.content.as_ref().is_some_and(ContentView::prefers_hex);
         let query = if self.tab == Tab::Content {
             self.query.clone()
         } else {
@@ -748,7 +1123,7 @@ impl State {
 
     pub fn content_hex(&mut self, hex: bool) {
         if let Some(content) = &mut self.content {
-            content.hex = hex;
+            content.set_hex(hex);
             self.jump = content.jump();
             self.jump_revision = self.jump_revision.wrapping_add(1);
             self.revision = self.revision.wrapping_add(1);
@@ -762,23 +1137,149 @@ impl State {
         self.select_content_span(span, false);
     }
 
+    pub fn set_source_query(&mut self, query: String) {
+        if query != self.query {
+            self.cancel_byte_search();
+            self.query = query;
+        }
+    }
+
+    pub fn set_source_all_streams(&mut self, all: bool) {
+        if self.source_all_streams != all {
+            self.cancel_byte_search();
+            self.source_all_streams = all;
+        }
+    }
+
     pub fn find_content(&mut self, direction: SearchDirection) {
         let Some(content) = &self.content else {
             return;
         };
-        match content.search(&self.query, direction) {
-            Ok(Some(span)) => {
-                self.status = format!(
-                    "Source match at 0x{:08x} · {} bytes",
-                    span.start,
-                    span.len()
-                );
-                self.select_content_span(span, true);
+        let request = content.search_request(content.stream, self.query.clone(), direction);
+        let request = if self.source_all_streams {
+            let Some(request) = self.pages[self.active.index()]
+                .as_ref()
+                .and_then(|page| request.across_page(&page.inspection.contents))
+            else {
+                "Current source snapshot is no longer available".clone_into(&mut self.status);
+                return;
+            };
+            request
+        } else {
+            request
+        };
+        self.start_byte_search(SearchTarget::Source, request);
+    }
+
+    fn start_byte_search(&mut self, target: SearchTarget, request: ByteSearch) {
+        self.supersede_selection();
+        self.search_ticket.supersede();
+        if self.send(Request::Search(self.search_ticket.clone(), target, request)) {
+            self.searching = Some(target);
+        }
+    }
+
+    pub const fn byte_search_pending(&self) -> bool {
+        self.searching.is_some()
+    }
+
+    pub fn cancel_byte_search(&mut self) {
+        if self.searching.take().is_some() {
+            self.search_ticket.supersede();
+        }
+    }
+
+    fn receive_byte_search(
+        &mut self,
+        ticket: &InteractionTicket,
+        target: SearchTarget,
+        search: &ByteSearch,
+        result: Result<Option<ByteMatch>, &'static str>,
+    ) {
+        if !ticket.is_current() || self.searching != Some(target) {
+            return;
+        }
+        self.searching = None;
+        let matches = match target {
+            SearchTarget::Source => {
+                self.tab == Tab::Content
+                    && self.query == search.query
+                    && self.content.as_ref().is_some_and(|content| {
+                        search.origin_matches(content.stream, &content.bytes)
+                    })
+            }
+            SearchTarget::Payload => {
+                self.tab == Tab::Objects
+                    && self.payload_query == search.query
+                    && matches!(&self.object_detail, ObjectDetail::Payload(_, content)
+                    if search.origin_matches(0, &content.bytes))
+            }
+        };
+        if !matches {
+            return;
+        }
+        match result {
+            Ok(Some(hit)) => self.apply_byte_match(target, search, hit),
+            Ok(None) => match target {
+                SearchTarget::Source if self.source_all_streams => {
+                    "No matching bytes in this page's decoded streams".clone_into(&mut self.status);
+                }
+                SearchTarget::Source => {
+                    "No matching bytes in this decoded stream".clone_into(&mut self.status);
+                }
+                SearchTarget::Payload => {
+                    "No matching bytes in this stream representation".clone_into(&mut self.status);
+                }
+            },
+            Err(error) => error.clone_into(&mut self.status),
+        }
+    }
+
+    fn apply_byte_match(&mut self, target: SearchTarget, search: &ByteSearch, hit: ByteMatch) {
+        let label = match target {
+            SearchTarget::Source if self.source_all_streams => {
+                format!("Source stream {}", hit.stream + 1)
+            }
+            SearchTarget::Source => "Source".to_owned(),
+            SearchTarget::Payload => "Payload".to_owned(),
+        };
+        self.status = format!(
+            "{label} match at 0x{:08x} · {} bytes",
+            hit.span.start,
+            hit.span.len()
+        );
+        match target {
+            SearchTarget::Source => {
+                if self
+                    .content
+                    .as_ref()
+                    .is_some_and(|content| content.stream != hit.stream)
+                {
+                    if !self.pages[self.active.index()]
+                        .as_ref()
+                        .and_then(|page| page.inspection.contents.get(hit.stream))
+                        .is_some_and(|content| search.stream_matches(hit.stream, content.bytes()))
+                    {
+                        return;
+                    }
+                    let hex = self.content.as_ref().is_some_and(ContentView::prefers_hex);
+                    self.show_content(hit.stream, Some(hit.span.clone()));
+                    search.query.clone_into(&mut self.query);
+                    if hex {
+                        self.content_hex(true);
+                    }
+                }
+                self.select_content_span(hit.span, true);
                 self.jump = self.content.as_ref().and_then(ContentView::jump);
                 self.jump_revision = self.jump_revision.wrapping_add(1);
             }
-            Ok(None) => "No matching bytes in this decoded stream".clone_into(&mut self.status),
-            Err(error) => error.clone_into(&mut self.status),
+            SearchTarget::Payload => {
+                if let ObjectDetail::Payload(_, content) = &mut self.object_detail {
+                    content.select_span(hit.span);
+                    self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
         }
     }
 
@@ -788,28 +1289,59 @@ impl State {
             return;
         };
         if reveal_exact {
-            content.select_match(&self.query, span.clone());
+            content.select_match(&self.query, span);
         } else {
-            content.selected = Some(span.clone());
+            if content.hex() {
+                content.set_hex(true);
+            }
+            content.selected = Some(span);
         }
-        let Some(page) = &self.pages[self.active.index()] else {
-            return;
-        };
-        self.selection = page
-            .inspection
-            .nodes
-            .iter()
-            .enumerate()
-            .find(|(_, node)| {
-                !node.kind.is_scope()
-                    && node.positions.iter().any(|position| {
-                        position.stream == content.stream
-                            && position.operator.as_ref().is_some_and(|op| {
-                                op.span.start.max(span.start) < op.span.end.min(span.end)
-                            })
-                    })
+        self.update_source_occurrences(None);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn update_source_occurrences(&mut self, preferred: Option<usize>) {
+        self.source_occurrences = self
+            .content
+            .as_ref()
+            .and_then(|content| {
+                let page = self.pages[self.active.index()].as_ref()?;
+                let span = content.selected.as_ref()?;
+                let stream = page.inspection.contents.get(content.stream)?;
+                Arc::ptr_eq(stream.bytes(), &content.bytes)
+                    .then(|| page.inspection.matching_paints(content.stream, span))
             })
-            .map(|(id, _)| id);
+            .unwrap_or_default();
+        self.selection = preferred
+            .filter(|id| self.source_occurrences.binary_search(id).is_ok())
+            .or_else(|| self.source_occurrences.first().copied());
+    }
+
+    pub fn source_occurrence(&self) -> (usize, usize) {
+        let current = self
+            .selection
+            .and_then(|id| self.source_occurrences.binary_search(&id).ok())
+            .map_or(0, |index| index + 1);
+        (current, self.source_occurrences.len())
+    }
+
+    pub fn cycle_source_occurrence(&mut self, direction: SearchDirection) {
+        if self.tab != Tab::Content || self.source_occurrences.is_empty() {
+            return;
+        }
+        let (current, count) = self.source_occurrence();
+        let index = match direction {
+            SearchDirection::Forward => current % count,
+            SearchDirection::Backward => {
+                if current <= 1 {
+                    count - 1
+                } else {
+                    current - 2
+                }
+            }
+        };
+        self.supersede_selection();
+        self.selection = Some(self.source_occurrences[index]);
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -881,46 +1413,44 @@ impl State {
         let Some(page) = &self.pages[0] else {
             return;
         };
-        // The optimizer counts untyped operators, excluding inline images.
-        // Match the source span rather than the interpreter's typed ordinal.
-        let location = page
-            .inspection
-            .contents
-            .iter()
-            .enumerate()
-            .find_map(|(stream, content)| {
-                if content.source.kind != hayro::hayro_interpret::ContentKind::Page {
-                    return None;
+        // Share the exact untyped instruction index with the source pane.
+        // Optimizer ordinals exclude inline images, unlike source rows.
+        let mut location = None;
+        for (stream, content) in page.inspection.contents.iter().enumerate() {
+            if content.source.kind != hayro::hayro_interpret::ContentKind::Page {
+                continue;
+            }
+            let Some(index) = content.cached_instruction_index() else {
+                if !self.request_content_index(content.clone()) {
+                    self.pending_hidden = None;
                 }
-                let mut instructions =
-                    pdf_redox::hayro_syntax::content::UntypedIter::new(&content.bytes);
-                let mut index = 0;
-                while let Some(instruction) = instructions.next() {
-                    if &instruction.operator[..] == b"BI" {
-                        continue;
-                    }
-                    if index == finding.operator_index {
-                        return Some((stream, instruction.span()));
-                    }
-                    index += 1;
-                }
-                None
-            });
+                return;
+            };
+            if let Some(span) = index.non_inline_span(finding.operator_index) {
+                location = Some((stream, span));
+                break;
+            }
+        }
         self.pending_hidden = None;
         let Some((stream, span)) = location else {
             "The hidden-text source location could not be resolved".clone_into(&mut self.status);
             return;
         };
-        let found = page.inspection.nodes.iter().position(|node| {
-            matches!(
-                node.kind,
-                pdf_redox::inspection::PaintKind::Text
-                    | pdf_redox::inspection::PaintKind::InvisibleText
-            ) && node.positions.iter().any(|position| {
-                position.stream == stream
-                    && position.operator.as_ref().is_some_and(|op| op.span == span)
-            })
-        });
+        let found = page
+            .inspection
+            .matching_paints(stream, &span)
+            .into_iter()
+            .find(|&id| {
+                let node = &page.inspection.nodes[id];
+                matches!(
+                    node.kind,
+                    pdf_redox::inspection::PaintKind::Text
+                        | pdf_redox::inspection::PaintKind::InvisibleText
+                ) && node.positions.iter().any(|position| {
+                    position.stream == stream
+                        && position.operator.as_ref().is_some_and(|op| op.span == span)
+                })
+            });
         if let Some(id) = found {
             self.select_paint(id, true);
         } else {
@@ -934,7 +1464,7 @@ impl State {
         match event {
             CanvasInput::Click(point) => {
                 self.supersede_selection();
-                self.cancel_backlink_scan();
+                self.cancel_detail_request();
                 let side = if self.mode == ComparisonMode::Split {
                     if point.x < self.canvas_size.width / 2.0 {
                         Side::Before
@@ -1049,6 +1579,7 @@ impl State {
     }
 
     fn invalidate_page(&mut self) {
+        self.cancel_render();
         self.pages = [None, None];
         self.difference = None;
         self.rendered = None;
@@ -1115,8 +1646,20 @@ impl State {
         }
     }
 
+    fn finish_render(&mut self, key: &RenderKey) -> bool {
+        self.rendering
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == key)
+            && self
+                .rendering
+                .take()
+                .is_some_and(|(_, ticket)| ticket.is_current())
+    }
+
     fn receive_render(&mut self, key: RenderKey, result: crate::worker::RenderResult) {
-        self.rendering = None;
+        if !self.finish_render(&key) {
+            return;
+        }
         let crate::worker::RenderResult {
             pages,
             difference,
@@ -1138,6 +1681,13 @@ impl State {
             self.rendered = Some(key);
             self.render_errors = errors;
             if changed {
+                if self.content.is_some() {
+                    self.cancel_byte_search();
+                    self.cancel_content_index();
+                    self.content = None;
+                    self.source_occurrences.clear();
+                    self.selection = None;
+                }
                 self.refresh();
             }
             // Resolve an explicit hidden-source reveal before any
@@ -1146,6 +1696,32 @@ impl State {
             if self.pending_hidden.is_none() && self.tab == Tab::Content && self.content.is_none() {
                 self.browse_content(0);
             }
+        }
+    }
+
+    fn current_object_reply(&self, ticket: &InteractionTicket, side: Side, id: ObjectId) -> bool {
+        ticket.is_current() && side == self.active && Some(id) == self.object
+    }
+
+    fn receive_payload(
+        &mut self,
+        ticket: &InteractionTicket,
+        side: Side,
+        id: ObjectId,
+        encoding: StreamEncoding,
+        result: Result<Arc<[u8]>, String>,
+    ) {
+        if self.current_object_reply(ticket, side, id) {
+            self.object_detail = match result {
+                Ok(bytes) => {
+                    let mut content = ContentView::binary(id, bytes);
+                    content.set_columns(self.hex_columns);
+                    ObjectDetail::Payload(encoding, content)
+                }
+                Err(error) => ObjectDetail::PayloadFailed(encoding, error),
+            };
+            self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -1172,8 +1748,11 @@ impl State {
                 self.invalidate();
             }
             Reply::Rendered(key, result) => self.receive_render(key, *result),
+            Reply::RenderCancelled(key) => {
+                self.finish_render(&key);
+            }
             Reply::Object(ticket, side, id, result) => {
-                if ticket.is_current() && side == self.active && Some(id) == self.object {
+                if self.current_object_reply(&ticket, side, id) {
                     match result {
                         Ok(details) => self.details = Some(details),
                         Err(error) => self.object_error = Some(error),
@@ -1181,13 +1760,22 @@ impl State {
                 }
             }
             Reply::Backlinks(ticket, side, id, result) => {
-                if ticket.is_current() && side == self.active && Some(id) == self.object {
-                    self.backlinks = match result {
-                        Ok(backlinks) => BacklinkView::Ready(backlinks),
-                        Err(error) => BacklinkView::Failed(error),
+                if self.current_object_reply(&ticket, side, id) {
+                    self.object_detail = match result {
+                        Ok(backlinks) => ObjectDetail::Backlinks(backlinks),
+                        Err(error) => ObjectDetail::BacklinksFailed(error),
                     };
                     self.revision = self.revision.wrapping_add(1);
                 }
+            }
+            Reply::Payload(ticket, side, id, encoding, result) => {
+                self.receive_payload(&ticket, side, id, encoding, result);
+            }
+            Reply::ContentIndexed(ticket, bytes, index) => {
+                self.receive_content_index(&ticket, &bytes, index);
+            }
+            Reply::SearchCompleted(ticket, target, search, result) => {
+                self.receive_byte_search(&ticket, target, &search, result);
             }
             Reply::Picked(ticket, side, page, result) => {
                 if ticket.is_current() && side == self.active && page == self.page {
@@ -1235,11 +1823,26 @@ impl State {
     }
 }
 
-pub enum BacklinkView {
-    Closed,
-    Loading,
-    Ready(Backlinks),
-    Failed(String),
+pub enum ObjectDetail {
+    Fields,
+    PaintUses,
+    LoadingBacklinks,
+    Backlinks(Backlinks),
+    BacklinksFailed(String),
+    LoadingPayload(StreamEncoding),
+    Payload(StreamEncoding, ContentView<ObjectId>),
+    PayloadFailed(StreamEncoding, String),
+}
+
+impl ObjectDetail {
+    pub const fn encoding(&self) -> Option<StreamEncoding> {
+        match self {
+            Self::LoadingPayload(encoding)
+            | Self::Payload(encoding, _)
+            | Self::PayloadFailed(encoding, _) => Some(*encoding),
+            _ => None,
+        }
+    }
 }
 
 pub fn object_name(id: ObjectId) -> String {
@@ -1275,7 +1878,7 @@ mod tests {
         assert_eq!(state.save_path, "original.optimized.pdf");
         state.save_path = "export.pdf".to_owned();
         state.save();
-        assert!(matches!(rx.try_recv()?, Request::Render(_)));
+        assert!(matches!(rx.try_recv()?, Request::Render(_, _)));
         assert!(
             matches!(rx.try_recv()?, Request::Save(path) if path == std::path::Path::new("export.pdf"))
         );
@@ -1604,7 +2207,7 @@ mod tests {
         ];
         state.canvas_size = Size::new(1200.0, 800.0);
         state.set_mode(ComparisonMode::Difference);
-        let Request::Render(key) = rx.try_recv()? else {
+        let Request::Render(key, _) = rx.try_recv()? else {
             return Err("expected comparison render request".into());
         };
         assert!(key.difference);
@@ -1644,7 +2247,7 @@ mod tests {
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
     ) -> Result<RenderKey, Box<dyn std::error::Error>> {
         match rx.try_recv()? {
-            Request::Render(key) => Ok(key),
+            Request::Render(key, _) => Ok(key),
             _ => Err("expected render request".into()),
         }
     }
@@ -1655,6 +2258,49 @@ mod tests {
             difference: None,
             errors: RenderErrors::default(),
         })
+    }
+
+    #[test]
+    fn geometry_mode_inspects_without_rasters_and_restores_registered_comparison()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let Request::Render(first, ticket) = rx.try_recv()? else {
+            return Err("expected raster request".into());
+        };
+        assert_ne!(first.tiles[0], [] as [tiles::TileKey; 0]);
+        state.set_geometry_only(true);
+        assert!(!ticket.is_current());
+        state.receive(Reply::RenderCancelled(first));
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.zoom(2.0);
+        assert!(rx.try_recv().is_err());
+        state.go(1);
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.page, 1);
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.docs[1] = Some(document("optimized.pdf", 2));
+        state.set_mode(ComparisonMode::Difference);
+        let difference = next_render(&mut rx)?;
+        assert!(difference.difference);
+        assert_ne!(difference.tiles[0], [] as [tiles::TileKey; 0]);
+        assert_eq!(difference.tiles[0], difference.tiles[1]);
+        state.receive(Reply::Rendered(difference, empty_render_result()));
+        state.set_mode(ComparisonMode::Split);
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.set_geometry_only(false);
+        let raster = next_render(&mut rx)?;
+        assert_ne!(raster.tiles[0], [] as [tiles::TileKey; 0]);
+        assert_ne!(raster.tiles[1], [] as [tiles::TileKey; 0]);
+        Ok(())
     }
 
     #[test]
@@ -1674,6 +2320,74 @@ mod tests {
         state.receive(Reply::Rendered(second, empty_render_result()));
         let revisited = next_render(&mut rx)?;
         assert_eq!(revisited, first);
+        Ok(())
+    }
+
+    #[test]
+    fn obsolete_renders_cancel_and_coalesce_to_latest_view()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let Request::Render(first, ticket) = rx.try_recv()? else {
+            return Err("expected render".into());
+        };
+        state.go(1);
+        assert!(!ticket.is_current());
+        state.go(0);
+        state.go(1);
+        assert!(rx.try_recv().is_err(), "only one render may be outstanding");
+        state.receive(Reply::RenderCancelled(first));
+        let Request::Render(latest, ticket) = rx.try_recv()? else {
+            return Err("expected replacement render".into());
+        };
+        assert_eq!(latest.page, 1);
+        assert!(ticket.is_current());
+        state.set_mode(ComparisonMode::Difference);
+        assert!(!ticket.is_current());
+        state.receive(Reply::Rendered(latest, empty_render_result()));
+        let Request::Render(comparison, current) = rx.try_recv()? else {
+            return Err("expected registered render".into());
+        };
+        assert!(comparison.difference);
+        assert!(current.is_current());
+        state.receive(Reply::Rendered(comparison, empty_render_result()));
+        assert!(!state.render_pending());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_pan_keeps_useful_render_work() -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let Request::Render(initial, _) = rx.try_recv()? else {
+            return Err("expected render".into());
+        };
+        state.receive(Reply::Rendered(initial, empty_render_result()));
+        state.camera.zoom = 8.0;
+        state.schedule();
+        let Request::Render(zoomed, ticket) = rx.try_recv()? else {
+            return Err("expected zoomed render".into());
+        };
+        let tile = *zoomed.tiles[0].first().ok_or("no visible tile")?;
+        let span = tile.rect().width();
+        state.camera.pan.x += span / 2.0;
+        state.schedule();
+        assert!(ticket.is_current(), "overlapping tiles remain useful");
+        assert!(rx.try_recv().is_err());
+        state.camera.pan.x += 10_000.0;
+        state.schedule();
+        assert!(!ticket.is_current(), "disjoint view cancels old work");
+        state.receive(Reply::RenderCancelled(zoomed));
+        let Request::Render(latest, _) = rx.try_recv()? else {
+            return Err("expected latest viewport".into());
+        };
+        assert_eq!(latest.tiles[0], [] as [tiles::TileKey; 0]);
         Ok(())
     }
 
@@ -1769,6 +2483,27 @@ mod tests {
         Ok(())
     }
 
+    fn complete_byte_search(
+        state: &mut State,
+        rx: &mut UnboundedReceiver<Request>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Request::Search(ticket, target, search) = rx.try_recv()? else {
+            return Err("expected byte search request".into());
+        };
+        let result = search
+            .execute(|| ticket.is_current())
+            .ok_or("search cancelled")?;
+        state.receive(Reply::SearchCompleted(ticket, target, search, result));
+        Ok(())
+    }
+
+    fn selected_source_span(state: &State) -> Option<std::ops::Range<usize>> {
+        state
+            .content
+            .as_ref()
+            .and_then(|view| view.selected.clone())
+    }
+
     #[test]
     fn source_search_and_row_selection_supersede_delayed_canvas_picks()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1784,6 +2519,12 @@ mod tests {
         state.pages[0] = Some(rendered);
         state.canvas_size = Size::new(1200.0, 800.0);
         state.browse_content(0);
+        let Request::IndexContent(index_ticket, source_content) = rx.try_recv()? else {
+            return Err("expected lazy content index".into());
+        };
+        assert!(state.content_index_pending());
+        assert!(state.content.as_ref().is_some_and(ContentView::hex));
+        assert!(source_content.cached_instruction_index().is_none());
         let point = state.pane(Side::Before).ok_or("missing pane")?.transform
             * yarugc_app::kurbo::Point::new(25.0, 25.0);
         state.input(CanvasInput::Click(point));
@@ -1792,13 +2533,26 @@ mod tests {
         };
         state.query = "f".to_owned();
         state.find_content(SearchDirection::Forward);
+        complete_byte_search(&mut state, &mut rx)?;
         let selected = state.selection.ok_or("source match must select a paint")?;
-        let span = state
-            .content
-            .as_ref()
-            .and_then(|view| view.selected.clone())
-            .ok_or("source match missing")?;
-        assert_eq!(&inspection.contents[0].bytes[span.clone()], b"f");
+        let span = selected_source_span(&state).ok_or("source match missing")?;
+        assert_eq!(&inspection.contents[0].bytes()[span.clone()], b"f");
+        let index = source_content
+            .instruction_index(|| true)
+            .ok_or("cancelled index")?;
+        state.receive(Reply::ContentIndexed(
+            index_ticket,
+            source_content.bytes().clone(),
+            index,
+        ));
+        assert!(!state.content_index_pending());
+        assert!(
+            state
+                .content
+                .as_ref()
+                .is_some_and(|view| view.has_index() && !view.hex())
+        );
+        assert_eq!(selected_source_span(&state), Some(span.clone()));
         let other = inspection
             .nodes
             .iter()
@@ -1809,13 +2563,7 @@ mod tests {
         state.receive(Reply::Picked(pick.ticket, Side::Before, 0, Ok(Some(other))));
         assert!(state.tab == Tab::Content);
         assert_eq!(state.selection, Some(selected));
-        assert_eq!(
-            state
-                .content
-                .as_ref()
-                .and_then(|view| view.selected.clone()),
-            Some(span)
-        );
+        assert_eq!(selected_source_span(&state), Some(span));
 
         state.input(CanvasInput::Click(point));
         // A render can be queued by receive; select the actual pick request.
@@ -1830,10 +2578,7 @@ mod tests {
             .and_then(ContentView::jump)
             .ok_or("source row missing")?;
         state.select_content_row(row);
-        let row_span = state
-            .content
-            .as_ref()
-            .and_then(|view| view.selected.clone());
+        let row_span = selected_source_span(&state);
         let selected = state.selection;
         state.receive(Reply::Picked(
             second.ticket,
@@ -1843,12 +2588,422 @@ mod tests {
         ));
         assert!(state.tab == Tab::Content);
         assert_eq!(state.selection, selected);
+        assert_eq!(selected_source_span(&state), row_span);
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_byte_searches_cannot_replace_newer_queries_or_selections()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.tab = Tab::Content;
+        state.content = Some(ContentView::binary(0, Arc::from(&b"abc def abc"[..])));
+        state.set_source_query("abc".to_owned());
+        state.find_content(SearchDirection::Forward);
+        let Request::Search(old, target, request) = rx.try_recv()? else {
+            return Err("expected original search".into());
+        };
+        let result = request.execute(|| true).ok_or("cancelled")?;
+        state.set_source_query("def".to_owned());
+        assert!(!old.is_current());
+        state.find_content(SearchDirection::Forward);
+        assert!(state.byte_search_pending());
+        state.receive(Reply::SearchCompleted(old, target, request, result));
+        assert!(state.byte_search_pending());
+        assert_eq!(selected_source_span(&state), None);
+        complete_byte_search(&mut state, &mut rx)?;
+        assert_eq!(selected_source_span(&state), Some(4..7));
+        assert!(!state.byte_search_pending());
+
+        state.tab = Tab::Objects;
+        let id = ObjectId::new(4, 0);
+        state.object_detail = ObjectDetail::Payload(
+            StreamEncoding::Decoded,
+            ContentView::binary(id, Arc::from(&b"needle other"[..])),
+        );
+        state.set_payload_query("needle".to_owned());
+        state.find_payload(SearchDirection::Forward);
+        let Request::Search(old, target, request) = rx.try_recv()? else {
+            return Err("expected payload search".into());
+        };
+        let result = request.execute(|| true).ok_or("cancelled")?;
+        state.payload_offset = "8".to_owned();
+        state.jump_payload_offset();
+        assert!(!old.is_current());
+        state.receive(Reply::SearchCompleted(old, target, request, result));
+        assert!(
+            matches!(&state.object_detail, ObjectDetail::Payload(_, content)
+            if content.selected == Some(8..9))
+        );
+        state.find_payload(SearchDirection::Backward);
+        let Request::Search(old, target, request) = rx.try_recv()? else {
+            return Err("expected second payload search".into());
+        };
+        let result = request.execute(|| true).ok_or("cancelled")?;
+        state.close_object_detail();
+        assert!(!old.is_current());
+        state.receive(Reply::SearchCompleted(old, target, request, result));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
+        assert!(!state.byte_search_pending());
+        Ok(())
+    }
+
+    fn install_repeated_form_page(
+        state: &mut State,
+    ) -> Result<Arc<crate::source_paints::IndexedPage>, Box<dyn std::error::Error>> {
+        let source =
+            pdf_redox::SourcePdf::from_bytes(crate::worker::tests::repeated_form_fixture()?)?;
+        let page = Arc::new(crate::source_paints::IndexedPage::new(
+            source.inspect_page(0)?,
+        ));
+        state.pages[0] = Some(RenderedPage {
+            sampling_extent: page.extent,
+            inspection: page.clone(),
+            tiles: Vec::new(),
+        });
+        Ok(page)
+    }
+
+    #[test]
+    fn cos_page_use_navigation_reveals_exact_occurrence_and_rejects_old_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let old_page = install_repeated_form_page(&mut state)?;
+        let object = ObjectId::new(6, 0);
+        state.select_object(object);
+        state.show_object_paint_uses();
+        let id = state
+            .object_paint_uses()
+            .iter()
+            .copied()
+            .find(|&id| old_page.nodes[id].kind == pdf_redox::inspection::PaintKind::Vector)
+            .ok_or("missing Form paint")?;
+        let page = install_repeated_form_page(&mut state)?;
+        state.reveal_object_paint_use(Side::Before, &old_page, object, id);
+        assert!(matches!(state.object_detail, ObjectDetail::PaintUses));
+        assert!(state.selection.is_none());
+        state.reveal_object_paint_use(Side::Before, &page, object, id);
+        assert!(state.tab == Tab::Paint);
+        assert_eq!(state.selection, Some(id));
+        assert_eq!(state.object, Some(object));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
+        state.set_tab(Tab::Objects);
+        assert_eq!(state.object, Some(object));
+        Ok(())
+    }
+
+    #[test]
+    fn revealing_paint_reuses_rows_until_filter_or_ancestor_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let page = install_repeated_form_page(&mut state)?;
+        let (id, parent) = page
+            .nodes
+            .iter()
+            .enumerate()
+            .find_map(|(id, node)| {
+                (!node.kind.is_scope())
+                    .then_some(node.parent.map(|parent| (id, parent)))
+                    .flatten()
+            })
+            .ok_or("nested paint missing")?;
+        state.refresh();
+        let revision = state.revision;
+        state.select_paint(id, true);
+        assert_eq!(state.selection, Some(id));
         assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        assert_eq!(state.revision, revision);
+        state.toggle(parent);
+        assert!(
+            state
+                .rows
+                .binary_search_by_key(&id, |(row, _)| *row)
+                .is_err()
+        );
+        state.select_paint(id, true);
+        assert!(!state.collapsed.contains(&parent));
+        assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        state.filter("does not exist".to_owned());
+        assert_eq!(state.rows, [] as [(usize, usize); 0]);
+        state.select_paint(id, true);
+        assert_eq!(state.query, "");
+        assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn page_search_reveals_nested_stream_match_and_preserves_query_and_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let page = install_repeated_form_page(&mut state)?;
+        state.browse_content(0);
+        let Request::IndexContent(ticket, content) = rx.try_recv()? else {
+            return Err("expected page index request".into());
+        };
+        let index = content
+            .instruction_index(|| true)
+            .ok_or("cancelled index")?;
+        state.receive(Reply::ContentIndexed(
+            ticket,
+            content.bytes().clone(),
+            index,
+        ));
+        state.set_source_all_streams(true);
+        state.set_source_query("hex: 66".to_owned());
+        state.find_content(SearchDirection::Forward);
+        complete_byte_search(&mut state, &mut rx)?;
+        assert_eq!(state.query, "hex: 66");
+        assert!(state.source_all_streams);
+        assert!(
             state
                 .content
                 .as_ref()
-                .and_then(|view| view.selected.clone()),
-            row_span
+                .is_some_and(|view| view.stream == 2 && view.hex())
+        );
+        assert_eq!(state.source_occurrence(), (1, 4));
+        let span = selected_source_span(&state).ok_or("source range missing")?;
+        assert_eq!(&page.contents[2].bytes()[span.clone()], b"f");
+        let Request::IndexContent(ticket, content) = rx.try_recv()? else {
+            return Err("expected nested stream index".into());
+        };
+        let index = content
+            .instruction_index(|| true)
+            .ok_or("cancelled index")?;
+        state.receive(Reply::ContentIndexed(
+            ticket,
+            content.bytes().clone(),
+            index,
+        ));
+        assert_eq!(selected_source_span(&state), Some(span));
+        state.set_source_query("/Outer".to_owned());
+        state.find_content(SearchDirection::Forward);
+        complete_byte_search(&mut state, &mut rx)?;
+        assert!(state.content.as_ref().is_some_and(|view| view.stream == 0));
+        assert_eq!(state.query, "/Outer");
+        assert_eq!(state.source_occurrence(), (1, 2));
+
+        state.find_content(SearchDirection::Forward);
+        let Request::Search(old, target, request) = rx.try_recv()? else {
+            return Err("expected page search".into());
+        };
+        let result = request.execute(|| true).ok_or("cancelled")?;
+        let previous = selected_source_span(&state);
+        state.set_source_all_streams(false);
+        assert!(!old.is_current());
+        state.receive(Reply::SearchCompleted(old, target, request, result));
+        assert_eq!(selected_source_span(&state), previous);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_form_source_navigation_cycles_all_occurrences_and_preserves_origin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pdf_redox::inspection::PaintKind;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let page = install_repeated_form_page(&mut state)?;
+        let occurrences = page
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(id, node)| (node.kind == PaintKind::Vector).then_some(id))
+            .collect::<Vec<_>>();
+        assert_eq!(occurrences.len(), 4);
+        let position = page.nodes[occurrences[2]]
+            .positions
+            .last()
+            .ok_or("missing source")?;
+        let span = position
+            .operator
+            .as_ref()
+            .ok_or("missing instruction")?
+            .span
+            .clone();
+        let stream = position.stream;
+        state.select_paint(occurrences[2], true);
+        state.show_content(stream, Some(span.clone()));
+        assert_eq!(state.source_occurrence(), (3, 4));
+        assert_eq!(state.selection, Some(occurrences[2]));
+        let Request::IndexContent(ticket, content) = rx.try_recv()? else {
+            return Err("expected source index".into());
+        };
+        let index = content
+            .instruction_index(|| true)
+            .ok_or("cancelled index")?;
+        state.receive(Reply::ContentIndexed(
+            ticket,
+            content.bytes().clone(),
+            index,
+        ));
+        for expected in [3, 0, 1, 2] {
+            state.cycle_source_occurrence(SearchDirection::Forward);
+            assert_eq!(state.selection, Some(occurrences[expected]));
+            assert_eq!(state.source_occurrence(), (expected + 1, 4));
+            assert_eq!(selected_source_span(&state), Some(span.clone()));
+        }
+        state.cycle_source_occurrence(SearchDirection::Backward);
+        assert_eq!(state.selection, Some(occurrences[1]));
+        state.select_paint(occurrences[1], true);
+        state.set_tab(Tab::Content);
+        assert_eq!(state.source_occurrence(), (2, 4));
+        state.browse_content(stream);
+        assert_eq!(state.source_occurrence(), (0, 0));
+        assert!(state.selection.is_none());
+        state.clear_page_selection();
+        state.cycle_source_occurrence(SearchDirection::Forward);
+        assert!(state.selection.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn compact_inspection_reflows_without_losing_the_active_selection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.tab = Tab::Objects;
+        let id = ObjectId::new(4, 0);
+        let mut content = ContentView::binary(id, Arc::from((0_u8..64).collect::<Vec<_>>()));
+        content.select_span(23..27);
+        state.object_detail = ObjectDetail::Payload(StreamEncoding::Decoded, content);
+        state.resize_window(Size::new(900.0, 550.0));
+        assert!(state.compact_inspection());
+        state.resize_inspector(Size::new(900.0, 440.0));
+        state.resize_window(Size::new(1500.0, 900.0));
+        assert!(!state.compact_inspection());
+        state.resize_inspector(Size::new(290.0, 670.0));
+        let ObjectDetail::Payload(_, content) = &state.object_detail else {
+            return Err("payload selection was lost".into());
+        };
+        assert_eq!(content.selected, Some(23..27));
+        assert_eq!(content.jump(), Some(5));
+        state.set_tab(Tab::Paint);
+        state.resize_window(Size::new(900.0, 550.0));
+        assert!(!state.compact_inspection());
+        Ok(())
+    }
+
+    #[test]
+    fn revisiting_source_reuses_index_and_rejects_late_replies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        state.pages[0] = Some(crate::worker::tests::rendered_fixture()?);
+        state.browse_content(0);
+        let Request::IndexContent(first, stream) = rx.try_recv()? else {
+            return Err("expected index request".into());
+        };
+        state.set_tab(Tab::Paint);
+        assert!(!first.is_current());
+        // A worker can finish and cache an index immediately before it sees
+        // cancellation; the old UI reply must not reopen the source panel.
+        let index = stream.instruction_index(|| true).ok_or("index cancelled")?;
+        state.receive(Reply::ContentIndexed(first, stream.bytes().clone(), index));
+        assert!(state.tab == Tab::Paint);
+        state.browse_content(0);
+        assert!(
+            state
+                .content
+                .as_ref()
+                .is_some_and(|view| view.has_index() && !view.hex())
+        );
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_reveal_uses_shared_inline_aware_index_and_ignores_stale_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let fixture = crate::worker::tests::hidden_inline_fixture()?;
+        let source = pdf_redox::SourcePdf::from_bytes(fixture.clone())?;
+        let inspection = Arc::new(crate::source_paints::IndexedPage::new(
+            source.inspect_page(0)?,
+        ));
+        state.pages[0] = Some(RenderedPage {
+            sampling_extent: inspection.extent,
+            inspection: inspection.clone(),
+            tiles: Vec::new(),
+        });
+        state.hidden = pdf_redox::analyze_pdf_hidden_text(&fixture)?;
+        let finding = state
+            .hidden
+            .iter()
+            .position(|finding| finding.text == "hidden")
+            .ok_or("hidden-text finding missing")?;
+        state.set_tab(Tab::Hidden);
+        state.reveal_hidden(finding);
+        let Request::IndexContent(ticket, content) = rx.try_recv()? else {
+            return Err("expected hidden source index".into());
+        };
+        assert!(state.selection.is_none());
+        state.set_tab(Tab::Report);
+        assert!(!ticket.is_current());
+        let index = content
+            .instruction_index(|| true)
+            .ok_or("index cancelled")?;
+        let span = index
+            .non_inline_span(state.hidden[finding].operator_index)
+            .ok_or("hidden-text span missing")?;
+        assert_eq!(&content.bytes()[span.clone()], b"(hidden) Tj");
+        state.receive(Reply::ContentIndexed(
+            ticket,
+            content.bytes().clone(),
+            index,
+        ));
+        assert!(state.tab == Tab::Report);
+        assert!(state.selection.is_none());
+        state.set_tab(Tab::Hidden);
+        state.reveal_hidden(finding);
+        let selected = state.selection.ok_or("invisible paint not selected")?;
+        let node = &inspection.nodes[selected];
+        assert_eq!(node.kind, pdf_redox::inspection::PaintKind::InvisibleText);
+        assert!(
+            node.positions
+                .iter()
+                .any(|position| position.operator.as_ref().is_some_and(|op| op.span == span))
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "cached index must not queue another parse"
         );
         Ok(())
     }
@@ -1878,13 +3033,15 @@ mod tests {
         });
         state.set_tab(Tab::Hidden);
         state.schedule();
-        let Request::Render(key) = rx.try_recv()? else {
+        let Request::Render(key, _) = rx.try_recv()? else {
             return Err("expected render request".into());
         };
         state.reveal_hidden(0);
         state.set_tab(Tab::Report);
         let source = pdf_redox::SourcePdf::from_bytes(crate::worker::tests::fixture()?)?;
-        let inspection = std::sync::Arc::new(source.inspect_page(0)?);
+        let inspection = std::sync::Arc::new(crate::source_paints::IndexedPage::new(
+            source.inspect_page(0)?,
+        ));
         state.receive(Reply::Rendered(
             key,
             Box::new(crate::worker::RenderResult {
@@ -1917,6 +3074,98 @@ mod tests {
     }
 
     #[test]
+    fn payload_selection_is_representation_and_document_scoped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let source = pdf_redox::SourcePdf::from_bytes(crate::worker::tests::fixture()?)?;
+        let id = ObjectId::new(4, 0);
+        state.select_object(id);
+        let (ticket, side, id) = next_object_request(&mut rx)?;
+        state.receive(Reply::Object(
+            ticket,
+            side,
+            id,
+            Ok(source.inspect_object(id)?),
+        ));
+        state.show_payload(StreamEncoding::Encoded);
+        let Request::Payload(encoded_ticket, Side::Before, requested, StreamEncoding::Encoded) =
+            rx.try_recv()?
+        else {
+            return Err("expected encoded query".into());
+        };
+        assert_eq!(requested, id);
+        state.show_payload(StreamEncoding::Decoded);
+        let Request::Payload(decoded_ticket, Side::Before, requested, StreamEncoding::Decoded) =
+            rx.try_recv()?
+        else {
+            return Err("expected decoded query".into());
+        };
+        assert_eq!(requested, id);
+        assert!(!encoded_ticket.is_current());
+        state.receive(Reply::Payload(
+            encoded_ticket,
+            Side::Before,
+            id,
+            StreamEncoding::Encoded,
+            Ok(std::sync::Arc::from(&b"encoded"[..])),
+        ));
+        assert!(matches!(
+            state.object_detail,
+            ObjectDetail::LoadingPayload(StreamEncoding::Decoded)
+        ));
+        let bytes = std::sync::Arc::from(&b"first\x00needle last"[..]);
+        state.receive(Reply::Payload(
+            decoded_ticket,
+            Side::Before,
+            id,
+            StreamEncoding::Decoded,
+            Ok(bytes),
+        ));
+        state.payload_query = "hex: 00 6e".to_owned();
+        state.find_payload(SearchDirection::Forward);
+        complete_byte_search(&mut state, &mut rx)?;
+        let ObjectDetail::Payload(StreamEncoding::Decoded, content) = &state.object_detail else {
+            return Err("expected decoded result".into());
+        };
+        assert_eq!(content.selected, Some(5..7));
+        assert_eq!(content.stream, id);
+        assert_eq!(content.jump(), Some(0));
+        state.payload_offset = "0xC".to_owned();
+        state.jump_payload_offset();
+        assert!(
+            matches!(&state.object_detail, ObjectDetail::Payload(_, content) if content.selected == Some(12..13))
+        );
+        state.payload_path = "payload.bin".to_owned();
+        state.save_payload();
+        let Request::SavePayload(path, snapshot) = rx.try_recv()? else {
+            return Err("expected payload export".into());
+        };
+        assert_eq!(path, PathBuf::from("payload.bin"));
+        assert_eq!(snapshot.as_ref(), b"first\x00needle last");
+        state.receive(Reply::Saved(path));
+        state.show_payload(StreamEncoding::Encoded);
+        let Request::Payload(ticket, Side::Before, _, StreamEncoding::Encoded) = rx.try_recv()?
+        else {
+            return Err("expected encoded query".into());
+        };
+        state.receive(Reply::Opened(Side::Before, document("replacement.pdf", 1)));
+        assert!(!ticket.is_current());
+        state.receive(Reply::Payload(
+            ticket,
+            Side::Before,
+            id,
+            StreamEncoding::Encoded,
+            Ok(std::sync::Arc::from(&b"stale"[..])),
+        ));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
+        assert_eq!(state.payload_query, "");
+        Ok(())
+    }
+
+    #[test]
     fn backlink_queries_are_cancelled_on_tab_or_object_change()
     -> Result<(), Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
@@ -1934,7 +3183,7 @@ mod tests {
         assert_eq!(requested, id);
         state.set_tab(Tab::Paint);
         assert!(!first.is_current());
-        assert!(matches!(state.backlinks, BacklinkView::Closed));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
 
         state.set_tab(Tab::Objects);
         state.show_backlinks();
@@ -1957,7 +3206,10 @@ mod tests {
             id,
             Err("stale".to_owned()),
         ));
-        assert!(matches!(state.backlinks, BacklinkView::Loading));
+        assert!(matches!(
+            state.object_detail,
+            ObjectDetail::LoadingBacklinks
+        ));
         state.receive(Reply::Backlinks(
             third,
             Side::Before,
@@ -1968,9 +3220,11 @@ mod tests {
                 scanned: 2,
             }),
         ));
-        assert!(matches!(&state.backlinks, BacklinkView::Ready(result) if result.owners == [id]));
+        assert!(
+            matches!(&state.object_detail, ObjectDetail::Backlinks(result) if result.owners == [id])
+        );
         state.select_object(id);
-        assert!(matches!(state.backlinks, BacklinkView::Closed));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
         assert!(state.can_previous_object());
         Ok(())
     }

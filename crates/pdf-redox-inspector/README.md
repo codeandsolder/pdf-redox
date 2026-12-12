@@ -51,7 +51,14 @@ overwriting an existing path; enter a new destination when saving again.
   A separate bounded 48-tile comparison cache reuses the exact heatmap and
   per-tile statistics while both immutable raster identities and page extents
   match. Panning only recomputes new or changed tiles; statistics are still
-  accumulated over the current loaded tiles, not the cached history. Choose
+  accumulated over the current loaded tiles, not the cached history.
+  Comparison coverage is resolved once per tile axis at exact sample
+  centers; contiguous overlap spans are compared together, identical
+  rows skip channel deltas, and page-exclusive spans use bulk fills.
+  Obsolete raster jobs stop between render groups and comparison tiles when
+  changing pages, comparison mode, or disjoint viewports. Completed groups
+  remain cached; overlapping panning work is retained rather than continually
+  interrupted. A terminal cancellation reply schedules only the latest view. Choose
   **Before** or **After** to control which paint tree is inspected by clicks.
   If either page is missing, the comparison explicitly reports it.
 - Drag to pan and scroll to zoom around the cursor. **Fit paint** centers
@@ -67,7 +74,10 @@ overwriting an existing path; enter a new destination when saving again.
   registered comparison, without overwriting the last optimizer/open/save
   status. **Retry rendering** reissues the current viewport.
 - Object colors, geometry-only rendering, bounds and invisible text can be
-  enabled independently.
+  enabled independently. Geometry-only mode requests page inspection without
+  raster tiles; panning and zooming need no new raster work, and switching
+  back reuses cached raster groups where available. Difference mode always
+  renders the registered pair.
 - Paint selection reveals the corresponding row and expands its ancestors.
   The COS tab lists indirect objects, lets you follow references, and shows
   dictionary and array entries without recursively traversing indirect cycles.
@@ -75,6 +85,41 @@ overwriting an existing path; enter a new destination when saving again.
   branching after Back discards the forward path. Selecting a filtered row
   preserves the filter. COS inspection is independent of page navigation,
   and replacing a document clears only the applicable object history.
+  Page content instruction ranges are indexed lazily on the worker, shared
+  with hidden-text navigation, and retained by the immutable inspected
+  content snapshot. Exact byte browsing/search is immediately available
+  while indexing, with selected ranges preserved when operator rows arrive.
+  Inline images remain source rows but do not consume hidden-text ordinals.
+  Source selection uses an indexed reverse provenance lookup on the inspected
+  page, including enclosing Form invocations. The Prev paint/Next paint
+  controls cycle every distinct matching occurrence in encounter order,
+  retaining the exact source byte range; following source from a selected
+  paint retains that occurrence rather than silently selecting the first.
+  The same cached page also owns a bounding-volume hierarchy for canvas
+  selection. It prunes unrelated geometry before exact outline/clip tests
+  and renderer-verified visible contribution checks. Unknown bounds remain
+  eligible for visible picking, and the antialias margin and topmost-first
+  ordering are unchanged. Overlay drawing uses compact painter-ordered bounds blocks for the visible
+  viewport, rather than sorting dense spatial-query results. Scope nodes are
+  indexed separately and visited only when bounds are shown or selected;
+  unknown bounds remain eligible. Highlight-only
+  mode visits just the selected paint or indexed uses of the selected COS
+  object, retaining painter order. **Page uses** lists the exact referencing
+  paints and scopes on the active page, and selecting a row reveals and fits
+  that occurrence without losing the COS object history. Revealing a paint reuses the visible tree
+  rows unless filtering or expansion actually changes them.
+  Literal and hexadecimal byte searches in both the source and binary payload
+  panes run on the worker over immutable byte snapshots, with cooperative
+  cancellation between bounded overlapping search chunks. A new query,
+  selection or document cancels obsolete search results; matches crossing
+  chunk boundaries and wraparound preserve exact byte offsets.
+  Enable **All streams** in Source to search every decoded stream reached on
+  the current page (including nested forms). Search walks the current
+  stream, the other streams in cyclic order, and the remaining portion of
+  the original stream; matches never cross distinct stream boundaries.
+  Matching another stream automatically reveals its exact bytes and paint
+  occurrences while retaining the query and search scope.
+  Switching away cancels unneeded index work and ignores obsolete replies.
   **Incoming refs** finds all source indirect objects directly referencing the
   selected object, including nested direct dictionaries and arrays and stream
   dictionaries. It indexes the immutable source COS graph lazily without
@@ -82,6 +127,15 @@ overwriting an existing path; enter a new destination when saving again.
   away cancels the scan, retaining completed work for subsequent queries.
   Unreadable objects are reported separately, so partial results are not
   presented as exhaustive. Clicking a referrer follows the normal COS history.
+  Stream objects also expose **Encoded bytes** (decrypted but still filtered)
+  and **Decoded bytes**, loaded on demand through the same parser. The binary
+  browser does not try to interpret font programs, images or other arbitrary
+  payloads as page operators. Virtualized hex rows show exact offsets and
+  support wrapping literal/hex search, direct decimal/hex offset navigation and
+  byte-range selection. Export the entire selected representation to a new
+  binary file, independently of search/selection, without replacing an existing path. Failed filter
+  decoding is reported without substituting an encoded representation.
+  Switching representations, objects or documents suppresses obsolete replies.
 - The Report tab shows exact input/output sizes and signed size change, a
   searchable schema-driven metric explorer, ranked stage timings, and full
   JSON. Metrics retain unambiguous JSON Pointer paths, including nested
@@ -129,6 +183,12 @@ resource links navigate to their COS objects.
 The native app uses the same parser revision and optimizer as the core library.
 It is an optional workspace member, not a dependency of the CLI or WASM UI.
 
+COS payloads and incoming references use the full inspector sidebar.
+Payload tools (Bytes, Find, Offset, Export) share the same exact selection,
+and monospace hex rows reflow to the available width. On compact windows,
+non-paint inspector tabs occupy the workspace; Workspace restores the
+canvas and sidebars without changing the open documents.
+
 ## Performance benchmark
 
 ```sh
@@ -141,4 +201,28 @@ at 1, 4 and 16 pixels per PDF point, cached retrieval, panning, full-raster vers
 single-pixel picking and raster comparisons against individually rendered tiles.
 Reports also include cold, warm and panned identical-raster comparison timing
 (with uncached panning as a reference).
-Timings exclude native presentation and UI layout.
+For actual before/after comparisons (including unequal page sizes), run:
+
+```sh
+cargo run --profile validation -p pdf-redox-inspector -- --benchmark-pair before.pdf after.pdf 22
+```
+
+The optional page number defaults to 1. This reports independent registered
+rendering, three cold/warm heatmap samples per scale, panning reuse, overlapping
+and page-exclusive pixel counts, and maximum RGB delta. Timings exclude native
+presentation and UI layout.
+
+To isolate source navigation without rasterizing pages:
+
+```sh
+cargo run --profile validation -p pdf-redox-inspector -- --benchmark-source document.pdf:22
+```
+
+This reports interpreter and reverse-index construction times separately,
+then times up to 256 sampled real source ranges against both the old
+first-match linear scan and the all-occurrence linear reference. Every
+indexed query must return exactly the same ordered occurrences as the
+all-occurrence reference before timings are emitted. The same run also
+compares spatial candidate lookup and exact geometry selection against their
+linear references on a page grid and sampled paint centers; renderer pixel
+probes are not included in those timings.
