@@ -1195,7 +1195,7 @@ version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
- "zlib-rs",
+ "zlib-rs 0.6.8 (git+https://github.com/codeandsolder/zlib-rs-fast?rev=0ecc6ba11666060947214ec9c0211f16b262e52a)",
 ]
 
 [[package]]
@@ -1546,7 +1546,7 @@ dependencies = [
  "memchr",
  "rustc-hash 2.1.3",
  "smallvec",
- "zlib-rs",
+ "zlib-rs 0.6.8 (git+https://github.com/codeandsolder/zlib-rs-fast?rev=0ecc6ba11666060947214ec9c0211f16b262e52a)",
 ]
 
 [[package]]
@@ -2731,7 +2731,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wasm-bindgen",
  "write-fonts",
- "zlib-rs",
+ "zlib-rs 0.6.8 (git+https://github.com/codeandsolder/zlib-rs-fast?rev=03a5c3ce4046c96d23d1f3f45189d9422d3b1e3d)",
 ]
 
 [[package]]
@@ -5094,10 +5094,15 @@ dependencies = [
 [[package]]
 name = "zlib-rs"
 version = "0.6.8"
-source = "git+https://github.com/codeandsolder/zlib-rs-fast?rev=0ecc6ba11666060947214ec9c0211f16b262e52a#0ecc6ba11666060947214ec9c0211f16b262e52a"
+source = "git+https://github.com/codeandsolder/zlib-rs-fast?rev=03a5c3ce4046c96d23d1f3f45189d9422d3b1e3d#03a5c3ce4046c96d23d1f3f45189d9422d3b1e3d"
 dependencies = [
  "rayon-core",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.8"
+source = "git+https://github.com/codeandsolder/zlib-rs-fast?rev=0ecc6ba11666060947214ec9c0211f16b262e52a#0ecc6ba11666060947214ec9c0211f16b262e52a"
 
 [[package]]
 name = "zmij"
