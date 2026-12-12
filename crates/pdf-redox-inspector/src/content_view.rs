@@ -1,5 +1,5 @@
 use memchr::memmem;
-use pdf_redox::inspection::InstructionIndex;
+use pdf_redox::inspection::{InspectionContent, InstructionIndex};
 use std::{fmt::Write as _, ops::Range, sync::Arc};
 
 /// Number of complete bytes that fit in a monospace hex row.
@@ -75,23 +75,58 @@ pub enum SearchDirection {
     Backward,
 }
 
+/// A match identifies a decoded stream and an exact half-open byte range.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ByteMatch {
+    pub stream: usize,
+    pub span: Range<usize>,
+}
+
 /// Immutable search input; the worker need not consult mutable view state.
 #[derive(Debug)]
 pub struct ByteSearch {
-    pub bytes: Arc<[u8]>,
+    streams: Vec<(usize, Arc<[u8]>)>,
+    origin: usize,
     pub query: String,
     selected_start: Option<usize>,
     direction: SearchDirection,
 }
 
 impl ByteSearch {
+    pub fn across_page(mut self, contents: &[InspectionContent]) -> Option<Self> {
+        let (origin, bytes) = &self.streams[self.origin];
+        if !Arc::ptr_eq(contents.get(*origin)?.bytes(), bytes) {
+            return None;
+        }
+        self.origin = *origin;
+        self.streams = contents
+            .iter()
+            .enumerate()
+            .map(|(stream, content)| (stream, content.bytes().clone()))
+            .collect();
+        Some(self)
+    }
+
+    pub fn origin_matches(&self, stream: usize, bytes: &Arc<[u8]>) -> bool {
+        let (id, original) = &self.streams[self.origin];
+        *id == stream && Arc::ptr_eq(original, bytes)
+    }
+
+    pub fn stream_matches(&self, stream: usize, bytes: &Arc<[u8]>) -> bool {
+        self.streams
+            .binary_search_by_key(&stream, |(id, _)| *id)
+            .is_ok_and(|index| Arc::ptr_eq(&self.streams[index].1, bytes))
+    }
+
     /// None means cancellation; Some(Ok(None)) is a completed search with
-    /// no match. Search candidate starts in bounded chunks with enough
-    /// overlap for the entire needle, including at a chunk boundary.
+    /// no match. Search candidate starts in bounded overlapping chunks.
+    /// Search the origin suffix/prefix, subsequent complete streams in
+    /// cyclic order, then the remaining part of the origin. A match never
+    /// crosses a boundary between distinct decoded stream snapshots.
     pub fn execute(
         &self,
         mut current: impl FnMut() -> bool,
-    ) -> Option<Result<Option<Range<usize>>, &'static str>> {
+    ) -> Option<Result<Option<ByteMatch>, &'static str>> {
         if !current() {
             return None;
         }
@@ -99,41 +134,84 @@ impl ByteSearch {
             Ok(needle) => needle,
             Err(error) => return Some(Err(error)),
         };
-        let Some(last) = self.bytes.len().checked_sub(needle.len()) else {
-            return Some(Ok(None));
-        };
-        let count = last + 1;
-        let offset = match self.direction {
+        let found = match self.direction {
             SearchDirection::Forward => {
-                let start = self
-                    .selected_start
-                    .map_or(0, |start| start.saturating_add(1))
-                    .min(count);
                 let finder = memmem::Finder::new(&needle);
-                scan_starts(
-                    &self.bytes,
-                    needle.len(),
-                    [start..count, 0..start],
-                    self.direction,
-                    &mut current,
-                    |bytes| finder.find(bytes),
-                )
+                self.scan_streams(needle.len(), &mut current, |bytes| finder.find(bytes))
             }
             SearchDirection::Backward => {
-                let start = self.selected_start.unwrap_or(count).min(count);
                 let finder = memmem::FinderRev::new(&needle);
-                scan_starts(
-                    &self.bytes,
-                    needle.len(),
-                    [0..start, start..count],
-                    self.direction,
-                    &mut current,
-                    |bytes| finder.rfind(bytes),
-                )
+                self.scan_streams(needle.len(), &mut current, |bytes| finder.rfind(bytes))
             }
         }
         .ok()?;
-        current().then(|| Ok(offset.map(|start| start..start + needle.len())))
+        current().then_some(Ok(found))
+    }
+
+    fn scan_streams(
+        &self,
+        needle_len: usize,
+        mut current: impl FnMut() -> bool,
+        mut find: impl FnMut(&[u8]) -> Option<usize>,
+    ) -> Result<Option<ByteMatch>, ()> {
+        let count = |index: usize| {
+            self.streams[index]
+                .1
+                .len()
+                .checked_sub(needle_len)
+                .map_or(0, |last| last + 1)
+        };
+        let mut scan = |index: usize, starts: Range<usize>| {
+            if !current() {
+                return Err(());
+            }
+            let (stream, bytes) = &self.streams[index];
+            scan_starts(
+                bytes,
+                needle_len,
+                starts,
+                self.direction,
+                &mut current,
+                &mut find,
+            )
+            .map(|offset| {
+                offset.map(|start| ByteMatch {
+                    stream: *stream,
+                    span: start..start + needle_len,
+                })
+            })
+        };
+        let origin_count = count(self.origin);
+        let (first, last) = match self.direction {
+            SearchDirection::Forward => {
+                let pivot = self
+                    .selected_start
+                    .map_or(0, |start| start.saturating_add(1))
+                    .min(origin_count);
+                (pivot..origin_count, 0..pivot)
+            }
+            SearchDirection::Backward => {
+                let pivot = self
+                    .selected_start
+                    .unwrap_or(origin_count)
+                    .min(origin_count);
+                (0..pivot, pivot..origin_count)
+            }
+        };
+        if let Some(found) = scan(self.origin, first)? {
+            return Ok(Some(found));
+        }
+        let mut index = self.origin;
+        for _ in 1..self.streams.len() {
+            index = match self.direction {
+                SearchDirection::Forward => (index + 1) % self.streams.len(),
+                SearchDirection::Backward => index.checked_sub(1).unwrap_or(self.streams.len() - 1),
+            };
+            if let Some(found) = scan(index, 0..count(index))? {
+                return Ok(Some(found));
+            }
+        }
+        scan(self.origin, last)
     }
 }
 
@@ -142,7 +220,7 @@ const SEARCH_CHUNK: usize = 1024 * 1024;
 fn scan_starts(
     bytes: &[u8],
     needle_len: usize,
-    ranges: [Range<usize>; 2],
+    mut range: Range<usize>,
     direction: SearchDirection,
     mut current: impl FnMut() -> bool,
     mut find: impl FnMut(&[u8]) -> Option<usize>,
@@ -150,28 +228,26 @@ fn scan_starts(
     // Large needles do not cause repeated scans of nearly identical giant
     // windows: the number of candidate starts grows with needle length.
     let chunk = SEARCH_CHUNK.max(needle_len);
-    for mut range in ranges {
-        while !range.is_empty() {
-            if !current() {
-                return Err(());
+    while !range.is_empty() {
+        if !current() {
+            return Err(());
+        }
+        let starts = match direction {
+            SearchDirection::Forward => {
+                let end = range.start.saturating_add(chunk).min(range.end);
+                let starts = range.start..end;
+                range.start = end;
+                starts
             }
-            let starts = match direction {
-                SearchDirection::Forward => {
-                    let end = range.start.saturating_add(chunk).min(range.end);
-                    let starts = range.start..end;
-                    range.start = end;
-                    starts
-                }
-                SearchDirection::Backward => {
-                    let start = range.end.saturating_sub(chunk).max(range.start);
-                    let starts = start..range.end;
-                    range.end = start;
-                    starts
-                }
-            };
-            if let Some(offset) = find(&bytes[starts.start..starts.end + needle_len - 1]) {
-                return Ok(Some(starts.start + offset));
+            SearchDirection::Backward => {
+                let start = range.end.saturating_sub(chunk).max(range.start);
+                let starts = start..range.end;
+                range.end = start;
+                starts
             }
+        };
+        if let Some(offset) = find(&bytes[starts.start..starts.end + needle_len - 1]) {
+            return Ok(Some(starts.start + offset));
         }
     }
     Ok(None)
@@ -324,9 +400,15 @@ impl<I> ContentView<I> {
         )
     }
 
-    pub fn search_request(&self, query: String, direction: SearchDirection) -> ByteSearch {
+    pub fn search_request(
+        &self,
+        stream: usize,
+        query: String,
+        direction: SearchDirection,
+    ) -> ByteSearch {
         ByteSearch {
-            bytes: self.bytes.clone(),
+            streams: vec![(stream, self.bytes.clone())],
+            origin: 0,
             query,
             selected_start: self.selected.as_ref().map(|span| span.start),
             direction,
@@ -339,9 +421,10 @@ impl<I> ContentView<I> {
         query: &str,
         direction: SearchDirection,
     ) -> Result<Option<Range<usize>>, &'static str> {
-        self.search_request(query.to_owned(), direction)
+        self.search_request(0, query.to_owned(), direction)
             .execute(|| true)
             .ok_or("cancelled test search")?
+            .map(|found| found.map(|hit| hit.span))
     }
 
     /// An explicit hex query requests byte-level display even when the
@@ -473,6 +556,66 @@ mod tests {
     }
 
     #[test]
+    fn page_search_traverses_streams_cyclically_without_crossing_boundaries()
+    -> Result<(), &'static str> {
+        let streams = [
+            b"aaxaa".as_slice(),
+            b"".as_slice(),
+            b"aa".as_slice(),
+            b"a".as_slice(),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, bytes)| (id, Arc::from(bytes)))
+        .collect::<Vec<_>>();
+        let mut search = ByteSearch {
+            streams,
+            origin: 0,
+            query: "aa".to_owned(),
+            selected_start: Some(0),
+            direction: SearchDirection::Forward,
+        };
+        for (direction, stream, span) in [
+            (SearchDirection::Forward, 0, 3..5),
+            (SearchDirection::Forward, 2, 0..2),
+            (SearchDirection::Forward, 0, 0..2),
+            (SearchDirection::Backward, 2, 0..2),
+            (SearchDirection::Backward, 0, 3..5),
+            (SearchDirection::Backward, 0, 0..2),
+        ] {
+            search.direction = direction;
+            let hit = search
+                .execute(|| true)
+                .ok_or("cancelled")??
+                .ok_or("match missing")?;
+            assert_eq!(
+                hit,
+                ByteMatch {
+                    stream,
+                    span: span.clone()
+                }
+            );
+            search.origin = stream;
+            search.selected_start = Some(span.start);
+        }
+        // Neither the short stream nor adjacent streams may synthesize a
+        // match that does not exist in any individual byte snapshot.
+        search.query = "aaa".to_owned();
+        assert_eq!(search.execute(|| true), Some(Ok(None)));
+        search.query = "missing".to_owned();
+        let mut checks = 0;
+        assert!(
+            search
+                .execute(|| {
+                    checks += 1;
+                    checks < 3
+                })
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn chunked_search_keeps_boundary_matches_and_wraps_in_both_directions()
     -> Result<(), &'static str> {
         let first = SEARCH_CHUNK - 2;
@@ -496,7 +639,7 @@ mod tests {
             view.select_span(expected);
         }
         let mut checks = 0;
-        let search = view.search_request("not present".to_owned(), SearchDirection::Forward);
+        let search = view.search_request(0, "not present".to_owned(), SearchDirection::Forward);
         assert!(
             search
                 .execute(|| {

@@ -3,7 +3,7 @@ use crate::{
     backlinks::Backlinks,
     camera::{Camera, Pane},
     config_editor::ConfigEditor,
-    content_view::{ByteSearch, ContentView, HexColumns, SearchDirection},
+    content_view::{ByteMatch, ByteSearch, ContentView, HexColumns, SearchDirection},
     hidden_review::{HiddenFilter, HiddenReview},
     report_view::{ReportMode, ReportView},
     worker::{
@@ -139,6 +139,7 @@ pub struct State {
     pub payload_jump_revision: u64,
     pub content: Option<ContentView>,
     source_occurrences: Vec<usize>,
+    pub source_all_streams: bool,
     search_ticket: InteractionTicket,
     searching: Option<SearchTarget>,
     content_index_ticket: InteractionTicket,
@@ -220,6 +221,7 @@ impl State {
             payload_jump_revision: 0,
             content: None,
             source_occurrences: Vec::new(),
+            source_all_streams: false,
             search_ticket: InteractionTicket::default(),
             searching: None,
             content_index_ticket: InteractionTicket::default(),
@@ -435,7 +437,18 @@ impl State {
         Some(Rect::from_origin_size((0.0, 0.0), *dimensions))
     }
 
+    pub fn set_geometry_only(&mut self, enabled: bool) {
+        if enabled != self.geometry_only {
+            self.geometry_only = enabled;
+            self.supersede_selection();
+            self.schedule();
+        }
+    }
+
     fn tile_requests(&self) -> [Vec<tiles::TileKey>; 2] {
+        if self.geometry_only && self.mode != ComparisonMode::Difference {
+            return [Vec::new(), Vec::new()];
+        }
         let sides = [Side::Before, Side::After];
         if self.mode == ComparisonMode::Difference {
             let Some(pane) = self.pane(self.active) else {
@@ -613,6 +626,49 @@ impl State {
         }
     }
 
+    pub fn object_paint_uses(&self) -> &[usize] {
+        self.object
+            .and_then(|object| {
+                self.pages[self.active.index()]
+                    .as_ref()
+                    .map(|page| page.inspection.object_nodes(object))
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn show_object_paint_uses(&mut self) {
+        if self.tab != Tab::Objects || self.object.is_none() {
+            return;
+        }
+        self.close_object_detail();
+        self.object_detail = ObjectDetail::PaintUses;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// The row may have been produced for an earlier page or object. Check
+    /// the exact snapshot and membership before navigating.
+    pub fn reveal_object_paint_use(
+        &mut self,
+        side: Side,
+        inspection: &crate::source_paints::IndexedPage,
+        object: ObjectId,
+        id: usize,
+    ) {
+        if self.tab == Tab::Objects
+            && matches!(self.object_detail, ObjectDetail::PaintUses)
+            && self.active == side
+            && self.object == Some(object)
+            && self.pages[side.index()]
+                .as_ref()
+                .is_some_and(|page| std::ptr::eq(page.inspection.as_ref(), inspection))
+            && self.object_paint_uses().binary_search(&id).is_ok()
+        {
+            self.close_object_detail();
+            self.select_paint(id, true);
+            self.focus_selection();
+        }
+    }
+
     pub fn show_backlinks(&mut self) {
         let Some(id) = self.object.filter(|_| self.tab == Tab::Objects) else {
             return;
@@ -679,7 +735,7 @@ impl State {
         let ObjectDetail::Payload(_, content) = &self.object_detail else {
             return;
         };
-        let request = content.search_request(self.payload_query.clone(), direction);
+        let request = content.search_request(0, self.payload_query.clone(), direction);
         self.start_byte_search(SearchTarget::Payload, request);
     }
 
@@ -825,13 +881,16 @@ impl State {
         self.tab = Tab::Paint;
         // A selected COS object is independent of page paint selection.
         if reveal {
+            let mut rows_changed = changed_tab || !self.query.is_empty() || self.rows.is_empty();
             while let Some(p) = parent {
-                self.collapsed.remove(&p);
+                rows_changed |= self.collapsed.remove(&p);
                 parent = page.inspection.nodes[p].parent;
             }
             self.query.clear();
-            self.refresh();
-            self.jump = self.rows.iter().position(|(row, _)| *row == id);
+            if rows_changed {
+                self.refresh();
+            }
+            self.jump = self.rows.binary_search_by_key(&id, |(row, _)| *row).ok();
             self.jump_revision = self.jump_revision.wrapping_add(1);
         } else if changed_tab {
             self.query.clear();
@@ -1085,11 +1144,30 @@ impl State {
         }
     }
 
+    pub fn set_source_all_streams(&mut self, all: bool) {
+        if self.source_all_streams != all {
+            self.cancel_byte_search();
+            self.source_all_streams = all;
+        }
+    }
+
     pub fn find_content(&mut self, direction: SearchDirection) {
         let Some(content) = &self.content else {
             return;
         };
-        let request = content.search_request(self.query.clone(), direction);
+        let request = content.search_request(content.stream, self.query.clone(), direction);
+        let request = if self.source_all_streams {
+            let Some(request) = self.pages[self.active.index()]
+                .as_ref()
+                .and_then(|page| request.across_page(&page.inspection.contents))
+            else {
+                "Current source snapshot is no longer available".clone_into(&mut self.status);
+                return;
+            };
+            request
+        } else {
+            request
+        };
         self.start_byte_search(SearchTarget::Source, request);
     }
 
@@ -1116,7 +1194,7 @@ impl State {
         ticket: &InteractionTicket,
         target: SearchTarget,
         search: &ByteSearch,
-        result: Result<Option<std::ops::Range<usize>>, &'static str>,
+        result: Result<Option<ByteMatch>, &'static str>,
     ) {
         if !ticket.is_current() || self.searching != Some(target) {
             return;
@@ -1126,48 +1204,26 @@ impl State {
             SearchTarget::Source => {
                 self.tab == Tab::Content
                     && self.query == search.query
-                    && self
-                        .content
-                        .as_ref()
-                        .is_some_and(|content| Arc::ptr_eq(&content.bytes, &search.bytes))
+                    && self.content.as_ref().is_some_and(|content| {
+                        search.origin_matches(content.stream, &content.bytes)
+                    })
             }
             SearchTarget::Payload => {
                 self.tab == Tab::Objects
                     && self.payload_query == search.query
                     && matches!(&self.object_detail, ObjectDetail::Payload(_, content)
-                    if Arc::ptr_eq(&content.bytes, &search.bytes))
+                    if search.origin_matches(0, &content.bytes))
             }
         };
         if !matches {
             return;
         }
         match result {
-            Ok(Some(span)) => {
-                let label = match target {
-                    SearchTarget::Source => "Source",
-                    SearchTarget::Payload => "Payload",
-                };
-                self.status = format!(
-                    "{label} match at 0x{:08x} · {} bytes",
-                    span.start,
-                    span.len()
-                );
-                match target {
-                    SearchTarget::Source => {
-                        self.select_content_span(span, true);
-                        self.jump = self.content.as_ref().and_then(ContentView::jump);
-                        self.jump_revision = self.jump_revision.wrapping_add(1);
-                    }
-                    SearchTarget::Payload => {
-                        if let ObjectDetail::Payload(_, content) = &mut self.object_detail {
-                            content.select_span(span);
-                            self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
-                            self.revision = self.revision.wrapping_add(1);
-                        }
-                    }
-                }
-            }
+            Ok(Some(hit)) => self.apply_byte_match(target, search, hit),
             Ok(None) => match target {
+                SearchTarget::Source if self.source_all_streams => {
+                    "No matching bytes in this page's decoded streams".clone_into(&mut self.status);
+                }
                 SearchTarget::Source => {
                     "No matching bytes in this decoded stream".clone_into(&mut self.status);
                 }
@@ -1176,6 +1232,54 @@ impl State {
                 }
             },
             Err(error) => error.clone_into(&mut self.status),
+        }
+    }
+
+    fn apply_byte_match(&mut self, target: SearchTarget, search: &ByteSearch, hit: ByteMatch) {
+        let label = match target {
+            SearchTarget::Source if self.source_all_streams => {
+                format!("Source stream {}", hit.stream + 1)
+            }
+            SearchTarget::Source => "Source".to_owned(),
+            SearchTarget::Payload => "Payload".to_owned(),
+        };
+        self.status = format!(
+            "{label} match at 0x{:08x} · {} bytes",
+            hit.span.start,
+            hit.span.len()
+        );
+        match target {
+            SearchTarget::Source => {
+                if self
+                    .content
+                    .as_ref()
+                    .is_some_and(|content| content.stream != hit.stream)
+                {
+                    if !self.pages[self.active.index()]
+                        .as_ref()
+                        .and_then(|page| page.inspection.contents.get(hit.stream))
+                        .is_some_and(|content| search.stream_matches(hit.stream, content.bytes()))
+                    {
+                        return;
+                    }
+                    let hex = self.content.as_ref().is_some_and(ContentView::prefers_hex);
+                    self.show_content(hit.stream, Some(hit.span.clone()));
+                    search.query.clone_into(&mut self.query);
+                    if hex {
+                        self.content_hex(true);
+                    }
+                }
+                self.select_content_span(hit.span, true);
+                self.jump = self.content.as_ref().and_then(ContentView::jump);
+                self.jump_revision = self.jump_revision.wrapping_add(1);
+            }
+            SearchTarget::Payload => {
+                if let ObjectDetail::Payload(_, content) = &mut self.object_detail {
+                    content.select_span(hit.span);
+                    self.payload_jump_revision = self.payload_jump_revision.wrapping_add(1);
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
         }
     }
 
@@ -1721,6 +1825,7 @@ impl State {
 
 pub enum ObjectDetail {
     Fields,
+    PaintUses,
     LoadingBacklinks,
     Backlinks(Backlinks),
     BacklinksFailed(String),
@@ -2156,6 +2261,49 @@ mod tests {
     }
 
     #[test]
+    fn geometry_mode_inspects_without_rasters_and_restores_registered_comparison()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let RenderFixture {
+            _runtime,
+            mut state,
+            mut rx,
+        } = render_fixture()?;
+        let Request::Render(first, ticket) = rx.try_recv()? else {
+            return Err("expected raster request".into());
+        };
+        assert_ne!(first.tiles[0], [] as [tiles::TileKey; 0]);
+        state.set_geometry_only(true);
+        assert!(!ticket.is_current());
+        state.receive(Reply::RenderCancelled(first));
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.zoom(2.0);
+        assert!(rx.try_recv().is_err());
+        state.go(1);
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.page, 1);
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.docs[1] = Some(document("optimized.pdf", 2));
+        state.set_mode(ComparisonMode::Difference);
+        let difference = next_render(&mut rx)?;
+        assert!(difference.difference);
+        assert_ne!(difference.tiles[0], [] as [tiles::TileKey; 0]);
+        assert_eq!(difference.tiles[0], difference.tiles[1]);
+        state.receive(Reply::Rendered(difference, empty_render_result()));
+        state.set_mode(ComparisonMode::Split);
+        let geometry = next_render(&mut rx)?;
+        assert_eq!(geometry.tiles, [Vec::new(), Vec::new()]);
+        state.receive(Reply::Rendered(geometry, empty_render_result()));
+        state.set_geometry_only(false);
+        let raster = next_render(&mut rx)?;
+        assert_ne!(raster.tiles[0], [] as [tiles::TileKey; 0]);
+        assert_ne!(raster.tiles[1], [] as [tiles::TileKey; 0]);
+        Ok(())
+    }
+
+    #[test]
     fn revisiting_a_page_during_another_render_reissues_the_lost_view()
     -> Result<(), Box<dyn std::error::Error>> {
         let RenderFixture {
@@ -2503,14 +2651,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn repeated_form_source_navigation_cycles_all_occurrences_and_preserves_origin()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use pdf_redox::inspection::PaintKind;
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
-        let mut state = State::new(runtime.handle().clone(), requests, replies);
+    fn install_repeated_form_page(
+        state: &mut State,
+    ) -> Result<Arc<crate::source_paints::IndexedPage>, Box<dyn std::error::Error>> {
         let source =
             pdf_redox::SourcePdf::from_bytes(crate::worker::tests::repeated_form_fixture()?)?;
         let page = Arc::new(crate::source_paints::IndexedPage::new(
@@ -2521,6 +2664,176 @@ mod tests {
             inspection: page.clone(),
             tiles: Vec::new(),
         });
+        Ok(page)
+    }
+
+    #[test]
+    fn cos_page_use_navigation_reveals_exact_occurrence_and_rejects_old_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let old_page = install_repeated_form_page(&mut state)?;
+        let object = ObjectId::new(6, 0);
+        state.select_object(object);
+        state.show_object_paint_uses();
+        let id = state
+            .object_paint_uses()
+            .iter()
+            .copied()
+            .find(|&id| old_page.nodes[id].kind == pdf_redox::inspection::PaintKind::Vector)
+            .ok_or("missing Form paint")?;
+        let page = install_repeated_form_page(&mut state)?;
+        state.reveal_object_paint_use(Side::Before, &old_page, object, id);
+        assert!(matches!(state.object_detail, ObjectDetail::PaintUses));
+        assert!(state.selection.is_none());
+        state.reveal_object_paint_use(Side::Before, &page, object, id);
+        assert!(state.tab == Tab::Paint);
+        assert_eq!(state.selection, Some(id));
+        assert_eq!(state.object, Some(object));
+        assert!(matches!(state.object_detail, ObjectDetail::Fields));
+        state.set_tab(Tab::Objects);
+        assert_eq!(state.object, Some(object));
+        Ok(())
+    }
+
+    #[test]
+    fn revealing_paint_reuses_rows_until_filter_or_ancestor_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let page = install_repeated_form_page(&mut state)?;
+        let (id, parent) = page
+            .nodes
+            .iter()
+            .enumerate()
+            .find_map(|(id, node)| {
+                (!node.kind.is_scope())
+                    .then_some(node.parent.map(|parent| (id, parent)))
+                    .flatten()
+            })
+            .ok_or("nested paint missing")?;
+        state.refresh();
+        let revision = state.revision;
+        state.select_paint(id, true);
+        assert_eq!(state.selection, Some(id));
+        assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        assert_eq!(state.revision, revision);
+        state.toggle(parent);
+        assert!(
+            state
+                .rows
+                .binary_search_by_key(&id, |(row, _)| *row)
+                .is_err()
+        );
+        state.select_paint(id, true);
+        assert!(!state.collapsed.contains(&parent));
+        assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        state.filter("does not exist".to_owned());
+        assert_eq!(state.rows, [] as [(usize, usize); 0]);
+        state.select_paint(id, true);
+        assert_eq!(state.query, "");
+        assert_eq!(
+            state
+                .jump
+                .and_then(|row| state.rows.get(row))
+                .map(|row| row.0),
+            Some(id)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn page_search_reveals_nested_stream_match_and_preserves_query_and_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let page = install_repeated_form_page(&mut state)?;
+        state.browse_content(0);
+        let Request::IndexContent(ticket, content) = rx.try_recv()? else {
+            return Err("expected page index request".into());
+        };
+        let index = content
+            .instruction_index(|| true)
+            .ok_or("cancelled index")?;
+        state.receive(Reply::ContentIndexed(
+            ticket,
+            content.bytes().clone(),
+            index,
+        ));
+        state.set_source_all_streams(true);
+        state.set_source_query("hex: 66".to_owned());
+        state.find_content(SearchDirection::Forward);
+        complete_byte_search(&mut state, &mut rx)?;
+        assert_eq!(state.query, "hex: 66");
+        assert!(state.source_all_streams);
+        assert!(
+            state
+                .content
+                .as_ref()
+                .is_some_and(|view| view.stream == 2 && view.hex())
+        );
+        assert_eq!(state.source_occurrence(), (1, 4));
+        let span = selected_source_span(&state).ok_or("source range missing")?;
+        assert_eq!(&page.contents[2].bytes()[span.clone()], b"f");
+        let Request::IndexContent(ticket, content) = rx.try_recv()? else {
+            return Err("expected nested stream index".into());
+        };
+        let index = content
+            .instruction_index(|| true)
+            .ok_or("cancelled index")?;
+        state.receive(Reply::ContentIndexed(
+            ticket,
+            content.bytes().clone(),
+            index,
+        ));
+        assert_eq!(selected_source_span(&state), Some(span));
+        state.set_source_query("/Outer".to_owned());
+        state.find_content(SearchDirection::Forward);
+        complete_byte_search(&mut state, &mut rx)?;
+        assert!(state.content.as_ref().is_some_and(|view| view.stream == 0));
+        assert_eq!(state.query, "/Outer");
+        assert_eq!(state.source_occurrence(), (1, 2));
+
+        state.find_content(SearchDirection::Forward);
+        let Request::Search(old, target, request) = rx.try_recv()? else {
+            return Err("expected page search".into());
+        };
+        let result = request.execute(|| true).ok_or("cancelled")?;
+        let previous = selected_source_span(&state);
+        state.set_source_all_streams(false);
+        assert!(!old.is_current());
+        state.receive(Reply::SearchCompleted(old, target, request, result));
+        assert_eq!(selected_source_span(&state), previous);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_form_source_navigation_cycles_all_occurrences_and_preserves_origin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pdf_redox::inspection::PaintKind;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (requests, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, replies) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = State::new(runtime.handle().clone(), requests, replies);
+        let page = install_repeated_form_page(&mut state)?;
         let occurrences = page
             .nodes
             .iter()

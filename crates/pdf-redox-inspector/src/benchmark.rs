@@ -7,7 +7,7 @@ use crate::tiles;
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Instant};
 use yarugc_app::{
-    kurbo::{Rect, Vec2},
+    kurbo::{Point, Rect, Vec2},
     peniko::ImageBrush,
 };
 
@@ -345,12 +345,14 @@ pub fn run_source(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Re
         let (indexed, index_ms) = timed(|| crate::source_paints::IndexedPage::new(inspection));
         let queries = sample_source_ranges(&indexed);
         let timings = source_query_timings(&indexed, &queries)?;
+        let picking = spatial_query_timings(&indexed)?;
+        let overlays = overlay_query_timings(&indexed)?;
         println!(
             "{}",
             json!({
                 "path":path, "page":page+1, "paint_nodes":indexed.nodes.len(),
                 "streams":indexed.contents.len(), "queries":queries.len(),
-                "inspection_ms":inspection_ms, "index_ms":index_ms, "lookup":timings,
+                "inspection_ms":inspection_ms, "index_ms":index_ms, "lookup":timings, "picking":picking, "overlays":overlays,
             })
         );
     }
@@ -444,4 +446,183 @@ fn source_query_timings(
         "linear_first_ms":linear_first_ms, "linear_all_ms":linear_all_ms,
         "indexed_all_ms":indexed_ms, "occurrences":occurrences,
     }))
+}
+
+fn linear_visible_candidates(
+    page: &crate::source_paints::IndexedPage,
+    point: Point,
+    radius: f64,
+) -> Vec<usize> {
+    page.nodes
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(id, node)| {
+            (node.address.is_some()
+                && node.kind != pdf_redox::inspection::PaintKind::InvisibleText
+                && node
+                    .bounds
+                    .is_none_or(|bounds| bounds.inflate(radius, radius).contains(point)))
+            .then_some(id)
+        })
+        .collect()
+}
+
+fn sample_picking_points(page: &crate::source_paints::IndexedPage) -> Vec<Point> {
+    // Stratified empty and occupied page locations, plus actual paint
+    // centers (including dense, overlapping geometry).
+    let mut points = Vec::new();
+    for x in 0..16 {
+        for y in 0..16 {
+            points.push(Point::new(
+                page.extent.x0 + (f64::from(x) + 0.5) * page.extent.width() / 16.0,
+                page.extent.y0 + (f64::from(y) + 0.5) * page.extent.height() / 16.0,
+            ));
+        }
+    }
+    let stride = page.nodes.len().div_ceil(256).max(1);
+    points.extend(
+        page.nodes
+            .iter()
+            .step_by(stride)
+            .filter_map(|node| node.bounds.map(|bounds| bounds.center()))
+            .filter(|point| point.is_finite() && page.extent.contains(*point)),
+    );
+    points
+}
+
+fn spatial_query_timings(page: &crate::source_paints::IndexedPage) -> Result<Value, String> {
+    let points = sample_picking_points(page);
+    let radius = 0.5;
+    let mut candidates = 0;
+    for &point in &points {
+        let expected = linear_visible_candidates(page, point, radius);
+        let actual = page.visible_candidates(point, radius);
+        if expected != actual {
+            return Err(format!("Spatial candidate mismatch at {point:?}"));
+        }
+        candidates += actual.len();
+        if pdf_redox::inspection::PageInspection::hit_test(page, point, true)
+            != page.hit_test(point, true)
+        {
+            return Err(format!("Spatial geometry mismatch at {point:?}"));
+        }
+    }
+    let mut linear_ms = Vec::new();
+    let mut indexed_ms = Vec::new();
+    let mut geometry_linear_ms = Vec::new();
+    let mut geometry_indexed_ms = Vec::new();
+    for _ in 0..5 {
+        let ((), linear) = timed(|| {
+            for &point in &points {
+                std::hint::black_box(linear_visible_candidates(page, point, radius));
+            }
+        });
+        let ((), indexed) = timed(|| {
+            for &point in &points {
+                std::hint::black_box(page.visible_candidates(point, radius));
+            }
+        });
+        let ((), geometry_linear) = timed(|| {
+            for &point in &points {
+                std::hint::black_box(pdf_redox::inspection::PageInspection::hit_test(
+                    page, point, true,
+                ));
+            }
+        });
+        let ((), geometry_indexed) = timed(|| {
+            for &point in &points {
+                std::hint::black_box(page.hit_test(point, true));
+            }
+        });
+        linear_ms.push(linear);
+        indexed_ms.push(indexed);
+        geometry_linear_ms.push(geometry_linear);
+        geometry_indexed_ms.push(geometry_indexed);
+    }
+    Ok(json!({
+        "points":points.len(), "radius":radius, "candidates":candidates,
+        "linear_ms":linear_ms, "indexed_ms":indexed_ms,
+        "geometry_linear_ms":geometry_linear_ms, "geometry_indexed_ms":geometry_indexed_ms,
+    }))
+}
+
+fn overlay_query_timings(page: &crate::source_paints::IndexedPage) -> Result<Value, String> {
+    let points = sample_picking_points(page);
+    let extent = page.extent.size();
+    let mut samples = Vec::new();
+    for zoom in [1.0, 4.0, 16.0] {
+        let viewports = points
+            .iter()
+            .map(|&point| {
+                Rect::from_center_size(point, (extent.width / zoom, extent.height / zoom))
+            })
+            .collect::<Vec<_>>();
+        for include_scopes in [false, true] {
+            let scalar = |viewport: &Rect| {
+                page.nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, node)| {
+                        (node.bounds.is_none_or(|bounds| bounds.overlaps(*viewport))
+                            && (include_scopes || !node.kind.is_scope()))
+                        .then_some(id)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let indexed = |viewport: &Rect| page.overlay_nodes(*viewport, include_scopes, &[]);
+            let sample = compare_queries(&viewports, scalar, indexed)?;
+            samples.push(json!({"zoom":zoom, "scopes":include_scopes, "query":sample}));
+        }
+    }
+    let mut objects = page
+        .nodes
+        .iter()
+        .step_by(page.nodes.len().div_ceil(256).max(1))
+        .flat_map(|node| {
+            node.source
+                .into_iter()
+                .chain(node.resources.iter().copied())
+        })
+        .collect::<Vec<_>>();
+    objects.sort_unstable();
+    objects.dedup();
+    let object_queries = compare_queries(
+        &objects,
+        |&object| crate::source_paints::linear_object_nodes(page, object),
+        |&object| page.object_nodes(object).to_vec(),
+    )?;
+    Ok(json!({"viewports":samples, "objects":object_queries}))
+}
+
+fn compare_queries<Q: std::fmt::Debug>(
+    queries: &[Q],
+    scalar: impl Fn(&Q) -> Vec<usize>,
+    indexed: impl Fn(&Q) -> Vec<usize>,
+) -> Result<Value, String> {
+    let mut matches = 0;
+    for query in queries {
+        let expected = scalar(query);
+        if indexed(query) != expected {
+            return Err(format!("Indexed overlay differs at {query:?}"));
+        }
+        matches += expected.len();
+    }
+    let measure = |lookup: &dyn Fn(&Q) -> Vec<usize>| {
+        timed(|| {
+            for query in queries {
+                std::hint::black_box(lookup(query));
+            }
+        })
+        .1
+    };
+    let mut scalar_ms = Vec::new();
+    let mut indexed_ms = Vec::new();
+    for _ in 0..5 {
+        scalar_ms.push(measure(&scalar));
+        indexed_ms.push(measure(&indexed));
+    }
+    Ok(
+        json!({"queries":queries.len(), "matches":matches, "scalar_ms":scalar_ms, "indexed_ms":indexed_ms}),
+    )
 }
