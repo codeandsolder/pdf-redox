@@ -19,7 +19,7 @@ jobs:
 
   merge-gate:
     name: Duplicate-code merge gate
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     needs: [duplicates]
     uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@340cae526de957da45896ceb09e7478efe50720a # ci-release
     with:
