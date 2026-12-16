@@ -18,7 +18,7 @@ permissions:
 jobs:
   rust:
     name: Rust pinned nightly
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@dc0524b17893d95a58b701775ed34b6e22b982e3 # ci-release
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@e43ace0078ab9b9d44fa6f32ccb84f00dbbac1c9 # ci-release
     with:
       command: |
         # Check the compiler actually selected, rather than the workflow's environment label.
@@ -35,7 +35,7 @@ jobs:
 
   wasm:
     name: WASM compatibility
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@dc0524b17893d95a58b701775ed34b6e22b982e3 # ci-release
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@e43ace0078ab9b9d44fa6f32ccb84f00dbbac1c9 # ci-release
     with:
       command: |
         declared="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
@@ -48,7 +48,7 @@ jobs:
     name: Rust CI merge gate
     if: ${{ always() }}
     needs: [rust, wasm]
-    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@dc0524b17893d95a58b701775ed34b6e22b982e3 # ci-release
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@e43ace0078ab9b9d44fa6f32ccb84f00dbbac1c9 # ci-release
     with:
       needs-json: ${{ toJSON(needs) }}
       expected-results: '[["rust","success"],["wasm","success"]]'
