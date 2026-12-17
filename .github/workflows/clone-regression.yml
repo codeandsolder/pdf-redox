@@ -8,7 +8,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -19,7 +19,7 @@ jobs:
 
   merge-gate:
     name: Duplicate-code merge gate
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     needs: [duplicates]
     uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@4350560ea8ef6ebdb7f0230178e44563e12838be # ci-release
     with:

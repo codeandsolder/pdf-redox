@@ -46,7 +46,7 @@ jobs:
 
   merge-gate:
     name: Rust CI merge gate
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     needs: [rust, wasm]
     uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@4350560ea8ef6ebdb7f0230178e44563e12838be # ci-release
     with:
