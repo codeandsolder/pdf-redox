@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 pdf-redox = { path = "../pdf-redox", features = ["interpret"] }
 hayro.workspace = true
-yarugc_app = { git = "https://github.com/codeandsolder/yarugc-rs", rev = "1b7fe36de5b145c6315333a594abf76bc0eb2d65", features = ["async"] }
+yarugc_app = { git = "https://github.com/codeandsolder/yarugc-rs", rev = "a9b533a5854d3f197cd3e9cf84be82b53645d385", features = ["async"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
